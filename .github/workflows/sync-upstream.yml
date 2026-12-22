@@ -1,0 +1,60 @@
+﻿# apple-music-downloader fork 自动同步（服务端合并，避开 GITHUB_TOKEN 无 workflow 权限的问题）
+name: Sync fork with upstream
+
+on:
+  schedule:
+    - cron: "17 3 * * *"   # UTC 03:17 = Beijing 11:17
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge upstream main (server-side API)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -o pipefail
+          OUT=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=main 2>&1) && {
+            echo "merge-upstream OK:"; echo "$OUT"; exit 0
+          }
+          echo "merge-upstream output: $OUT"
+          if echo "$OUT" | grep -qi "already up to date"; then
+            echo "already up to date"; exit 0
+          fi
+          echo "::error::upstream merge failed"; exit 1
+
+      - name: Mirror latest stable upstream release (tags + assets)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          UPSTREAM=AMDL-Web/apple-music-downloader
+          # 只取稳定版（排除 rc / beta / alpha 预发布）
+          TAG=$(gh release list --repo "$UPSTREAM" --exclude-pre-releases --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null || true)
+          if [ -z "$TAG" ]; then
+            echo "upstream has no stable release, skip mirroring"; exit 0
+          fi
+          echo "upstream latest stable tag: $TAG"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "already mirrored: $TAG"; exit 0
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --title "apple-music-downloader $TAG (mirror)" \
+            --notes "Mirror of $UPSTREAM release $TAG. File names and contents unchanged." \
+            --latest
+          mkdir -p /tmp/assets
+          gh release download "$TAG" --repo "$UPSTREAM" --dir /tmp/assets --pattern "*" || true
+          COUNT=$(ls -1 /tmp/assets 2>/dev/null | wc -l)
+          if [ "$COUNT" -gt 0 ]; then
+            # 资产较多，分批上传规避单次请求过大
+            find /tmp/assets -maxdepth 1 -type f | sort | split -l 8 - /tmp/chunk_
+            for c in /tmp/chunk_*; do
+              gh release upload "$TAG" $(tr '\n' ' ' < "$c") --repo "$GITHUB_REPOSITORY" --clobber || true
+            done
+            echo "uploaded assets: $COUNT"
+          else
+            echo "no assets to upload"
+          fi
