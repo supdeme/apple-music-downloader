@@ -69,9 +69,54 @@ test('parseTrailers supports all five overrides, ignores fenced code & HTML comm
   assert.throws(() => parseTrailers('Release-Gates: skip'), /Invalid Release-Gates/);
 });
 
-test('checkReleaseNotesPolicy requires non-empty notes for stable and forbids non-empty notes for RC', () => {
-  const stableNotes = withNotes({ '.github/release-notes/v2.6.7.md': '## English\nHi\n' });
+const sampleStructuredNotes = (ver = 'v2.6.7', level = 'standard') => `---
+level: ${level}
+summary:
+  en: Routine maintenance release.
+  zh-Hans: 常规维护更新。
+---
+# ${ver}
+
+## English
+
+### Fixes
+
+- Minor fix.
+
+---
+
+## 简体中文
+
+### 问题修复
+
+- 小修复。
+`;
+
+test('checkReleaseNotesPolicy requires structured frontmatter for stable and forbids non-empty notes for RC', () => {
+  const stableNotes = withNotes({ '.github/release-notes/v2.6.7.md': sampleStructuredNotes('v2.6.7') });
   assert.doesNotThrow(() => checkReleaseNotesPolicy({ version: 'v2.6.7', readNotes: stableNotes }));
+  assert.throws(
+    () => checkReleaseNotesPolicy({ version: 'v2.6.7', readNotes: withNotes({ '.github/release-notes/v2.6.7.md': '## English\nHi\n' }) }),
+    /YAML frontmatter/
+  );
+  assert.throws(
+    () =>
+      checkReleaseNotesPolicy({
+        version: 'v2.6.7',
+        readNotes: withNotes({ '.github/release-notes/v2.6.7.md': sampleStructuredNotes('v2.6.7', 'breaking') }),
+      }),
+    /Breaking Changes/
+  );
+  assert.throws(
+    () =>
+      checkReleaseNotesPolicy({
+        version: 'v2.6.7',
+        readNotes: withNotes({
+          '.github/release-notes/v2.6.7.md': sampleStructuredNotes('v2.6.7').replace('### Fixes', '### Random Theme'),
+        }),
+      }),
+    /disallowed section heading/i
+  );
   assert.throws(() => checkReleaseNotesPolicy({ version: 'v2.6.7', readNotes: withNotes({}) }), /requires non-empty/);
   assert.throws(
     () => checkReleaseNotesPolicy({ version: 'v2.6.7', readNotes: withNotes({ '.github/release-notes/v2.6.7.md': '   \n' }) }),
@@ -135,7 +180,7 @@ test('squash-merged and merge-commit Release PRs merge trailers with commit prec
     merge_commit_sha: SHA,
     merged_by: { login: 'LYJW131' },
   };
-  const notes = withNotes({ '.github/release-notes/v2.6.7.md': '## English\nNotes\n' });
+  const notes = withNotes({ '.github/release-notes/v2.6.7.md': sampleStructuredNotes('v2.6.7') });
 
   const squashed = resolveAutoRelease({
     sha: SHA,
@@ -173,7 +218,7 @@ test('squash-merged and merge-commit Release PRs merge trailers with commit prec
 });
 
 test('enforces maintainer whitelist, duplicate tag rejection, and forced push ignore', () => {
-  const notes = withNotes({ '.github/release-notes/v2.6.7.md': '## English\nNotes\n' });
+  const notes = withNotes({ '.github/release-notes/v2.6.7.md': sampleStructuredNotes('v2.6.7') });
   assert.deepEqual([...parseAllowedActors('')], ['lyjw131']);
   assert.deepEqual([...parseAllowedActors('LYJW131, alice')], ['lyjw131', 'alice']);
 
@@ -248,12 +293,13 @@ test('main.yml, ci.yml, and release.yml keep the unified main pipeline contracts
 
   assert.match(mainYml, /uses:\s*\.\/\.github\/workflows\/ci\.yml/);
   assert.match(mainYml, /uses:\s*\.\/\.github\/workflows\/release\.yml/);
-  assert.match(mainYml, /secrets:\s*inherit/);
+  assert.doesNotMatch(mainYml, /secrets:\s*inherit/, 'main.yml must not use secrets: inherit');
+  assert.doesNotMatch(mainYml, /^\s+contents:\s*write\b/m, 'main.yml must not grant contents: write');
   assert.match(mainYml, /group:\s*amdl-web-demo-r2/);
   assert.match(mainYml, /name:\s*github-pages/);
   assert.match(mainYml, /context:\s*"Web Demo \/ demo\.amdl\.dev"/);
   assert.match(mainYml, /context:\s*"Pages \/ amdl\.dev"/);
-  for (const perm of ['contents: write', 'actions: write', 'packages: write', 'deployments: write', 'statuses: write']) {
+  for (const perm of ['contents: read', 'actions: write', 'packages: write', 'deployments: write', 'statuses: write']) {
     assert.ok(mainYml.includes(perm), `main.yml missing caller permission: ${perm}`);
   }
 
@@ -283,6 +329,13 @@ test('main.yml, ci.yml, and release.yml keep the unified main pipeline contracts
   const releaseBlock = mainYml.slice(releaseIdx);
 
   assert.match(webBuildBlock, /needs:\s*\[plan\]/);
+  const webBuildGoStep = webBuildBlock.match(/uses:\s*\.\/\.github\/actions\/go[\s\S]*?(?=\n\s+- name:|$)/)?.[0] ?? '';
+  assert.ok(webBuildGoStep, 'web_demo_build must use ./.github/actions/go');
+  assert.match(
+    webBuildGoStep,
+    /^\s+save:\s*'false'\s*$/m,
+    "web_demo_build must pass save: 'false' to ./.github/actions/go so it does not claim the daily dist cache key"
+  );
   assert.match(webPublishBlock, /needs:\s*\[plan,\s*ci,\s*web_demo_build\]/);
   assert.match(webPublishBlock, /needs\.ci\.result == 'success'/);
   assert.match(pagesBuildBlock, /needs:\s*\[plan\]/);

@@ -30,14 +30,16 @@ const (
 	sidebarSlide = 200 * time.Millisecond
 )
 
-// WatchChrome runs fn whenever theme, sidebar visibility, or UI locale changes
-// so the host window can sync native appearance and menus.
+// WatchChrome runs fn whenever theme, sidebar visibility, setup containment, or
+// UI locale changes so the host window can sync native appearance and menus.
 func (a *App) WatchChrome(fn func()) {
 	a.ensureSignals()
 	c := ui.Current()
 	ui.Effect(func() {
 		_ = a.sig.theme.Get()
 		_ = a.sig.sidebar.Get()
+		_ = a.sig.screen.Get()
+		_ = a.sig.setupBlocks.Get()
 		_ = c.Locale()
 		fn()
 	})
@@ -221,6 +223,7 @@ func (a *App) View() {
 	})
 	a.registerDarkMemo(c)
 	a.bindNowHandoff(c)
+	a.bindBrowserFiles()
 
 	shown := func() bool {
 		return a.sidebarPushOpen()
@@ -406,6 +409,7 @@ func (a *App) View() {
 	a.downloadSheet()
 	a.hookDialog()
 	a.ruleDialog()
+	a.updateNotesDialog()
 	a.toast()
 	a.tunePanel()
 	a.scrollbars()
@@ -438,14 +442,16 @@ func (a *App) shortcuts() {
 			a.SetTuneOpen(!a.tune.open)
 		}
 	}
-	if runtime.GOOS != "darwin" {
-		ui.Shortcut(sidebarMods, ui.KeyS, k.toggle)
-	}
-	ui.Shortcut(ui.Cmd, ui.KeyL, k.field)
-	ui.Shortcut(ui.Cmd, ui.Key1, k.home)
-	ui.Shortcut(ui.Cmd, ui.Key2, k.queue)
-	ui.Shortcut(ui.Cmd, ui.Key3, k.library)
-	ui.Shortcut(ui.Cmd, ui.KeyComma, k.settings)
+	ui.Show(func() bool { return a.sig.screen.Get() != ScreenSetup }, func() {
+		if runtime.GOOS != "darwin" {
+			ui.Shortcut(sidebarMods, ui.KeyS, k.toggle)
+		}
+		ui.Shortcut(ui.Cmd, ui.KeyL, k.field)
+		ui.Shortcut(ui.Cmd, ui.Key1, k.home)
+		ui.Shortcut(ui.Cmd, ui.Key2, k.queue)
+		ui.Shortcut(ui.Cmd, ui.Key3, k.library)
+		ui.Shortcut(ui.Cmd, ui.KeyComma, k.settings)
+	})
 	ui.Shortcut(ui.Ctrl|ui.Alt, ui.KeyM, k.tune)
 	ui.Show(func() bool { return a.sig.screen.Get() == ScreenAlbum && !a.playerExpanded() }, func() {
 		ui.Shortcut(0, ui.KeyEscape, func() {
@@ -679,11 +685,14 @@ func (a *App) toast() {
 				_ = tick.Get()
 				dropping := a.waited(a.dropping != "", a.dropSince)
 				n := a.Store.Notice
+				activeNotice := n.Text != "" && c.Now().Sub(n.At) < 4*time.Second
+				showErr := activeNotice && n.Error
+				showDropping := dropping && !showErr
 				text := n.Text
-				if dropping {
+				if showDropping {
 					text = locales.ToastLookingUpLink()
 				}
-				return toastKey{text: text, err: n.Error && !dropping, dropping: dropping, dock: a.dockShown()}
+				return toastKey{text: text, err: showErr, dropping: showDropping, dock: a.dockShown()}
 			}, func(tk toastKey) {
 				ic, col := icCheck, adaptiveInk.ToastOK
 				if tk.err {

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"strings"
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
@@ -30,19 +31,99 @@ func (a *App) libraryPlayButton(label string) ui.Element {
 	)
 }
 
+func appleSongHit(it domain.AppleLibraryItem) client.SearchHit {
+	return client.SearchHit{
+		Type: "song", ID: it.CatalogID, Name: it.Name, URL: it.URL, Resource: it.Resource,
+		ArtistName: it.ArtistName, AlbumName: it.AlbumName, ArtworkURL: it.ArtworkURL, DurationMS: it.DurationMS,
+	}
+}
+
+func appleSongEntry(account string, it domain.AppleLibraryItem) string {
+	id := firstNonEmptyStr(it.ID, it.CatalogID)
+	if id == "" {
+		return ""
+	}
+	return "apple-song:" + account + ":" + id
+}
+
+func (a *App) appleFilterQuery() string {
+	return strings.TrimSpace(a.lib.currentFilter(false))
+}
+
+func (a *App) appleSongTrack(it domain.AppleLibraryItem, account string) listening.Track {
+	h := appleSongHit(it)
+	t := listening.Track{
+		Entry:      appleSongEntry(account, it),
+		ID:         h.ID,
+		Title:      h.Name,
+		Artist:     h.ArtistName,
+		Album:      h.AlbumName,
+		Cover:      h.ArtworkURL,
+		Account:    account,
+		Storefront: firstNonEmptyStr(a.Store.PlaybackStorefront(h.URL, account), a.Store.SearchRegion()),
+		Duration:   time.Duration(h.DurationMS) * time.Millisecond,
+	}
+	t.AlbumID = songAlbumID(h.AlbumID, h.ID, h.URL)
+	return t
+}
+
+func (a *App) appleSongQueue(selected domain.AppleLibraryItem) ([]listening.Track, int) {
+	if a.Player == nil || !a.Player.Enabled() {
+		return nil, -1
+	}
+	account := a.appleLibraryAccount()
+	items := filterAppleItems(a.Store.Library.Apple.Items, a.appleFilterQuery())
+	q := make([]listening.Track, 0, len(items))
+	start := -1
+	selEntry := appleSongEntry(account, selected)
+	for _, it := range items {
+		if !a.canPlaySong(appleSongHit(it)) {
+			continue
+		}
+		if start < 0 && appleSongEntry(account, it) == selEntry {
+			start = len(q)
+		}
+		q = append(q, a.appleSongTrack(it, account))
+	}
+	if start < 0 && a.canPlaySong(appleSongHit(selected)) {
+		return []listening.Track{a.appleSongTrack(selected, account)}, 0
+	}
+	return q, start
+}
+
+func (a *App) playAppleLibrarySong(selected domain.AppleLibraryItem) {
+	if a.Player == nil {
+		return
+	}
+	q, idx := a.appleSongQueue(selected)
+	a.Player.play(q, idx)
+}
+
+func (a *App) appleSongCurrent(it domain.AppleLibraryItem) bool {
+	if a.Player == nil || !a.Player.Enabled() || it.CatalogID == "" {
+		return false
+	}
+	cur := a.Player.Current()
+	if cur.ID == "" || cur.ID != it.CatalogID {
+		return false
+	}
+	entry := appleSongEntry(a.appleLibraryAccount(), it)
+	return entry == "" || cur.Entry == entry
+}
+
 func (a *App) appleSongPlay(item func() domain.AppleLibraryItem) {
 	if a.Player == nil {
 		return
 	}
 	ui.DynamicOn(item, func(it domain.AppleLibraryItem) {
-		h := client.SearchHit{
-			Type: "song", ID: it.CatalogID, Name: it.Name, URL: it.URL, Resource: it.Resource,
-			ArtistName: it.ArtistName, AlbumName: it.AlbumName, ArtworkURL: it.ArtworkURL, DurationMS: it.DurationMS,
-		}
+		h := appleSongHit(it)
 		ui.Show(func() bool { return a.canPlaySong(h) }, func() {
-			a.libraryPlayButton(locales.PlayerPlay()).Description(h.Name).OnClick(func() { a.playSong(h, a.appleLibraryAccount()) }).
-				Style(s.Left(0), s.Top(0), s.Width(s.Fill), s.Height(s.Fill), s.Radius(radiusInner),
-					s.Background(s.RGBA(0, 0, 0, .35))).Children(func() {
+			a.libraryPlayButton(locales.PlayerPlay()).Description(h.Name).OnClick(func() {
+				a.playAppleLibrarySong(it)
+			}).Style(
+				s.Left(0), s.Top(0), s.Width(s.Fill), s.Height(s.Fill), s.Radius(radiusInner),
+				s.Background(s.RGBA(0, 0, 0, .35)),
+			).Children(func() {
 				ui.Icon(icPlayerPlay).Style(s.FontSize(17), s.TextColor(deckWhite))
 			})
 		})

@@ -341,15 +341,15 @@ func SetupStartAccountHint() string {
 }
 
 func FieldGroupRemoteWrapper() string {
-	return pickLang("Remote decryption", "远程解密", "遠端解密", "リモート復号")
+	return pickLang("Remote decryption backend", "远程解密后端", "遠端解密後端", "リモート復号バックエンド")
 }
 
 func FieldWrapperEnabledLabel() string {
-	return pickLang("Use remote wrapper", "启用远程 Wrapper", "啟用遠端 Wrapper", "リモート Wrapper を有効にする")
+	return pickLang("Use remote decryption backend", "启用远程解密后端", "啟用遠端解密後端", "リモート復号バックエンドを有効にする")
 }
 
 func FieldWrapperAddressLabel() string {
-	return pickLang("Remote wrapper URL", "远程 Wrapper 地址", "遠端 Wrapper 位址", "リモート Wrapper URL")
+	return pickLang("Remote decryption backend URL", "远程解密后端地址", "遠端解密後端位址", "リモート復号バックエンド URL")
 }
 
 func FieldRemoteWrapperTokenLabel() string {
@@ -392,10 +392,10 @@ func RemoteWrapperNodes(total, degraded int) string {
 
 func SetupUseRemoteWrapperLink() string {
 	return pickLang(
-		"Add decrypt-only remote wrapper",
-		"添加仅解密远程 Wrapper",
-		"新增僅解密遠端 Wrapper",
-		"復号専用リモート Wrapper を追加",
+		"Add remote decryption backend",
+		"添加远程解密后端",
+		"新增遠端解密後端",
+		"リモート復号バックエンドを追加",
 	)
 }
 
@@ -418,15 +418,15 @@ func SetupSignInOwnAppleIDLink() string {
 }
 
 func SetupRemoteWrapperTitle() string {
-	return pickLang("Connect Remote Wrapper", "连接远程 Wrapper", "連線至遠端 Wrapper", "リモート Wrapper に接続")
+	return pickLang("Connect Remote Decryption Backend", "连接远程解密后端", "連線至遠端解密後端", "リモート復号バックエンドに接続")
 }
 
 func SetupRemoteWrapperSubtitle() string {
 	return pickLang(
-		"Use a remote wrapper for decryption without signing in.",
-		"使用远程 Wrapper 作为解密后端，无需本机登录。",
-		"使用遠端 Wrapper 作為解密後端，無需本機登入。",
-		"本機サインイン不要でリモート Wrapper を復号に使用します。",
+		"Use a remote decryption backend without signing in.",
+		"使用远程解密后端，无需本机登录。",
+		"使用遠端解密後端，無需本機登入。",
+		"本機サインイン不要でリモート復号バックエンドを使用します。",
 	)
 }
 
@@ -581,11 +581,20 @@ func StatusNoAppleIDSignedIn() string {
 
 func StatusRemoteWrapperUnreachable(reason string) string {
 	return fmt.Sprintf(pickLang(
-		"Remote wrapper unreachable: %s",
-		"远程 Wrapper 不可用：%s",
-		"遠端 Wrapper 無法連線：%s",
-		"リモート Wrapper に接続できません: %s",
+		"Remote decryption backend unreachable: %s",
+		"远程解密后端不可用：%s",
+		"遠端解密後端無法連線：%s",
+		"リモート復号バックエンドに接続できません: %s",
 	), reason)
+}
+
+func DrmPoolNeedsLicenseBackend() string {
+	return pickLang(
+		"External DRM keys require a local account or a license-capable remote decryption backend.",
+		"导入外部 DRM 密钥需要本地账号或支持 DRM 许可证的远程解密后端。",
+		"匯入外部 DRM 金鑰需要本地帳號或支援 DRM 授權的遠端解密後端。",
+		"外部 DRM 鍵にはローカルアカウントまたはライセンス対応のリモート復号バックエンドが必要です。",
+	)
 }
 
 func UpgradeGuideSubtitle() string {
@@ -868,10 +877,58 @@ func SettingsNavMigrations() string {
 
 func SettingsMigrationsSub() string {
 	return pickLang(
-		"Optional tools to migrate existing library files in the background.",
-		"按需迁移存量曲库文件，支持后台运行。",
-		"按需遷移現有曲庫檔案，支援背景執行。",
-		"既存のライブラリファイルをバックグラウンドで移行します。",
+		"Migrate library files or import legacy accounts locally.",
+		"按需迁移存量曲库文件，或本地导入旧版账号数据。",
+		"按需遷移現有曲庫檔案，或本機匯入舊版帳號資料。",
+		"曲ライブラリファイルの移行や旧アカウントのローカル取込。",
+	)
+}
+
+func DialogImportWrapperDir() string {
+	return pickLang(
+		"Select Wrapper or Native Lite data folder",
+		"选择 Wrapper 或 Native Lite 数据目录",
+		"選擇 Wrapper 或 Native Lite 資料目錄",
+		"Wrapper / Native Lite のデータフォルダを選択",
+	)
+}
+
+func MigrationWrapperTitle() string {
+	return pickLang(
+		"Import from Wrapper / Native Lite",
+		"从 Wrapper / Native Lite 导入账号",
+		"從 Wrapper / Native Lite 匯入帳號",
+		"Wrapper / Native Lite からアカウント移行",
+	)
+}
+
+func MigrationWrapperSub() string {
+	return pickLang(
+		"Read a legacy data folder locally without modifying source files.",
+		"读取旧版数据目录并本地导入账号，不修改原文件。",
+		"讀取舊版資料目錄並本機匯入帳號，不修改原檔案。",
+		"旧データフォルダを読み取り、元ファイルを変更せず移行。",
+	)
+}
+
+func MigrationWrapperAction() string {
+	return pickLang("Import folder…", "选择目录…", "選擇目錄…", "フォルダを選択…")
+}
+
+func MigrationWrapperImporting() string {
+	return pickLang("Importing…", "导入中…", "匯入中…", "移行中…")
+}
+
+func MigrationWrapperImported(label string) string {
+	return fmt.Sprintf(pickLang("Imported · %s", "已导入 · %s", "已匯入 · %s", "移行済み · %s"), label)
+}
+
+func MigrationWrapperExpiredHint() string {
+	return pickLang(
+		"Account imported; its expired DEV_TOKEN refreshes automatically on use.",
+		"账号已导入，原 DEV_TOKEN 已过期，后续使用将自动刷新。",
+		"帳號已匯入，原 DEV_TOKEN 已過期，後續使用將自動重新整理。",
+		"移行完了。期限切れの DEV_TOKEN は利用時に自動更新されます。",
 	)
 }
 

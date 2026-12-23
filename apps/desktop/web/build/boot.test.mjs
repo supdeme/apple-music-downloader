@@ -8,6 +8,33 @@ function source(file) {
   return readFileSync(new URL("./page/" + file, import.meta.url), "utf8");
 }
 
+test("media reads expose only scalars and release the Fetch chunk on drain and cancel", async () => {
+  const page = {};
+  vm.runInNewContext(source("media-reader.js"), page);
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array());
+      controller.enqueue(Uint8Array.of(1, 2, 3));
+      controller.enqueue(Uint8Array.of(4, 5));
+    },
+  });
+  const reader = new page.AMDLMediaReader(stream);
+  const dst = new Uint8Array(2);
+  assert.equal(await reader.fill(), true);
+  assert.equal(reader.copy(dst, 1), 1);
+  assert.equal(dst[0], 1);
+  assert.equal(reader.copy(dst, 10), 2);
+  assert.deepEqual([...dst], [2, 3]);
+  assert.equal(reader.chunk, null);
+  assert.equal(await reader.fill(), true);
+  assert.equal(reader.copy(dst, 1), 1);
+  assert.equal(dst[0], 4);
+  await reader.cancel();
+  assert.equal(reader.chunk, null);
+  assert.equal(reader.copy(dst, 1), 0);
+  assert.equal(await reader.fill(), false);
+});
+
 // A compressed response yields uncompressed bytes. Stream a valid empty
 // module in tiny chunks, with just one opportunity to paint halfway through.
 for (const entry of ["boot.js", "app-boot.js"]) {
@@ -368,4 +395,174 @@ test("app-boot.js forwards defaultTheme and defaultAtmos from __amdlDemo into UI
   await setImmediate();
   assert.equal(capturedEnv.env.BROWSER_DEFAULT_THEME, "album-glass");
   assert.equal(capturedEnv.env.BROWSER_DEFAULT_ATMOS, "ec3");
+});
+
+function createAppBootHarness({ showDirectoryPicker, navigator, demo } = {}) {
+  const posted = [];
+  const ui = {};
+  const docListeners = new Map();
+  class FakePort {
+    start() {}
+    close() {}
+    postMessage(msg, transfer) { posted.push({ msg, transfer }); }
+  }
+  class FakeChannel {
+    constructor() {
+      this.port1 = new FakePort();
+      this.port2 = new FakePort();
+    }
+  }
+  class FakeWorker {
+    postMessage(msg) { posted.push({ msg }); }
+    terminate() {}
+  }
+  const page = {
+    navigator,
+    Go: class {
+      constructor() { ui.go = this; }
+      run() { return Promise.resolve(); }
+    },
+    fetch: async () => new Response(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)),
+    window: {
+      __amdlDemo: demo,
+      showDirectoryPicker,
+      addEventListener() {},
+    },
+    document: {
+      visibilityState: "visible",
+      addEventListener(type, fn) { docListeners.set(type, fn); },
+      getElementById: () => null,
+      querySelector: (s) => {
+        if (s.includes("amdl-backend-wasm-size")) return { getAttribute: () => "8" };
+        if (s.includes("amdl-backend-worker")) return { getAttribute: () => "backend-worker.js" };
+        if (s.includes("amdl-wasm-size")) return { getAttribute: () => "8" };
+        if (s.includes("amdl-wasm")) return { getAttribute: () => "bundle.wasm" };
+        return null;
+      },
+    },
+    Worker: FakeWorker,
+    MessageChannel: FakeChannel,
+    Uint8Array, ReadableStream, TransformStream, WebAssembly, Response, Headers, URL,
+  };
+  vm.runInNewContext(source("load-wasm.js") + "\n" + source("app-boot.js"), page);
+  return { page, posted, docListeners, ui };
+}
+
+test("iOS bounds playback and download pressure together without changing macOS defaults", async () => {
+  const mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15) AppleWebKit/605.1.15 Safari/605.1.15";
+  for (const [userAgent, maxTouchPoints, ios, demo] of [
+    ["Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148", 5, true, { lowPressure: false }],
+    [mac, 5, true, undefined],
+    [mac, 0, false, undefined],
+    [mac, 0, false, { lowPressure: true }],
+  ]) {
+    const { posted, ui } = createAppBootHarness({ navigator: { userAgent, maxTouchPoints }, demo });
+    await setImmediate();
+    const connect = posted.find(({ msg }) => msg.type === "connect").msg;
+    const lowPressure = ios || !!demo?.lowPressure;
+    assert.equal(ui.go.env.BROWSER_LOW_PRESSURE, lowPressure ? "1" : undefined);
+    const started = Promise.withResolvers();
+    const worker = {
+      importScripts() {},
+      Go: class { run() { started.resolve(this.env); return Promise.resolve(); } },
+      fetch: async () => new Response(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0), {
+        headers: { "Content-Type": "application/wasm" },
+      }),
+      Headers, Response, WebAssembly, setTimeout,
+    };
+    worker.self = worker;
+    connect.port.postMessage = msg => {
+      if (msg.type === "fatal") started.reject(new Error(msg.error));
+    };
+    vm.runInNewContext(source("backend-worker.js"), worker);
+    worker.onmessage({ data: connect });
+    const env = await started.promise;
+    assert.equal(worker.__amdlDeferZipBlobs, ios);
+    assert.equal(env.BROWSER_CONSTRAINED_MEMORY, ios ? "1" : undefined);
+    assert.equal(env.BROWSER_LOW_PRESSURE, lowPressure ? "1" : undefined);
+    assert.equal(env.AMDL_DOWNLOAD_MAX_PARALLEL_DOWNLOADS, ios ? "1" : undefined);
+    assert.equal(env.AMDL_DOWNLOAD_MAX_RUNNING_JOBS, ios ? "1" : undefined);
+  }
+});
+
+test("app-boot.js re-queries folder permission on foreground return and falls back on denied/stale handles", async () => {
+  let perm = "granted";
+  let reqBehavior = "prompt";
+  let pickCount = 0;
+  const freshHandle = {
+    name: "AMDL-New",
+    async queryPermission() { return "granted"; },
+    async requestPermission() { return "granted"; },
+  };
+  const initialHandle = {
+    name: "AMDL",
+    async queryPermission() { return perm; },
+    async requestPermission() {
+      if (reqBehavior === "throw") throw new Error("stale SAF handle");
+      if (reqBehavior === "abort") {
+        const err = new Error("cancelled");
+        err.name = "AbortError";
+        throw err;
+      }
+      return reqBehavior;
+    },
+  };
+  const { page, posted, docListeners } = createAppBootHarness({
+    showDirectoryPicker: async () => {
+      pickCount++;
+      return pickCount === 1 ? initialHandle : freshHandle;
+    },
+  });
+  await setImmediate();
+
+  await page.window.__amdlFS.pickMusicDirectory();
+  assert.equal(page.window.__amdlFS.getStatus().dirState, "granted");
+  assert.equal(page.window.__amdlFS.getStatus().dirName, "AMDL");
+
+  // Simulate Android Chromium revoking active grants while backgrounded.
+  perm = "prompt";
+  page.document.visibilityState = "visible";
+  docListeners.get("visibilitychange")();
+  await setImmediate();
+  await setImmediate();
+  assert.equal(page.window.__amdlFS.getStatus().dirState, "prompt");
+  assert.equal(posted.at(-1).msg.type, "fs-set-dir");
+  assert.equal(posted.at(-1).msg.state, "prompt");
+
+  // User dismissing the permission dialog must not auto-open the folder picker.
+  reqBehavior = "prompt";
+  await page.window.__amdlFS.resumeMusicDirectory();
+  assert.equal(pickCount, 1);
+  assert.equal(page.window.__amdlFS.getStatus().dirState, "prompt");
+
+  // AbortError must propagate without auto-opening the picker.
+  reqBehavior = "abort";
+  await assert.rejects(() => page.window.__amdlFS.resumeMusicDirectory(), { name: "AbortError" });
+  assert.equal(pickCount, 1);
+
+  // Stale handle error falls back to showDirectoryPicker within the same gesture.
+  reqBehavior = "throw";
+  await page.window.__amdlFS.resumeMusicDirectory();
+  assert.equal(pickCount, 2);
+  assert.equal(page.window.__amdlFS.getStatus().dirState, "granted");
+  assert.equal(page.window.__amdlFS.getStatus().dirName, "AMDL-New");
+
+  // Pre-existing denied state falls back directly to showDirectoryPicker.
+  let deniedPickCount = 0;
+  const deniedHandle = {
+    name: "Denied",
+    async queryPermission() { return "denied"; },
+    async requestPermission() { assert.fail("should not call requestPermission when already denied"); },
+  };
+  const h2 = createAppBootHarness({
+    showDirectoryPicker: async () => {
+      deniedPickCount++;
+      return deniedPickCount === 1 ? deniedHandle : freshHandle;
+    },
+  });
+  await setImmediate();
+  await h2.page.window.__amdlFS.pickMusicDirectory();
+  await h2.page.window.__amdlFS.resumeMusicDirectory();
+  assert.equal(deniedPickCount, 2);
+  assert.equal(h2.page.window.__amdlFS.getStatus().dirName, "AMDL-New");
 });

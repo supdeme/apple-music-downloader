@@ -204,6 +204,9 @@ func (a *App) closeSidebarDrawer() {
 }
 
 func (a *App) sidebarToggleAction() {
+	if a.Screen == ScreenSetup {
+		return
+	}
 	switch a.layoutMode() {
 	case LayoutPhone:
 		// Phone uses the bottom tab bar instead of a sidebar.
@@ -436,11 +439,23 @@ func (a *App) mobileTabBar() {
 							return st.fg, true
 						}
 						if u := a.Updater; u != nil && u.HasPrompt() {
+							if u.IsBreakingUpdate() {
+								return adaptiveInk.Bad, true
+							}
 							return adaptiveInk.Accent, true
 						}
 						if d := a.BrowserDemo; d != nil && d.AvailableUpdate != nil {
 							if upd := d.AvailableUpdate(); upd != nil && upd.Version != "" {
 								return adaptiveInk.Accent, true
+							}
+						}
+						if st := a.browserFilesStatus(); st != nil {
+							s := st.Get()
+							if s.MirrorError != "" || s.ZipError != "" {
+								return adaptiveInk.Bad, true
+							}
+							if s.Supported && s.State == "prompt" {
+								return adaptiveInk.Warn, true
 							}
 						}
 						return style.Color{}, false

@@ -1,17 +1,21 @@
 package ui
 
 import (
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/egoist/mygo/ui"
+	"testing/synctest"
 	"time"
 
 	"github.com/egoist/mygo/transfer"
+	"github.com/egoist/mygo/ui"
 
+	"amdl/apps/desktop/internal/testkit"
+	"amdl/apps/desktop/locales"
 	"amdl/internal/client"
+	"amdl/internal/demo"
 )
 
 func TestADroppedLinkDownloadsAsAHitDoes(t *testing.T) {
@@ -98,5 +102,284 @@ func TestDroppedStandaloneISRCOpensHomeSearch(t *testing.T) {
 	a.dropLinks(time.Now(), transfer.TextData("isrc:USUM71703861\nisrc:TWK970300503"))
 	if len(a.Store.Omni.Links) != 2 || a.Store.Omni.Query() != "" {
 		t.Fatalf("after multi-ISRC drop: links=%d query=%q", len(a.Store.Omni.Links), a.Store.Omni.Query())
+	}
+}
+
+func TestDroppedLinkLookupErrorClearsDropStateAndShowsToast(t *testing.T) {
+	t.Parallel()
+	ui.TakeTurn(t)
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	a, run := demoOver(t, map[string]http.HandlerFunc{
+		"POST /api/v1/lookup": func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"code":"lookup_failed","message":"catalog lookup failed"}}`))
+		},
+	})
+	run(func() bool { return a.Store.Loaded })
+
+	tt := stillTester(a.View, 1280, 800)
+	defer tt.Close()
+	now := func() time.Time { return a.uiCtx().Now() }
+	a.Store.SetClock(now)
+	defer a.Store.SetClock(time.Now)
+
+	link := "https://music.apple.com/us/album/broken-link/990001"
+	a.dropLinks(now(), transfer.TextData(link))
+	a.Sync()
+	<-started
+
+	tt.Advance(statusDelay + 10*time.Millisecond)
+	if !tt.HasText(locales.ToastLookingUpLink()) {
+		t.Fatalf("expected loading toast while lookup is in flight, texts=%q", tt.Texts())
+	}
+
+	close(release)
+	run(func() bool {
+		return a.Store.Notice.Error && strings.Contains(a.Store.Notice.Text, "catalog lookup failed")
+	})
+	// Do not call a.Sync(): production Store callbacks only run SyncStore().
+	tt.Frame()
+
+	if a.dropping != "" || !a.dropSince.IsZero() {
+		t.Fatalf("expected drop state cleared after lookup error: dropping=%q dropSince=%v", a.dropping, a.dropSince)
+	}
+	if a.sig.dropping.Peek() != "" || a.sig.dropSinceNano.Peek() != 0 {
+		t.Fatalf("expected drop signals cleared after lookup error: sig.dropping=%q sig.dropSinceNano=%d", a.sig.dropping.Peek(), a.sig.dropSinceNano.Peek())
+	}
+	if tt.HasText(locales.ToastLookingUpLink()) {
+		t.Fatalf("loading toast stayed visible after lookup error: texts=%q", tt.Texts())
+	}
+	if !tt.HasText(a.Store.Notice.Text) {
+		t.Fatalf("error notice %q not shown in global toast: texts=%q", a.Store.Notice.Text, tt.Texts())
+	}
+
+	// Subsequent non-drop notices appear normally after the failed drop.
+	tt.Advance(5 * time.Second)
+	a.Store.RuleNotice("saved rule", false)
+	a.SyncStore()
+	tt.Frame()
+	if !tt.HasText("saved rule") || tt.HasText(locales.ToastLookingUpLink()) {
+		t.Fatalf("expected subsequent non-drop notice to appear normally, texts=%q", tt.Texts())
+	}
+}
+
+func TestDroppedLinkWhileDisconnectedDoesNotStickLoadingToast(t *testing.T) {
+	t.Parallel()
+	ui.TakeTurn(t)
+
+	a, run := demoApp(t)
+	run(func() bool { return a.Store.Loaded })
+
+	tt := stillTester(a.View, 1280, 800)
+	defer tt.Close()
+	now := func() time.Time { return a.uiCtx().Now() }
+	a.Store.SetClock(now)
+	defer a.Store.SetClock(time.Now)
+
+	a.Store.Close()
+	a.SyncStore()
+	tt.Frame()
+
+	link := "https://music.apple.com/us/album/offline-link/990002"
+	a.dropLinks(now(), transfer.TextData(link))
+	a.Sync()
+
+	tt.Advance(statusDelay + 10*time.Millisecond)
+	if a.dropping != "" || !a.dropSince.IsZero() {
+		t.Fatalf("expected disconnected drop not to leave dropping set: dropping=%q dropSince=%v", a.dropping, a.dropSince)
+	}
+	if a.sig.dropping.Peek() != "" || a.sig.dropSinceNano.Peek() != 0 {
+		t.Fatalf("expected disconnected drop signals cleared: sig.dropping=%q sig.dropSinceNano=%d", a.sig.dropping.Peek(), a.sig.dropSinceNano.Peek())
+	}
+	if tt.HasText(locales.ToastLookingUpLink()) {
+		t.Fatalf("disconnected drop showed stuck loading toast: texts=%q", tt.Texts())
+	}
+
+	// Future notices still work normally.
+	a.Store.RuleNotice("reconnected", false)
+	a.SyncStore()
+	tt.Frame()
+	if !tt.HasText("reconnected") {
+		t.Fatalf("expected notice after disconnected drop, texts=%q", tt.Texts())
+	}
+}
+
+func TestReconnectAndCloseDuringInFlightDropClearsDropState(t *testing.T) {
+	t.Parallel()
+	ui.TakeTurn(t)
+
+	for _, tc := range []struct {
+		name  string
+		reset func(t *testing.T, a *App)
+	}{
+		{
+			name: "reconnect",
+			reset: func(t *testing.T, a *App) {
+				_, c2 := testkit.Demo(t, time.Now)
+				a.Store.Connect(c2)
+			},
+		},
+		{
+			name: "close",
+			reset: func(_ *testing.T, a *App) {
+				a.Store.Close()
+			},
+		},
+	} {
+		started := make(chan struct{}, 1)
+		canceled := make(chan struct{}, 1)
+		a, run := demoOver(t, map[string]http.HandlerFunc{
+			"POST /api/v1/lookup": func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-r.Context().Done()
+				select {
+				case canceled <- struct{}{}:
+				default:
+				}
+			},
+		})
+		run(func() bool { return a.Store.Loaded })
+
+		tt := stillTester(a.View, 1280, 800)
+		closeTester := func() {
+			a.Store.SetClock(time.Now)
+			tt.Close()
+		}
+		now := func() time.Time { return a.uiCtx().Now() }
+		a.Store.SetClock(now)
+
+		link := "https://music.apple.com/us/album/inflight-" + tc.name + "/990003"
+		a.dropLinks(now(), transfer.TextData(link))
+		a.Sync()
+		<-started
+
+		tt.Advance(statusDelay + 10*time.Millisecond)
+		if !tt.HasText(locales.ToastLookingUpLink()) {
+			closeTester()
+			t.Fatalf("%s: expected loading toast while lookup is in flight", tc.name)
+		}
+
+		tc.reset(t, a)
+		<-canceled
+		a.SyncStore()
+		tt.Frame()
+
+		if a.dropping != "" || !a.dropSince.IsZero() {
+			closeTester()
+			t.Fatalf("%s: expected drop state cleared on store reset: dropping=%q dropSince=%v", tc.name, a.dropping, a.dropSince)
+		}
+		if a.sig.dropping.Peek() != "" || a.sig.dropSinceNano.Peek() != 0 {
+			closeTester()
+			t.Fatalf("%s: expected drop signals cleared on store reset: sig.dropping=%q sig.dropSinceNano=%d", tc.name, a.sig.dropping.Peek(), a.sig.dropSinceNano.Peek())
+		}
+		if tt.HasText(locales.ToastLookingUpLink()) {
+			closeTester()
+			t.Fatalf("%s: loading toast stayed visible after store reset: texts=%q", tc.name, tt.Texts())
+		}
+
+		a.Store.RuleNotice("after "+tc.name, false)
+		a.SyncStore()
+		tt.Frame()
+		if !tt.HasText("after " + tc.name) {
+			closeTester()
+			t.Fatalf("%s: expected subsequent notice after reset, texts=%q", tc.name, tt.Texts())
+		}
+		closeTester()
+	}
+}
+
+func TestRapidConsecutiveDropsIgnoreStaleCompletion(t *testing.T) {
+	t.Parallel()
+	ui.TakeTurn(t)
+
+	synctest.Test(t, func(t *testing.T) {
+		requests := make(chan chan struct{}, 2)
+		rt := testkit.Override(demo.New(time.Now).Transport(), map[string]http.HandlerFunc{
+			"POST /api/v1/lookup": func(w http.ResponseWriter, r *http.Request) {
+				release := make(chan struct{})
+				requests <- release
+				select {
+				case <-release:
+					testkit.Fail(w, http.StatusGatewayTimeout, "upstream_timeout", "lookup timed out")
+				case <-r.Context().Done():
+				}
+			},
+		})
+		a, th := threadAppOn(t, remoteSettings(), testkit.Client(t, demo.Address, rt), rt)
+		th.Until(func() bool { return a.Store.Loaded })
+		const link = "https://music.apple.com/us/album/first-drop/920001"
+		for _, latest := range []string{"https://music.apple.com/us/album/second-drop/920004", link} {
+			a.Store.RuleNotice("saved", false)
+			a.dropLinks(time.Now(), transfer.TextData(link))
+			first := <-requests
+			a.dropLinks(time.Now(), transfer.TextData(latest))
+			second := <-requests
+			close(first)
+			synctest.Wait()
+			th.Drain()
+			if a.dropping != latest || a.Store.Notice.Text != "saved" {
+				t.Errorf("stale failure changed active drop or notice: dropping=%q notice=%+v", a.dropping, a.Store.Notice)
+			}
+			close(second)
+			th.Until(func() bool { return a.dropping == "" })
+			if !a.Store.Notice.Error || !strings.Contains(a.Store.Notice.Text, "lookup timed out") || a.sig.dropping.Peek() != "" {
+				t.Fatalf("latest failure did not replace the loading state: %+v", a.Store.Notice)
+			}
+		}
+		// Field drops supersede the previous single-link lookup too.
+		for _, text := range []string{"isrc:USUM71703861", link + "\nhttps://music.apple.com/us/album/second-drop/920004"} {
+			a.Store.RuleNotice("saved", false)
+			a.dropLinks(time.Now(), transfer.TextData(link))
+			first := <-requests
+			a.dropLinks(time.Now(), transfer.TextData(text))
+			close(first)
+			synctest.Wait()
+			th.Drain()
+			if a.dropping != "" || a.Store.Notice.Text != "saved" {
+				t.Fatalf("field drop %q did not supersede the lookup: %+v", text, a.Store.Notice)
+			}
+		}
+	})
+}
+
+func TestToastErrorNoticeNotHiddenByStaleDropState(t *testing.T) {
+	t.Parallel()
+	ui.TakeTurn(t)
+
+	a, run := demoApp(t)
+	run(func() bool { return a.Store.Loaded })
+
+	tt := stillTester(a.View, 1280, 800)
+	defer tt.Close()
+	now := func() time.Time { return a.uiCtx().Now() }
+	a.Store.SetClock(now)
+	defer a.Store.SetClock(time.Now)
+
+	a.dropping = "https://music.apple.com/us/album/stale/990009"
+	a.dropSince = now().Add(-time.Second)
+	a.Store.RuleNotice("lookup boom", true)
+	a.Sync()
+	tt.Frame()
+
+	if !tt.HasText("lookup boom") {
+		t.Fatalf("expected active error notice in global toast, texts=%q", tt.Texts())
+	}
+	if tt.HasText(locales.ToastLookingUpLink()) {
+		t.Fatalf("stale drop state hid active error notice, texts=%q", tt.Texts())
 	}
 }

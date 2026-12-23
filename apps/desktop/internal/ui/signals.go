@@ -114,6 +114,10 @@ type appSignals struct {
 	revLibrary     *ui.Signal[uint64]
 	revServer      *ui.Signal[uint64]
 	noLocalAccount *ui.Signal[bool]
+	classicCapable *ui.Signal[bool]
+	mvCapable      *ui.Signal[bool]
+	drmPoolCapable *ui.Signal[bool]
+	setupBlocks    *ui.Signal[bool]
 	revConfig      *ui.Signal[uint64]
 	revLogin       *ui.Signal[uint64]
 	revHooks       *ui.Signal[uint64]
@@ -216,6 +220,7 @@ type appSignals struct {
 	hookOpen          *ui.Signal[bool]
 	ruleOpen          *ui.Signal[bool]
 	tuneOpen          *ui.Signal[bool]
+	updateNotesOpen   *ui.Signal[bool]
 
 	fieldTxt      *ui.Signal[string]
 	searchSel     *ui.Signal[string]
@@ -246,6 +251,10 @@ func (a *App) ensureSignals() {
 	a.sig.revLibrary = ui.NewSignal(uint64(1))
 	a.sig.revServer = ui.NewSignal(uint64(1))
 	a.sig.noLocalAccount = ui.NewSignal(a.computeLocalAccountMissing())
+	a.sig.classicCapable = ui.NewSignal(a.computeClassicSupported())
+	a.sig.mvCapable = ui.NewSignal(a.computeMVSupported())
+	a.sig.drmPoolCapable = ui.NewSignal(a.computeDRMPoolSupported())
+	a.sig.setupBlocks = ui.NewSignal(a.SetupBlocksNavigation())
 	a.sig.revConfig = ui.NewSignal(uint64(1))
 	a.sig.revLogin = ui.NewSignal(uint64(1))
 	a.sig.revHooks = ui.NewSignal(uint64(1))
@@ -315,6 +324,7 @@ func (a *App) ensureSignals() {
 	a.sig.hookOpen = ui.NewSignal(a.hookAsk != nil && a.hookAsk.open)
 	a.sig.ruleOpen = ui.NewSignal(a.ruleAsk != nil && a.ruleAsk.open)
 	a.sig.tuneOpen = ui.NewSignal(a.tune.open)
+	a.sig.updateNotesOpen = ui.NewSignal(a.updateNotesOpen)
 
 	txt := a.fieldTxt
 	if a.Store != nil && txt == "" {
@@ -470,10 +480,14 @@ func (a *App) snapshotAppRuntime() appRuntimeSnap {
 func (a *App) Sync() {
 	a.ensureSignals()
 	if a.Store != nil {
-		_ = a.Store.TakeDirty()
+		if delta := a.Store.TakeDirty(); delta.Reset && a.dropping != "" && a.Store.ConnGen() != a.dropConnGen {
+			a.clearDropState()
+		}
 		if a.Screen == ScreenAlbum {
 			a.followAlbumJob()
-			_ = a.Store.TakeDirty()
+			if delta := a.Store.TakeDirty(); delta.Reset && a.dropping != "" && a.Store.ConnGen() != a.dropConnGen {
+				a.clearDropState()
+			}
 		}
 	}
 	a.batch(func() {
@@ -509,6 +523,9 @@ func (a *App) SyncStore() {
 	if delta.Empty() {
 		return
 	}
+	if delta.Reset && a.dropping != "" && a.Store.ConnGen() != a.dropConnGen {
+		a.clearDropState()
+	}
 	if a.Screen == ScreenAlbum && (delta.Domains&(store.DirtyJobs|store.DirtyJobStatus|store.DirtyRecords|store.DirtyAlbum) != 0) {
 		a.followAlbumJob()
 		if extra := a.Store.TakeDirty(); !extra.Empty() {
@@ -525,6 +542,7 @@ func (a *App) SyncStore() {
 // SyncSetup wakes views observing setup.Flow state.
 func (a *App) SyncSetup() {
 	a.ensureSignals()
+	a.sig.setupBlocks.Set(a.SetupBlocksNavigation())
 	bumpSignal(a.sig.revSetup)
 }
 
@@ -565,12 +583,16 @@ func (a *App) PanelOpened() {
 }
 
 func (a *App) syncAppFields() {
+	if a.Screen == ScreenSetup && a.linkOver {
+		a.linkOver = false
+	}
 	a.sig.screen.Set(a.Screen)
 	a.sig.tab.Set(a.Tab)
 	a.sig.theme.Set(a.effectiveTheme())
 	a.sig.opaque.Set(a.Opaque)
 	a.sig.edgeFades.Set(a.EdgeFades)
 	a.sig.sidebar.Set(a.SidebarShown())
+	a.sig.setupBlocks.Set(a.SetupBlocksNavigation())
 	a.sig.linkOver.Set(a.linkOver)
 	a.sig.deleteOpen.Set(a.deleteOpen)
 	a.sig.removeOpen.Set(a.removeOpen)
@@ -580,6 +602,7 @@ func (a *App) syncAppFields() {
 	a.sig.hookOpen.Set(a.hookAsk != nil && a.hookAsk.open)
 	a.sig.ruleOpen.Set(a.ruleAsk != nil && a.ruleAsk.open)
 	a.sig.tuneOpen.Set(a.tune.open)
+	a.sig.updateNotesOpen.Set(a.updateNotesOpen)
 	a.sig.appRuntime.Set(a.snapshotAppRuntime())
 	a.sig.copiedURL.Set(a.copiedURL)
 	a.sig.dropping.Set(a.dropping)
@@ -655,6 +678,10 @@ func (a *App) flushStoreDelta(delta store.DirtyDelta) {
 		if mask&store.DirtyServer != 0 {
 			bumpSignal(a.sig.revServer)
 			a.sig.noLocalAccount.Set(a.computeLocalAccountMissing())
+			a.sig.classicCapable.Set(a.computeClassicSupported())
+			a.sig.mvCapable.Set(a.computeMVSupported())
+			a.sig.drmPoolCapable.Set(a.computeDRMPoolSupported())
+			a.sig.setupBlocks.Set(a.SetupBlocksNavigation())
 		}
 		if mask&store.DirtyConfig != 0 {
 			bumpSignal(a.sig.revConfig)

@@ -22,23 +22,36 @@ var linkDrop = transfer.DropOptions{Formats: []transfer.Format{transfer.URIList,
 
 // linkTarget makes root take links dropped from another app: linkOver says
 // a drag is over it, and a drop goes to dropLinks. Files dragged from
-// Finder come as a URI list too, and are no links.
+// Finder come as a URI list too, and are no links. ScreenSetup suppresses
+// link drags and drops so first-run setup, locked upgrade guides, and
+// re-opened setup never start downloads or mutate home's field underneath.
 func (a *App) linkTarget(root ui.Element) {
 	c := ui.Current()
+	a.ensureSignals()
+	onDrop := func(d transfer.Drop) {
+		a.linkOver = false
+		a.ensureSignals()
+		a.sig.linkOver.Set(false)
+		if a.Screen == ScreenSetup {
+			return
+		}
+		a.dropLinks(c.Now(), d.Data)
+		a.Sync()
+	}
 	root.OnDataDragOver(func(offer transfer.Offer, over bool) {
-		next := over && !slices.Contains(offer.Formats, transfer.FileList)
+		next := over && a.Screen != ScreenSetup && !slices.Contains(offer.Formats, transfer.FileList)
 		if a.linkOver != next {
 			a.linkOver = next
 			a.ensureSignals()
 			a.sig.linkOver.Set(next)
 		}
 	})
-	root.OnDataDrop(linkDrop, func(d transfer.Drop) {
-		a.linkOver = false
-		a.ensureSignals()
-		a.sig.linkOver.Set(false)
-		a.dropLinks(c.Now(), d.Data)
-		a.Sync()
+	ui.Effect(func() {
+		if a.sig.screen.Get() == ScreenSetup {
+			root.OnDataDrop(transfer.DropOptions{}, nil)
+			return
+		}
+		root.OnDataDrop(linkDrop, onDrop)
 	})
 }
 
@@ -48,8 +61,12 @@ func (a *App) linkTarget(root ui.Element) {
 // same questions; several go to home's field, to start from its dock;
 // anything else is ignored.
 func (a *App) dropLinks(now time.Time, d transfer.Data) {
+	if a.Screen == ScreenSetup {
+		return
+	}
 	text := droppedText(d)
 	if parsed, ok := store.StandaloneISRC(text); ok {
+		a.clearDropState()
 		a.Go(ScreenHome)
 		a.Store.SetOmniText(parsed.Canonical())
 		return
@@ -59,15 +76,28 @@ func (a *App) dropLinks(now time.Time, d transfer.Data) {
 	case 0:
 	case 1:
 		url := links[0]
-		a.dropping, a.dropSince = url, now
-		a.Store.LookupOne(url, func(l client.Lookup) {
-			if a.dropping != url {
-				return // another drop came since
+		a.dropSeq++
+		seq := a.dropSeq
+		a.setDropState(url, now)
+		if !a.Store.LookupOne(url, func(l client.Lookup, err error) {
+			if a.dropSeq != seq {
+				return // another drop or store reset came since
 			}
-			a.dropping = ""
+			a.clearDropState()
+			if err != nil {
+				a.Store.LookupError(err)
+				return
+			}
+			if a.Screen == ScreenSetup {
+				a.Sync()
+				return
+			}
 			a.openOrDownload(lookupHit(url, l, a.Store.ResourceFor(l)))
-		})
+		}) {
+			a.clearDropState()
+		}
 	default:
+		a.clearDropState()
 		var urls []string
 		for _, l := range a.Store.Omni.Links {
 			urls = append(urls, l.URL)
@@ -75,6 +105,29 @@ func (a *App) dropLinks(now time.Time, d transfer.Data) {
 		a.Go(ScreenHome)
 		a.Store.SetOmniText(strings.Join(append(urls, links...), "\n"))
 	}
+}
+
+func (a *App) setDropState(url string, now time.Time) {
+	a.dropping, a.dropSince = url, now
+	if a.Store != nil {
+		a.dropConnGen = a.Store.ConnGen()
+	}
+	a.ensureSignals()
+	a.sig.dropping.Set(url)
+	var dropNano int64
+	if !now.IsZero() {
+		dropNano = now.UnixNano()
+	}
+	a.sig.dropSinceNano.Set(dropNano)
+}
+
+func (a *App) clearDropState() {
+	a.dropSeq++
+	a.dropping = ""
+	a.dropSince = time.Time{}
+	a.ensureSignals()
+	a.sig.dropping.Set("")
+	a.sig.dropSinceNano.Set(0)
 }
 
 // droppedText is the text of a drop: its links and its plain text.

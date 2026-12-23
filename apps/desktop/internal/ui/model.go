@@ -96,6 +96,23 @@ type Actions interface {
 	// and posts it to POST /api/v1/config/import, updating the store snapshot.
 	// cancelled is true when the user dismisses the file picker.
 	ImportPortableConfig(done func(res client.ConfigImportResult, cancelled bool, errText string))
+	// CanManageLocalCredentials reports whether in-process local account
+	// credential export, import, and locked-account reset are available
+	// (true only when Desktop owns its embedded backend).
+	CanManageLocalCredentials() bool
+	// ExportAccountBundle exports validated plaintext credentials for selector
+	// into a user-chosen .zip file (0600 permissions) off the UI thread.
+	// Both arguments are empty when cancelled.
+	ExportAccountBundle(selector, defaultName string, done func(savedName, errText string))
+	// ImportAccountBundle opens a native file picker (.zip or raw .json files)
+	// and imports the account in-process.
+	ImportAccountBundle(done func(res AccountImportResult))
+	// ImportWrapperDir opens a native folder picker for a legacy Wrapper or
+	// Native Lite data directory and imports the account in-process.
+	ImportWrapperDir(done func(res AccountImportResult))
+	// ResetLockedAccount explicitly removes confirmed credential files for a
+	// locked account in-process so the user can sign in again.
+	ResetLockedAccount(selector string, done func(errText string))
 	// OpenURL opens a web page in the browser.
 	OpenURL(url string)
 	// ChosenLocale returns the explicit locale chosen by the user, or "" while
@@ -127,6 +144,19 @@ type Actions interface {
 	UninstallFontPack()
 	// PlexFontsReady reports whether IBM Plex Sans SC/JP faces are loaded.
 	PlexFontsReady() bool
+}
+
+// AccountImportResult reports the outcome of an in-process account credential
+// bundle import.
+type AccountImportResult struct {
+	Cancelled      bool
+	Exists         bool
+	AccountID      string
+	AccountName    string
+	Region         string
+	Warnings       []string
+	Err            string
+	RetryOverwrite func(done func(AccountImportResult))
 }
 
 // App is the main window's view and the state of its screens. Use it on the
@@ -351,14 +381,19 @@ type App struct {
 	qd queueDrag
 	// linkOver is set while links dragged from another app are over the
 	// window; dropping is the dropped link being looked up since
-	// dropSince.
-	linkOver  bool
-	dropping  string
-	dropSince time.Time
+	// dropSince, tracked by monotonic request id dropSeq and store
+	// connection generation dropConnGen.
+	linkOver    bool
+	dropping    string
+	dropSince   time.Time
+	dropSeq     uint64
+	dropConnGen uint64
 	// hookAsk is the hook sheet that is up, or nil.
 	hookAsk *hookSheet
 	// ruleAsk is the processing-rule sheet that is up, or nil.
 	ruleAsk *ruleSheet
+	// updateNotesOpen shows the in-app structured release notes dialog.
+	updateNotesOpen bool
 	// nowShown is the job the sidebar's now card shows, kept while the
 	// card closes after it.
 	nowShown *store.Job
@@ -514,6 +549,13 @@ func (a *App) autoFocusHome() bool {
 func (a *App) Go(s Screen) { a.goScreen(s, a.autoFocusHome()) }
 
 func (a *App) goScreen(s Screen, focusHome bool) {
+	if a.SetupBlocksNavigation() {
+		return
+	}
+	a.goScreenAllowed(s, focusHome)
+}
+
+func (a *App) goScreenAllowed(s Screen, focusHome bool) {
 	if s == ScreenSettings && a.sig.ctx != nil && a.Screen != ScreenSettings && a.Screen != ScreenSetup && a.settingsNeedsWarm() {
 		if a.Settings.Mode == "" && !a.set.pinSet {
 			a.showSection("connection")
@@ -555,6 +597,9 @@ func (a *App) enterScreenNow(s Screen, focusHome bool) {
 // push shows s, which Back leaves for the screen shown now. Setup is left
 // behind: Back never returns to it.
 func (a *App) push(s Screen) {
+	if a.SetupBlocksNavigation() {
+		return
+	}
 	a.closeSidebarDrawer()
 	a.cancelSettingsWarm()
 	if a.Screen == ScreenHome && s != ScreenHome {

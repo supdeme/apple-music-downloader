@@ -19,6 +19,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"amdl/apps/desktop/internal/artwork"
+	"amdl/apps/desktop/internal/brand"
 	"amdl/apps/desktop/internal/cliinstall"
 	"amdl/apps/desktop/internal/mode"
 	"amdl/apps/desktop/internal/motion"
@@ -144,11 +145,13 @@ type App struct {
 	quitting       bool
 	quitCh         chan struct{}
 	// menuSet is set once the menu bar is installed, with the sidebar's
-	// state, locale, and CLI install state its items name (syncMenu).
-	menuSet, menuSidebar bool
-	menuLocale           string
-	menuCLIState         cliinstall.State
-	menuCLIBusy          bool
+	// state, setup containment, locale, and CLI install state its items name
+	// (syncMenu).
+	menuSet, menuSidebar          bool
+	menuSetupBlocked, menuInSetup bool
+	menuLocale                    string
+	menuCLIState                  cliinstall.State
+	menuCLIBusy                   bool
 	// cliStatus is the cached desktop-bundled `amdl` CLI install status.
 	cliStatus cliinstall.Status
 	cliBusy   bool
@@ -157,6 +160,10 @@ type App struct {
 	fontPack fontPackHost
 	// appearance is the theme source last handed to MyGo (syncAppearance).
 	appearance mygo.ThemeSource
+	// iconSynced / iconDark track the last appearance applied to the runtime
+	// Dock / taskbar / tray icons so theme updates stay idempotent.
+	iconSynced bool
+	iconDark   bool
 	// stopSafeArea detaches browser safe-area/visualViewport listeners on quit.
 	stopSafeArea func()
 }
@@ -468,7 +475,11 @@ func (a *App) ready() {
 	a.stopSafeArea = a.watchWebSafeArea()
 	mygo.Theme.OnUpdated(func() {
 		opaque := a.opaque()
-		a.post(func() { a.view.SetOpaque(opaque) })
+		dark := mygo.Theme.IsDark()
+		a.post(func() {
+			a.view.SetOpaque(opaque)
+			a.syncAppIcon(dark)
+		})
 	})
 	mygo.App.OnLocaleChanged(func(string) {
 		a.post(func() {
@@ -480,6 +491,7 @@ func (a *App) ready() {
 			}
 		})
 	})
+	initialDark := mygo.Theme.IsDark()
 	a.shell = shell.New(shell.Options{
 		Open:               a.showWindow,
 		OpenJob:            func(id string) { a.view.OpenJob(id); a.showWindow() },
@@ -488,8 +500,10 @@ func (a *App) ready() {
 		Notify:             func() bool { return a.settings.Notify },
 		KeepAwake:          func() bool { return a.settings.KeepAwake },
 		OnPermissionChange: a.handleBrowserNotificationPermissionChange,
+		InitialDark:        initialDark,
 		Log:                a.log,
 	})
+	a.syncAppIcon(initialDark)
 	a.store.SetNotifier(a.shell)
 	if runtime.GOOS == "darwin" && a.demo == nil && a.opts.Shots == "" && a.opts.Preview == "" {
 		a.notch = newNotchHost(a)
@@ -652,8 +666,32 @@ func (a *App) opaque() bool {
 func (a *App) syncAppearance() {
 	if src := appearanceOf(a.view); src != a.appearance {
 		a.appearance = src
-		go mygo.Theme.SetSource(src)
+		go func() {
+			mygo.Theme.SetSource(src)
+			dark := mygo.Theme.IsDark()
+			a.post(func() { a.syncAppIcon(dark) })
+		}()
 	}
+}
+
+// syncAppIcon updates the runtime Dock / taskbar icon and non-template tray
+// icon to match AMDL's light (Apple Ceramic) or dark (Anodized Matte) theme.
+func (a *App) syncAppIcon(dark bool) {
+	if a.iconSynced && a.iconDark == dark {
+		return
+	}
+	a.iconSynced = true
+	a.iconDark = dark
+	if runtime.GOOS == "js" || a.opts.Shots != "" || a.opts.Preview != "" {
+		return
+	}
+	if a.shell != nil {
+		a.shell.SetDark(dark)
+	}
+	iconPNG := brand.DockIcon(runtime.GOOS, dark)
+	go func() {
+		_ = mygo.App.Dock.SetIcon(iconPNG)
+	}()
 }
 
 // appearanceOf is the appearance v shows: the screenshots' or the

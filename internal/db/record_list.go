@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -87,12 +88,6 @@ type RecordListItem[T any] struct {
 	ActivityAt time.Time
 }
 
-// activitySQL is a record r's ActivityAt, of kind.
-func activitySQL(kind domain.ResourceKind) string {
-	return `COALESCE((SELECT MAX(COALESCE(a.finished_at, a.updated_at)) FROM runs a WHERE a.resource_kind = '` + string(kind) +
-		`' AND a.resource_id = r.id), r.added_at)`
-}
-
 // RecordActivity is the ActivityAt of record kind id.
 func (s *Store) RecordActivity(ctx context.Context, kind domain.ResourceKind, id string) (time.Time, error) {
 	table, err := recordTable(kind)
@@ -100,7 +95,7 @@ func (s *Store) RecordActivity(ctx context.Context, kind domain.ResourceKind, id
 		return time.Time{}, err
 	}
 	var at string
-	err = s.readDB.QueryRowContext(ctx, `SELECT `+activitySQL(kind)+` FROM `+table+` r WHERE r.id = ?`, id).Scan(&at)
+	err = s.readDB.QueryRowContext(ctx, `SELECT r.activity_at FROM `+table+` r WHERE r.id = ?`, id).Scan(&at)
 	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, ErrRecordNotFound
 	}
@@ -121,6 +116,142 @@ func (s *Store) ListPlaylists(ctx context.Context, f RecordFilter) ([]RecordList
 // ListMusicVideos is ListAlbums for music-video records.
 func (s *Store) ListMusicVideos(ctx context.Context, f RecordFilter) ([]RecordListItem[domain.MusicVideo], int, error) {
 	return listRecords(ctx, s, domain.ResourceMusicVideo, musicVideoColumns, f, scanMusicVideo)
+}
+
+// CorruptRecordsError reports per-record JSON decode failures (corrupt artwork
+// or overrides columns) encountered during a batch lookup. The returned map
+// still contains every healthy record found across all chunks; callers that
+// can tolerate unreadable records (such as the SSE overview feed) may inspect
+// Errors via errors.As while treating any other error as a genuine store/IO
+// failure.
+type CorruptRecordsError struct {
+	Kind   domain.ResourceKind
+	Errors map[string]error
+}
+
+func (e *CorruptRecordsError) Error() string {
+	if e == nil || len(e.Errors) == 0 {
+		return "corrupt records"
+	}
+	ids := make([]string, 0, len(e.Errors))
+	for id := range e.Errors {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return fmt.Sprintf("corrupt %s records (%d): %v", e.Kind, len(ids), e.Errors[ids[0]])
+}
+
+// Unwrap exposes the per-record decode errors for errors.Is and errors.As.
+func (e *CorruptRecordsError) Unwrap() []error {
+	if e == nil || len(e.Errors) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(e.Errors))
+	for id := range e.Errors {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	errs := make([]error, len(ids))
+	for i, id := range ids {
+		errs[i] = e.Errors[id]
+	}
+	return errs
+}
+
+// Has reports whether id existed in the batch query but failed JSON decoding.
+func (e *CorruptRecordsError) Has(id string) bool {
+	if e == nil {
+		return false
+	}
+	_, ok := e.Errors[id]
+	return ok
+}
+
+func isRecordDecodeErr(err error) bool {
+	return errors.Is(err, ErrCorruptArtwork) || errors.Is(err, ErrCorruptOverrides)
+}
+
+// ListAlbumsByIDs returns the album records among ids with their ActiveJobID
+// and ActivityAt, keyed by id; missing ids are omitted. Records whose artwork
+// or overrides JSON fails to decode are skipped and reported together in a
+// *CorruptRecordsError while healthy records across all chunks are still
+// returned.
+func (s *Store) ListAlbumsByIDs(ctx context.Context, ids []string) (map[string]RecordListItem[domain.Album], error) {
+	return listRecordsByIDs(ctx, s, domain.ResourceAlbum, albumColumns, ids, scanAlbum, func(a domain.Album) string { return a.ID })
+}
+
+// ListPlaylistsByIDs is ListAlbumsByIDs for playlist records.
+func (s *Store) ListPlaylistsByIDs(ctx context.Context, ids []string) (map[string]RecordListItem[domain.Playlist], error) {
+	return listRecordsByIDs(ctx, s, domain.ResourcePlaylist, playlistColumns, ids, scanPlaylist, func(p domain.Playlist) string { return p.ID })
+}
+
+// ListMusicVideosByIDs is ListAlbumsByIDs for music-video records.
+func (s *Store) ListMusicVideosByIDs(ctx context.Context, ids []string) (map[string]RecordListItem[domain.MusicVideo], error) {
+	return listRecordsByIDs(ctx, s, domain.ResourceMusicVideo, musicVideoColumns, ids, scanMusicVideo, func(mv domain.MusicVideo) string { return mv.ID })
+}
+
+func listRecordsByIDs[T any](ctx context.Context, s *Store, kind domain.ResourceKind, columns string, ids []string,
+	scan func(jobScanner) (T, error), idOf func(T) string) (map[string]RecordListItem[T], error) {
+	ids = uniqueStrings(ids)
+	out := make(map[string]RecordListItem[T], len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	table, err := recordTable(kind)
+	if err != nil {
+		return nil, err
+	}
+	projection, from := qualifyColumns("r.", columns), table+" r"
+	if kind == domain.ResourceMusicVideo {
+		projection += videoFileColumns
+		from += videoFileJoin
+	}
+	selectPrefix := `SELECT ` + projection + `,
+		COALESCE((SELECT j.id FROM runs j WHERE j.resource_kind = '` + string(kind) + `' AND j.resource_id = r.id AND j.status IN ('queued','running') LIMIT 1), ''),
+		r.activity_at
+		FROM ` + from + ` WHERE r.id IN (`
+	var corrupt map[string]error
+	const chunk = 500
+	for start := 0; start < len(ids); start += chunk {
+		batch := ids[start:min(start+chunk, len(ids))]
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			args[i] = id
+		}
+		rows, err := s.readDB.QueryContext(ctx, selectPrefix+placeholders(len(batch))+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var item RecordListItem[T]
+			var activity string
+			item.Record, err = scan(scannerFunc(func(dest ...any) error {
+				return rows.Scan(append(dest, &item.ActiveJobID, &activity)...)
+			}))
+			if err != nil {
+				if isRecordDecodeErr(err) {
+					if corrupt == nil {
+						corrupt = make(map[string]error)
+					}
+					corrupt[idOf(item.Record)] = err
+					continue
+				}
+				rows.Close()
+				return nil, err
+			}
+			item.ActivityAt = parseTime(activity)
+			out[idOf(item.Record)] = item
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	if len(corrupt) > 0 {
+		return out, &CorruptRecordsError{Kind: kind, Errors: corrupt}
+	}
+	return out, nil
 }
 
 // ListRecordIDs returns only the ids of records of kind matching f, skipping
@@ -174,24 +305,11 @@ func listRecords[T any](ctx context.Context, s *Store, kind domain.ResourceKind,
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table+` r`+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	order, err := recordOrder(kind, f.Sort)
+	query, queryArgs, err := listRecordsQuery(kind, table, columns, f, where, args)
 	if err != nil {
 		return nil, 0, err
 	}
-	projection, from := qualifyColumns("r.", columns), table+" r"
-	if kind == domain.ResourceMusicVideo {
-		projection += videoFileColumns
-		from += videoFileJoin
-	}
-	query := `SELECT ` + projection + `,
-		COALESCE((SELECT j.id FROM runs j WHERE j.resource_kind = '` + string(kind) + `' AND j.resource_id = r.id AND j.status IN ('queued','running') LIMIT 1), ''),
-		` + activitySQL(kind) + ` AS activity_at
-		FROM ` + from + where + ` ORDER BY ` + order
-	if f.Limit > 0 {
-		query += ` LIMIT ? OFFSET ?`
-		args = append(args, f.Limit, f.Offset)
-	}
-	rows, err := tx.QueryContext(ctx, query, args...)
+	rows, err := tx.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -210,6 +328,27 @@ func listRecords[T any](ctx context.Context, s *Store, kind domain.ResourceKind,
 		out = append(out, item)
 	}
 	return out, total, rows.Err()
+}
+
+func listRecordsQuery(kind domain.ResourceKind, table, columns string, f RecordFilter, where string, args []any) (string, []any, error) {
+	order, err := recordOrder(kind, f.Sort)
+	if err != nil {
+		return "", nil, err
+	}
+	projection, from := qualifyColumns("r.", columns), table+" r"
+	if kind == domain.ResourceMusicVideo {
+		projection += videoFileColumns
+		from += videoFileJoin
+	}
+	query := `SELECT ` + projection + `,
+		COALESCE((SELECT j.id FROM runs j WHERE j.resource_kind = '` + string(kind) + `' AND j.resource_id = r.id AND j.status IN ('queued','running') LIMIT 1), ''),
+		r.activity_at
+		FROM ` + from + where + ` ORDER BY ` + order
+	if f.Limit > 0 {
+		query += ` LIMIT ? OFFSET ?`
+		args = append(args, f.Limit, f.Offset)
+	}
+	return query, args, nil
 }
 
 // qualifyColumns qualifies each column of a comma-separated list.
@@ -289,7 +428,7 @@ func recordOrder(kind domain.ResourceKind, sort RecordSort) (string, error) {
 		}
 		return `r.release_date DESC, r.id`, nil
 	case SortActivity:
-		return `activity_at DESC, r.id`, nil
+		return `r.activity_at DESC, r.id`, nil
 	}
 	return "", fmt.Errorf("unknown record sort %q", sort)
 }

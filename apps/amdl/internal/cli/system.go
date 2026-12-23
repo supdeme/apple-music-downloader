@@ -284,7 +284,7 @@ func systemTestNetworkCmd(fs *flag.FlagSet) func(e *env, args []string) error {
 		value    string
 		valueSet bool
 	)
-	fs.Func("value", "candidate proxy URL, media CDN IP(s), or remote wrapper URL (omit to probe the saved config without exposing credentials; pass \"\" to test direct/system DNS)", func(s string) error {
+	fs.Func("value", "candidate proxy URL, media CDN IP(s), or remote decryption backend URL (omit to probe the saved config without exposing credentials; pass \"\" to test direct/system DNS)", func(s string) error {
 		value = s
 		valueSet = true
 		return nil
@@ -459,10 +459,11 @@ func serveLocal(e *env, background bool, listen string, withConsole bool, wasmDi
 		return err
 	}
 	b := local.Backend{
-		Dirs:        dirs,
-		LogOutput:   os.Stdout,
-		WASMDir:     or(wasmDir, e.Getenv("AMDL_WASM_DIR")),
-		WASMBaseURL: e.Getenv("AMDL_WASM_BASE_URL"),
+		Dirs:            dirs,
+		LogOutput:       os.Stdout,
+		WASMDir:         or(wasmDir, e.Getenv("AMDL_WASM_DIR")),
+		WASMBaseURL:     e.Getenv("AMDL_WASM_BASE_URL"),
+		CredentialVault: e.CredentialVault,
 	}
 	if withConsole {
 		b.Console = console.Handler()

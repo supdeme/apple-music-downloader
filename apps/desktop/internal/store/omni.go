@@ -63,6 +63,11 @@ type Link struct {
 	Lookup client.Lookup
 	// Err says why the preview failed.
 	Err string
+	// ErrCode is the backend API error code when the preview failed (e.g.
+	// "catalog_not_found", "upstream_timeout"), or "" for transport errors.
+	ErrCode string
+
+	lookingUp bool
 }
 
 // linkPattern finds Apple Music links and isrc: tokens in pasted text.
@@ -132,53 +137,100 @@ func (s *Store) SetOmniText(text string) {
 	}
 	o.Text = text
 	o.Result = nil
-	// A new array: a view ranging over the links when one of its rows'
-	// remove buttons changes the text goes on over the links it began with.
+	// Keep failures on screen only while their URL remains in the field.
+	// Removing and re-pasting a URL must still start a fresh lookup.
+	visible := make(map[string]*Link, len(o.Links))
+	for _, l := range o.Links {
+		visible[l.URL] = l
+	}
 	o.Links = nil
 	s.markDirty(DirtyOmni)
-	var fresh []*Link
+	pending := false
 	if _, singleISRC := StandaloneISRC(text); !singleISRC {
 		for _, u := range FindLinks(text) {
-			l := o.cache[u]
+			l := visible[u]
+			if l == nil {
+				l = o.cache[u]
+			}
 			if l == nil {
 				l = &Link{URL: u}
-				o.cache[u] = l
-				fresh = append(fresh, l)
+			}
+			if l.State == LinkPending && !l.lookingUp {
+				pending = true
 			}
 			o.Links = append(o.Links, l)
 		}
 	}
-	if len(fresh) == 0 || s.client == nil {
+	if !pending || s.client == nil {
 		return
 	}
 	o.gen++
 	gen, c, ctx := o.gen, s.client, s.ctx
-	time.AfterFunc(lookupDelay, func() {
+	s.after(lookupDelay, func() {
 		s.postIf(ctx, func() {
 			if s.Omni.gen != gen {
 				return // the text changed again; that change looks them up
 			}
-			for _, l := range fresh {
-				s.lookup(ctx, c, l)
+			for _, l := range s.Omni.Links {
+				if l.State == LinkPending {
+					s.lookup(ctx, c, l)
+				}
 			}
 		})
 	})
 }
 
-func (s *Store) lookup(ctx context.Context, c *client.Client, l *Link) {
-	if l.State != LinkPending {
+// RetryLink resets a failed link matching url to LinkPending, clears Err, and
+// starts a fresh lookup immediately without waiting for lookupDelay.
+func (s *Store) RetryLink(url string) {
+	if s.client == nil || s.ctx == nil {
 		return
 	}
+	for _, l := range s.Omni.Links {
+		if l.URL != url || l.State != LinkFailed {
+			continue
+		}
+		l.State = LinkPending
+		l.Err = ""
+		l.ErrCode = ""
+		s.markDirty(DirtyOmni)
+		s.lookup(s.ctx, s.client, l)
+		return
+	}
+}
+
+func (s *Store) requeuePendingLinks() {
+	if s.client == nil || s.ctx == nil {
+		return
+	}
+	for _, l := range s.Omni.Links {
+		if l.State == LinkPending {
+			s.lookup(s.ctx, s.client, l)
+		}
+	}
+}
+
+func (s *Store) lookup(ctx context.Context, c *client.Client, l *Link) {
+	if l.State != LinkPending || l.lookingUp {
+		return
+	}
+	// Manual retries and delayed lookups share the same in-flight entry.
+	s.Omni.cache[l.URL] = l
+	l.lookingUp = true
 	go func() {
 		res, err := c.Lookup(ctx, l.URL)
 		s.postIf(ctx, func() {
+			l.lookingUp = false
 			switch {
 			case err == nil:
-				l.State, l.Lookup = LinkReady, res
+				l.State, l.Lookup, l.Err, l.ErrCode = LinkReady, res, "", ""
 			case client.ErrorCode(err) == "invalid_request":
-				l.State, l.Err = LinkUnsupported, Reason(err)
+				l.State, l.Err, l.ErrCode = LinkUnsupported, Reason(err), "invalid_request"
 			default:
-				l.State, l.Err = LinkFailed, Reason(err)
+				l.State, l.Err, l.ErrCode = LinkFailed, Reason(err), client.ErrorCode(err)
+				if s.Omni.cache[l.URL] == l {
+					delete(s.Omni.cache, l.URL)
+				}
 			}
 			s.markDirty(DirtyOmni)
 		})
@@ -227,25 +279,26 @@ func parseLink(u string) (typ, id string, ok bool) {
 	return m[1], m[2], true
 }
 
-// LookupOne previews url apart from the field, as a link dropped on the
-// window, and hands the preview to then on the UI thread; a failure is the
-// notice.
-func (s *Store) LookupOne(url string, then func(client.Lookup)) {
+// LookupOne previews a dropped link and reports whether the lookup started.
+// The caller checks that the drop is still current before showing errors.
+func (s *Store) LookupOne(url string, then func(client.Lookup, error)) bool {
 	c, ctx := s.client, s.ctx
 	if c == nil {
-		return
+		return false
 	}
 	go func() {
 		res, err := c.Lookup(ctx, url)
 		s.postIf(ctx, func() {
-			if err != nil {
-				s.setNotice(err.Error(), true)
-				return
+			if then != nil {
+				then(res, err)
 			}
-			then(res)
 		})
 	}()
+	return true
 }
+
+// LookupError shows the failure of the current dropped link.
+func (s *Store) LookupError(err error) { s.setNotice(err.Error(), true) }
 
 // ResourceFor is the record mark of what a preview names, with the
 // newest news; nil for none.

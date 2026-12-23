@@ -337,7 +337,9 @@ func TestExplanatoryTextSingleLine(t *testing.T) {
 			a.SwitchToClassicConsole = nil
 
 			// --- 2. Settings screens (Migrations + all configField helps) ---
-			sa, _ := newTestApp(remoteSettings())
+			sa, saAct := newTestApp(remoteSettings())
+			saAct.localCreds = true
+			sa.set.wrapperImport.warning = locales.MigrationWrapperExpiredHint()
 			sa.Store.Server.Read = time.Now()
 			sa.Store.Server.Wrapper = &client.WrapperStatus{Ready: true, LoggedIn: true}
 			sa.Store.Server.Accounts = []client.Account{{ID: "a1", Region: "jp"}}
@@ -380,6 +382,8 @@ func TestExplanatoryTextSingleLine(t *testing.T) {
 			stt.Frame()
 
 			assertOneLine(stt, "settings-migrations-sub", locales.SettingsMigrationsSub(), 12.5, 1.45)
+			assertOneLine(stt, "settings-migration-wrapper-sub", locales.MigrationWrapperSub(), 12, 1.45)
+			assertOneLine(stt, "settings-migration-wrapper-expired", locales.MigrationWrapperExpiredHint(), 12, 1.45)
 			assertOneLine(stt, "settings-flac-conversion", locales.FieldLosslessFormatHelp(), 12, 1.45)
 			assertOneLine(stt, "settings-flac-png-warning", locales.FieldFLACPNGWarning(), 12, 1.45)
 			assertOneLine(stt, "settings-flac-migrate-count", locales.FieldFLACMigratePromptCount(588), 12, 1.45)
@@ -387,6 +391,7 @@ func TestExplanatoryTextSingleLine(t *testing.T) {
 			assertOneLine(stt, "settings-library-intervals", locales.FieldGroupSyncHint(), 12, 1.45)
 			assertOneLineInBox("settings-requires-local-account", locales.SettingsRequiresLocalAccount(), 420, 11.5, 1.45)
 			assertOneLineInBox("settings-local-account-only", locales.FieldLocalAccountOnly(), 240, 11.5, 1.45)
+			assertOneLineInBox("drm-pool-needs-license-backend", locales.DrmPoolNeedsLicenseBackend(), 700, 11.5, 1.45)
 			assertOneLineInBox("player-video-preview-account", locales.PlayerVideoPreviewAccount(), 560, 12, 1.45)
 			assertOneLineInBox("player-video-preview-browser", locales.PlayerVideoPreviewBrowser(), 560, 12, 1.45)
 			assertOneLineInBox("player-video-preview-unavailable", locales.PlayerVideoPreviewUnavailable(), 560, 12, 1.45)
@@ -452,6 +457,19 @@ func TestExplanatoryTextSingleLine(t *testing.T) {
 			assertOneLineInBox("remote-wrapper-paused-detail", locales.RemoteWrapperPausedDetail(), 520, 11.5, 1.45)
 			assertOneLineInBox("account-notice-limit", locales.AccountNoticeDeviceLimit(), 742, 12, 1.45)
 			assertOneLineInBox("account-notice-login", locales.AccountNoticeNeedsLogin(), 742, 12, 1.45)
+			assertOneLineInBox("account-notice-locked", locales.AccountNoticeLocked(), 742, 12, 1.45)
+			for name, txt := range map[string]string{
+				"account-prot-keychain":    locales.AccountProtectionKeychain(),
+				"account-prot-wincred":     locales.AccountProtectionWinCred(),
+				"account-prot-linux":       locales.AccountProtectionLinuxKeyring(),
+				"account-prot-env":         locales.AccountProtectionEnvKey(),
+				"account-prot-file":        locales.AccountProtectionFile(),
+				"account-prot-unsupported": locales.AccountProtectionFileUnsupported(),
+				"account-prot-canceled":    locales.AccountProtectionFileCanceled(),
+				"account-prot-degraded":    locales.AccountProtectionFileDegraded(),
+			} {
+				assertOneLineInBox(name, txt, 720, 12.5, 1.45)
+			}
 			for name, txt := range map[string]string{
 				"storage-same-disk":           locales.StorageSameDiskBody(),
 				"storage-same-fs":             locales.StorageSameFSBody(),
@@ -466,6 +484,10 @@ func TestExplanatoryTextSingleLine(t *testing.T) {
 				"settings-notify-web-denied":  locales.SettingsNotifyWebDeniedHelp(),
 				"settings-notify-web-insec":   locales.SettingsNotifyWebInsecureHelp(),
 				"settings-notify-web-unsup":   locales.SettingsNotifyWebUnsupportedHelp(),
+				"browser-files-hint":          locales.BrowserFilesHint(),
+				"browser-files-zip-only":      locales.BrowserFilesZipOnly(),
+				"browser-files-prompt":        locales.BrowserFilesPrompt("AMDL"),
+				"browser-files-banner-body":   locales.BrowserFilesPromptBannerBody(),
 			} {
 				assertOneLineInBox(name, txt, 738, 12, 1.45)
 			}
@@ -499,12 +521,15 @@ func TestExplanatoryTextSingleLine(t *testing.T) {
 
 			// --- 6. Confirmation Dialogs, Device Sheet, Library & Artist Dialogs ---
 			for name, txt := range map[string]string{
-				"confirm-folder":      locales.FieldConfirmFolderBody(),
-				"confirm-names":       locales.FieldConfirmNamesBody(),
-				"confirm-move-temp":   locales.StorageConfirmMoveBody(),
-				"account-remove":      locales.AccountRemoveBody(),
-				"account-sync-reset":  locales.AccountSyncResetAccountBody("demo@example.com"),
-				"library-bulk-albums": locales.LibraryBulkAlbumsNote(),
+				"confirm-folder":           locales.FieldConfirmFolderBody(),
+				"confirm-names":            locales.FieldConfirmNamesBody(),
+				"confirm-move-temp":        locales.StorageConfirmMoveBody(),
+				"account-remove":           locales.AccountRemoveBody(),
+				"account-export-warning":   locales.AccountExportBody(),
+				"account-import-overwrite": locales.AccountImportOverwriteBody(),
+				"account-reset-locked":     locales.AccountResetLockedBody(),
+				"account-sync-reset":       locales.AccountSyncResetAccountBody("demo@example.com"),
+				"library-bulk-albums":      locales.LibraryBulkAlbumsNote(),
 			} {
 				assertOneLineInBox(name, txt, 428, 12.5, 1.45)
 			}
@@ -532,6 +557,9 @@ func TestExplanatoryTextSingleLine(t *testing.T) {
 				"library-reason-notoken":  locales.LibraryReasonNoToken(),
 				"library-reason-refused":  locales.LibraryReasonTokenRefused(),
 				"rule-delete":             locales.RuleDeleteBody(),
+				"drm-delete":              locales.DrmDeleteBody(),
+				"theme-delete":            locales.SettingsThemeDeleteBody(),
+				"theme-discard":           locales.SettingsThemeDiscardBody(),
 			} {
 				assertOneLineInBox(name, txt, 428, 12.5, 1.45)
 			}
@@ -584,6 +612,25 @@ func TestExplanatoryTextSingleLine(t *testing.T) {
 			assertOneLineInBox("player-notch-virtual-help", locales.PlayerNotchVirtualHelp(), 620, 12, 1.45)
 			assertOneLineInBox("player-notch-greet-hint", locales.PlayerNotchGreetHint(), 240, 11.5, 1.4)
 			assertOneLineInBox("player-notch-greet-top-hint", locales.PlayerNotchGreetTopHint(), 240, 11.5, 1.4)
+
+			// --- 10. Structured Update Notices & Release Notes Dialog Banners ---
+			// Inside the 640 DIP release notes dialog (640 - 40 pad - 24 banner pad - 25 icon+gap = 551 DIP).
+			for name, txt := range map[string]string{
+				"updates-breaking-banner-paused": locales.UpdatesBreakingBannerAutoPaused(),
+				"updates-breaking-banner":        locales.UpdatesBreakingBanner(),
+				"updates-manual-banner-paused":   locales.UpdatesManualInstallBannerAutoPaused(),
+				"updates-notes-empty":            locales.UpdatesNotesEmpty(),
+			} {
+				assertOneLineInBox(name, txt, 550, 12.5, 1.45)
+			}
+			// Settings -> Updates status line (~430 DIP left of buttons on 1280 DIP desktop).
+			for name, txt := range map[string]string{
+				"updates-avail-breaking":        locales.UpdatesAvailableBreaking("3.0.0"),
+				"updates-avail-breaking-paused": locales.UpdatesAvailableBreakingAutoPaused("3.0.0"),
+				"updates-avail-important":       locales.UpdatesAvailableImportant("2.8.0"),
+			} {
+				assertOneLineInBox(name, txt, 430, 12, 1.4)
+			}
 
 			var maxWidth float32
 			for _, b := range boxes {

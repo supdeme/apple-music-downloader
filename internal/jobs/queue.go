@@ -3,6 +3,8 @@ package jobs
 import (
 	"context"
 	"errors"
+	"maps"
+	"os"
 	"sync"
 	"time"
 
@@ -19,9 +21,10 @@ const queueCapacity = 256
 const claimRetryMax = 30 * time.Second
 
 // waitList is the set of queued jobs, each marked whether RecoverUnfinished
-// admitted it. It is not safe for concurrent use; Manager.mu guards it. Every
-// transition into or out of queued happens under that lock, so the set equals
-// the store's queued rows outside it.
+// admitted it. It is not safe for concurrent use; Manager.stateMu guards it.
+// Every transition into or out of queued happens under Manager.coordMu and
+// updates waitList under Manager.stateMu, so the set equals the store's queued
+// rows outside coordMu.
 type waitList struct {
 	ids       map[string]bool
 	recovered int
@@ -112,10 +115,17 @@ func (m *Manager) RecoverUnfinished(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if m.volatileOutputs {
+		for i := range jobs {
+			if err := m.recoverLostOutputs(ctx, &jobs[i]); err != nil {
+				return 0, err
+			}
+		}
+	}
 	m.submitMu.Lock()
 	defer m.submitMu.Unlock()
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.coordMu.Lock()
+	defer m.coordMu.Unlock()
 	defer m.wake.broadcast()
 	defer m.prefetchWake.broadcast()
 
@@ -149,7 +159,9 @@ func (m *Manager) RecoverUnfinished(ctx context.Context) (int, error) {
 		}
 		// The row is claimable from here on, so it joins the wait list even if
 		// the event below fails: a partial recovery must not strand it.
+		m.stateMu.Lock()
 		m.waiting.add(job.ID, true)
+		m.stateMu.Unlock()
 		recovered++
 		message := "job recovered after backend restart"
 		if err := m.Event(ctx, domain.Event{JobID: job.ID, Type: domain.EventJobRecovered, Message: message, Payload: domain.MarshalEventPayload(job, map[string]any{"message": message})}); err != nil {
@@ -157,6 +169,43 @@ func (m *Manager) RecoverUnfinished(ctx context.Context) (int, error) {
 		}
 	}
 	return recovered, nil
+}
+
+// A ZIP-only browser persists the run in IndexedDB, but not the session's
+// files. Never mistake another run's download history for this run's ZIP.
+func (m *Manager) recoverLostOutputs(ctx context.Context, job *domain.Job) error {
+	if job.CompletedItems+job.SkippedItems == 0 || m.config().Simulate.Enabled {
+		return nil
+	}
+	plan, err := ParsePlan(*job)
+	if err != nil || plan.Scope != ScopeAudio {
+		return nil // Leave invalid plans to the normal run error path.
+	}
+	items, err := m.store.ListItems(ctx, job.ID)
+	if err != nil {
+		return err
+	}
+	var lost []domain.JobItem
+	for _, item := range items {
+		if !item.Finished() || item.OutputPath == "" {
+			continue
+		}
+		if _, err := os.Stat(item.OutputPath); errors.Is(err, os.ErrNotExist) {
+			lost = append(lost, item)
+		} else if err != nil {
+			return err
+		}
+	}
+	if len(lost) == 0 {
+		return nil
+	}
+	m.logger.Info("rebuilding lost outputs for interrupted delivery", "job_id", job.ID, "items", len(lost))
+	if err := m.store.RequeueLostOutputs(ctx, *job, lost, time.Now().UTC()); err != nil {
+		return err
+	}
+	// Report the actual counts: a newer owner may have kept a slot.
+	*job, err = m.store.GetJob(ctx, job.ID)
+	return err
 }
 
 // dispatch serializes claims, not processing. A batch of ready slots wakes
@@ -208,23 +257,33 @@ type claimed struct {
 }
 
 // claimNext marks the first claimable queued job in run order running and
-// registers its cancel func, all under m.mu: Cancel, Retry, Delete, Move and
-// admission take the same lock, so none of them interleaves with a claim. It
-// reports false when no job is claimable, and an error only when the store
-// cannot list the queue. A job that fails to load or to be marked running is
-// passed over until Cancel or Retry touches it (m.unclaimable). Once parent
-// ends nothing more is claimed: such jobs stay queued for the next start.
+// registers its cancel func under coordMu (updating in-memory maps under
+// stateMu): Cancel, Retry, Delete, Move and admission take coordMu, so none of
+// them interleaves with a claim. It reports false when no job is claimable,
+// and an error only when the store cannot list the queue. A job that fails to
+// load or to be marked running is passed over until Cancel or Retry touches it
+// (m.unclaimable). Once parent ends nothing more is claimed: such jobs stay
+// queued for the next start.
 func (m *Manager) claimNext(parent context.Context) (claimed, bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(m.waiting.ids) == 0 || !m.canClaimLocked() {
+	m.coordMu.Lock()
+	defer m.coordMu.Unlock()
+	m.stateMu.Lock()
+	canClaim := len(m.waiting.ids) > 0 && m.canClaimLocked()
+	m.stateMu.Unlock()
+	if !canClaim {
 		return claimed{}, false, nil
 	}
 	for {
 		if parent.Err() != nil {
 			return claimed{}, false, nil
 		}
-		id, found, err := m.store.NextQueuedJobID(parent, m.unclaimable)
+		m.stateMu.Lock()
+		var skip map[string]bool
+		if len(m.unclaimable) > 0 {
+			skip = maps.Clone(m.unclaimable)
+		}
+		m.stateMu.Unlock()
+		id, found, err := m.store.NextQueuedJobID(parent, skip)
 		if err != nil || !found {
 			return claimed{}, false, err
 		}
@@ -244,31 +303,36 @@ func (m *Manager) claimNext(parent context.Context) (claimed, bool, error) {
 			continue
 		}
 		ctx, cancel := context.WithCancelCause(parent)
+		m.stateMu.Lock()
 		m.cancels[id] = cancel
 		m.waiting.remove(id)
 		m.claimSeq++
-		return claimed{job: job, ctx: ctx, cancel: cancel, claimSeq: m.claimSeq}, true, nil
+		seq := m.claimSeq
+		m.stateMu.Unlock()
+		return claimed{job: job, ctx: ctx, cancel: cancel, claimSeq: seq}, true, nil
 	}
 }
 
 // passOver logs a job claimNext could not start and keeps workers off it.
-// Caller holds m.mu.
+// Caller holds coordMu.
 func (m *Manager) passOver(parent context.Context, jobID, op string, err error) {
 	m.logClaimFailure(parent, jobID, op, err)
 	if parent.Err() == nil {
+		m.stateMu.Lock()
 		m.unclaimable[jobID] = true
+		m.stateMu.Unlock()
 	}
 }
 
 // Move places a queued job elsewhere in the run order and returns it as
-// stored. It holds m.mu, so a worker cannot claim the moved job or its anchor
-// half-way. Errors are db.ErrJobNotFound and errors wrapping
+// stored. It holds coordMu, so a worker cannot claim the moved job or its
+// anchor half-way. Errors are db.ErrJobNotFound and errors wrapping
 // db.ErrJobNotQueued. The job_moved events are published to the hub; a move
 // that leaves the job in place records none.
 func (m *Manager) Move(ctx context.Context, jobID string, place db.Placement) (domain.Job, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.coordMu.Lock()
 	job, events, err := m.store.MoveQueuedJob(ctx, jobID, place)
+	m.coordMu.Unlock()
 	if err != nil {
 		if errors.Is(err, db.ErrJobNotFound) {
 			return domain.Job{}, db.ErrJobNotFound

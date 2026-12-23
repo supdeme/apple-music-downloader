@@ -132,12 +132,19 @@ func (s *Store) CancelUnfinishedItemsWithEvents(ctx context.Context, jobID, stat
 	})
 }
 
+// Shared by ordinary retries and lost-output recovery, which have opposite
+// terminal-state predicates. Keep in sync with domain.JobItem.ResetForRetry.
+const resetItemsSQL = `UPDATE run_items
+	SET status=?, download_progress=0, decrypt_progress=0, download_bytes=0,
+		progress_resolved=0, progress_remuxed=0, progress_verified=0, progress_tagged=0, progress_saved=0,
+		codec='', quality_label='', bit_depth=0, sample_rate=0, bitrate=0, file_size=0, alac_damage='', codec_fallback='',
+		lyrics_status='', retry_kind='', attempt=0, max_attempts=0, status_message='', error='', updated_at=?`
+
 // ResetItems returns the items itemIDs of jobID that have not finished (i.e.
 // are neither completed nor skipped_existing) to their pre-download queued
 // state, in one statement per few hundred ids, so callers holding scheduling
 // locks don't pay one round-trip per item on large collections. Other items of
-// the job keep their state. The cleared fields must stay in sync with
-// domain.JobItem.ResetForRetry, which is the per-item form of the same reset.
+// the job keep their state.
 func (s *Store) ResetItems(ctx context.Context, jobID string, itemIDs []string, updatedAt time.Time) error {
 	const chunk = 500
 	for len(itemIDs) > 0 {
@@ -147,11 +154,7 @@ func (s *Store) ResetItems(ctx context.Context, jobID string, itemIDs []string, 
 		for _, id := range ids {
 			args = append(args, id)
 		}
-		if _, err := s.db.ExecContext(ctx, `UPDATE run_items
-			SET status=?, download_progress=0, decrypt_progress=0, download_bytes=0,
-				progress_resolved=0, progress_remuxed=0, progress_verified=0, progress_tagged=0, progress_saved=0,
-				codec='', quality_label='', bit_depth=0, sample_rate=0, bitrate=0, file_size=0, alac_damage='', codec_fallback='',
-				lyrics_status='', retry_kind='', attempt=0, max_attempts=0, status_message='', error='', updated_at=?
+		if _, err := s.db.ExecContext(ctx, resetItemsSQL+`
 			WHERE job_id=? AND status NOT IN (?,?) AND id IN (`+strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")+`)`, args...); err != nil {
 			return err
 		}
@@ -203,32 +206,42 @@ func (s *Store) DeleteItems(ctx context.Context, ids []string) error {
 }
 
 // ItemProgress returns the items of each of jobIDs with only what a job's
-// progress is computed from: status and the progress columns. One query
-// serves a whole list page.
+// progress is computed from: status and the progress columns. Queries are
+// chunked at 500 IDs so large pages stay within SQLite bind limits.
 func (s *Store) ItemProgress(ctx context.Context, jobIDs []string) (map[string][]domain.JobItem, error) {
+	jobIDs = uniqueStrings(jobIDs)
 	out := make(map[string][]domain.JobItem, len(jobIDs))
 	if len(jobIDs) == 0 {
 		return out, nil
 	}
-	args := make([]any, len(jobIDs))
-	for i, id := range jobIDs {
-		args[i] = id
-	}
-	rows, err := s.readDB.QueryContext(ctx, `SELECT job_id,status,download_progress,decrypt_progress,progress_resolved,progress_remuxed,progress_verified,progress_tagged,progress_saved FROM run_items WHERE job_id IN (?`+strings.Repeat(",?", len(jobIDs)-1)+`)`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var it domain.JobItem
-		var status string
-		if err := rows.Scan(&it.JobID, &status, &it.Progress.Download, &it.Progress.Decrypt, &it.Progress.Resolved, &it.Progress.Remuxed, &it.Progress.Verified, &it.Progress.Tagged, &it.Progress.Saved); err != nil {
+	const chunk = 500
+	for start := 0; start < len(jobIDs); start += chunk {
+		batch := jobIDs[start:min(start+chunk, len(jobIDs))]
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			args[i] = id
+		}
+		rows, err := s.readDB.QueryContext(ctx, `SELECT job_id,status,download_progress,decrypt_progress,progress_resolved,progress_remuxed,progress_verified,progress_tagged,progress_saved FROM run_items WHERE job_id IN (`+placeholders(len(batch))+`)`, args...)
+		if err != nil {
 			return nil, err
 		}
-		it.Status = domain.ItemStatus(status)
-		out[it.JobID] = append(out[it.JobID], it)
+		for rows.Next() {
+			var it domain.JobItem
+			var status string
+			if err := rows.Scan(&it.JobID, &status, &it.Progress.Download, &it.Progress.Decrypt, &it.Progress.Resolved, &it.Progress.Remuxed, &it.Progress.Verified, &it.Progress.Tagged, &it.Progress.Saved); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			it.Status = domain.ItemStatus(status)
+			out[it.JobID] = append(out[it.JobID], it)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (s *Store) ListItems(ctx context.Context, jobID string) ([]domain.JobItem, error) {

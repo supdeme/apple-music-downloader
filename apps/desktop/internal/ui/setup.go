@@ -6,6 +6,7 @@ import (
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"amdl/apps/desktop/internal/brand"
 	"amdl/apps/desktop/internal/mode"
 	"amdl/apps/desktop/internal/setup"
 	"amdl/apps/desktop/internal/widgets"
@@ -181,13 +182,29 @@ func (a *App) OpenFirstSetup() {
 	a.Sync()
 }
 
+// SetupBlocksNavigation reports whether ScreenSetup currently blocks external
+// navigation (first-run setup or a locked upgrade wizard).
+func (a *App) SetupBlocksNavigation() bool {
+	if a.Screen != ScreenSetup {
+		return false
+	}
+	return a.su.first || a.Settings.Mode == "" || a.upgradeWizardLocked()
+}
+
+// leaveSetup exits ScreenSetup after an authorized setup completion or
+// dismissal hook has run.
+func (a *App) leaveSetup(s Screen) {
+	a.su.first = false
+	a.goScreenAllowed(s, a.autoFocusHome())
+}
+
 // finishFirstSetup leaves the first-run setup screen for Home and marks
 // browser standalone first-run setup complete when applicable.
 func (a *App) finishFirstSetup() {
 	if a.MarkBrowserSetupDone != nil {
 		a.MarkBrowserSetupDone()
 	}
-	a.Go(ScreenHome)
+	a.leaveSetup(ScreenHome)
 }
 
 // closeSetup leaves the setup screen for where it was opened from, or home.
@@ -196,7 +213,7 @@ func (a *App) closeSetup() {
 	if a.su.first || a.Settings.Mode == "" {
 		back = ScreenHome
 	}
-	a.Go(back)
+	a.leaveSetup(back)
 }
 
 func (a *App) setupScreen() {
@@ -212,7 +229,7 @@ func (a *App) setupScreen() {
 				return
 			}
 		}
-		if !f.first {
+		if !f.first && !a.upgradeWizardLocked() {
 			a.closeSetup()
 		}
 	})
@@ -339,6 +356,22 @@ func (a *App) setupHero(remote bool, title, subtitle string) {
 	a.setupHeroFn(remote, func() (string, string) { return title, subtitle })
 }
 
+// appBrandMark renders AMDL's adaptive light (Apple Ceramic) / dark (Anodized
+// Matte) five-mark squircle icon inside the UI at the requested DIP size.
+func appBrandMark(size, opacity float32, extra ...style.Attr) ui.Element {
+	attrs := make([]style.Attr, 0, len(extra)+4)
+	attrs = append(attrs, style.Width(size), style.Height(size), style.NoShrink(true))
+	if opacity < 1 {
+		attrs = append(attrs, style.Opacity(opacity))
+	}
+	attrs = append(attrs, extra...)
+	return ui.Box().Style(attrs...).Draw(func(p *ui.Painter, r ui.Rect) {
+		if src := brand.MarkImage(p.Theme().Dark); src != nil {
+			p.Image(src, r, ui.Contain)
+		}
+	})
+}
+
 func (a *App) setupHeroFn(remote bool, copyFn func() (title, subtitle string)) {
 	ui.Column().Style(style.Align(style.Center), style.Gap(10), style.Padding(0, 8, 4, 8)).Children(func() {
 		if remote {
@@ -351,24 +384,8 @@ func (a *App) setupHeroFn(remote bool, copyFn func() (title, subtitle string)) {
 				ui.Icon(icServer).Style(style.FontSize(26), style.TextColor(style.RGB(255, 255, 255)))
 			})
 		} else {
-			// Native vector rendition of AMDL's signature four-bar spectrum app icon.
-			rim := adaptiveInk.SetupIconRim
-			ui.Box().Style(
-				style.Width(60), style.Height(60), style.Radius(radiusCover),
-				style.Background(style.Hex("#0a0a0a")),
-				style.BorderWidth(1), style.BorderColor(rim),
-				style.Align(style.Center), style.Justify(style.Center),
-			).Children(func() {
-				ui.Row().Style(style.Height(34), style.Gap(4), style.Align(style.End)).Children(func() {
-					bar := func(h float32, col style.Color) {
-						ui.Box().Style(style.Width(7), style.Height(h), style.Radius(radiusFull), style.Background(col))
-					}
-					bar(20, widgets.IconRose)
-					bar(34, widgets.IconAmber)
-					bar(15, widgets.IconMint)
-					bar(27, widgets.IconIndigo)
-				})
-			})
+			// Adaptive light/dark AMDL five-mark app icon.
+			appBrandMark(60, 1)
 		}
 		a.setupAnimatedHeight("setup-hero-copy", func() {
 			ui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(10)).Children(func() {

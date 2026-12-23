@@ -2,7 +2,6 @@ package ui
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/egoist/mygo/style"
@@ -238,6 +237,9 @@ func (a *App) SidebarShown() bool {
 // ToggleSidebar opens or closes the sidebar, and keeps the choice for the
 // next launch.
 func (a *App) ToggleSidebar() {
+	if a.Screen == ScreenSetup {
+		return
+	}
 	if a.SidebarShown() {
 		a.Settings.HideSidebar, a.openNarrow = true, false
 	} else {
@@ -329,6 +331,7 @@ func (a *App) serverState() serverStatus {
 	default:
 		st.host, st.word, st.tone = locales.SidebarNotConnected(), locales.SidebarSetUp(), toneBad
 	}
+	issue := activeAccountIssue(a.Store.Server.Accounts)
 	switch {
 	case st.tone == toneBad:
 	case a.Act.StartErr() != "":
@@ -339,9 +342,11 @@ func (a *App) serverState() serverStatus {
 		st.word, st.tone = locales.SidebarOffline(), toneBad
 	case a.Store.Conn.Phase == client.Connecting:
 		st.word, st.tone = locales.SidebarConnecting(), toneWait
-	case slices.ContainsFunc(a.Store.Server.Accounts, func(acc client.Account) bool { return acc.DeviceLimitReached }):
+	case issue == accountIssueLocked:
+		st.word, st.tone = locales.SidebarAccountLocked(), toneWait
+	case issue == accountIssueDeviceLimit:
 		st.word, st.tone = locales.SidebarAccountDeviceLimit(), toneWait
-	case slices.ContainsFunc(a.Store.Server.Accounts, func(acc client.Account) bool { return acc.NeedsLogin }):
+	case issue == accountIssueNeedsLogin:
 		st.word, st.tone = locales.SidebarAccountNeedsLogin(), toneWait
 	case a.Store.Server.Health != nil && a.Store.Server.Health.Status != "ok":
 		st.word, st.tone = locales.SidebarCheck(), toneWait
@@ -361,21 +366,28 @@ func (a *App) serverState() serverStatus {
 // restart. Clicking opens Settings → Updates.
 func (a *App) updateSlot() {
 	type updateKey struct {
-		title string
-		sub   string
-		demo  bool
+		title     string
+		sub       string
+		breaking  bool
+		available bool
+		demo      bool
 	}
 	readKey := func() (updateKey, bool) {
 		_ = a.sig.revUpdater.Get()
 		if u := a.Updater; u != nil && u.HasPrompt() {
 			title, sub := locales.SidebarUpdateAvailable(), ""
+			breaking := u.IsBreakingUpdate()
+			available := u.State == updater.PhaseAvailable && u.Available != nil
 			if u.State == updater.PhaseReadyToRestart {
 				title = locales.SidebarUpdateReady()
 				sub = locales.SidebarRestartForVersion(u.Installed)
 			} else if u.Available != nil {
+				if breaking {
+					title = locales.SidebarBreakingUpdate()
+				}
 				sub = "v" + u.Available.Version
 			}
-			return updateKey{title: title, sub: sub}, true
+			return updateKey{title: title, sub: sub, breaking: breaking, available: available}, true
 		}
 		if d := a.BrowserDemo; d != nil && d.AvailableUpdate != nil {
 			if upd := d.AvailableUpdate(); upd != nil && upd.Version != "" {
@@ -405,13 +417,20 @@ func (a *App) updateSlot() {
 				if uk.title == "" {
 					return
 				}
+				softBg, badgeBg, iconFg, subFg, ic := adaptiveInk.AccentSoft, adaptiveInk.Accent, adaptiveInk.AccentInk, adaptiveInk.Accent, icDown
+				if uk.breaking {
+					softBg, badgeBg, iconFg, subFg, ic = adaptiveInk.BadSoft, adaptiveInk.Bad, adaptiveInk.Raise, adaptiveInk.Bad, icWarn
+				}
 				card := ui.ButtonBase().Key("update-prompt").Style(style.Padding(9, 10), style.Gap(10), style.Radius(radiusControl), style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer)).Label(uk.title)
-				paintSideFill(card, adaptiveInk.AccentSoft, adaptiveInk.Track)
+				paintSideFill(card, softBg, adaptiveInk.Track)
 				card.OnClick(func() {
 					if uk.demo {
 						a.GoSettings("connection")
 					} else {
 						a.GoSettings("updates")
+						if uk.available {
+							a.OpenUpdateNotes()
+						}
 					}
 				})
 				card.OnHover(func(in bool) {
@@ -420,13 +439,13 @@ func (a *App) updateSlot() {
 					}
 				})
 				card.Children(func() {
-					ui.Box().Style(style.Width(30), style.Height(30), style.Radius(radiusInner), style.Background(adaptiveInk.Accent), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
-						ui.Icon(icDown).Style(style.FontSize(15), style.TextColor(adaptiveInk.AccentInk))
+					ui.Box().Style(style.Width(30), style.Height(30), style.Radius(radiusInner), style.Background(badgeBg), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
+						ui.Icon(ic).Style(style.FontSize(15), style.TextColor(iconFg))
 					})
 					ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(2)).Children(func() {
 						ui.Text(uk.title).Style(style.FontSize(12.5), style.FontWeight(600), style.SingleLine(true), style.Ellipsis("…"))
 						if uk.sub != "" {
-							metaText(uk.sub, 10.5).Style(style.TextColor(adaptiveInk.Accent), style.SingleLine(true), style.Ellipsis("…"))
+							metaText(uk.sub, 10.5).Style(style.TextColor(subFg), style.SingleLine(true), style.Ellipsis("…"))
 						}
 					})
 				})
@@ -506,9 +525,7 @@ func (a *App) serverCard() {
 		Label(locales.SidebarConnectionSettings())
 	paintSideFill(card, adaptiveInk.Wash, adaptiveInk.Track)
 	card.OnClick(func() {
-		if slices.ContainsFunc(a.Store.Server.Accounts, func(acc client.Account) bool {
-			return acc.DeviceLimitReached || acc.NeedsLogin
-		}) {
+		if activeAccountIssue(a.Store.Server.Accounts) != accountIssueNone {
 			a.GoSettings("account")
 			return
 		}

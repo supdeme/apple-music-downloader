@@ -24,6 +24,38 @@ const strings = {
     "Run AMDL directly in your browser with local-only data.",
   ],
 
+  // Social preview metadata (Open Graph / Twitter Card)
+  ogDemoTitle: [
+    "AMDL Demo — 在浏览器里体验 AMDL",
+    "AMDL Demo — 在瀏覽器裡體驗 AMDL",
+    "AMDL Demo — ブラウザで AMDL を試す",
+    "AMDL Demo — Try AMDL in your browser",
+  ],
+  ogDemoDesc: [
+    "免安装，在浏览器内通过 WebAssembly 运行完整 AMDL 桌面界面：支持无损听歌、MV 播放与下载，数据纯本地留存。",
+    "免安裝，在瀏覽器內透過 WebAssembly 運行完整 AMDL 桌面介面：支援無損聽歌、MV 播放與下載，資料純本機留存。",
+    "インストール不要。WebAssembly で完全な AMDL デスクトップ UI をブラウザ実行。ロスレス再生・MV・ダウンロードに対応、データはローカル完結。",
+    "Run the full AMDL desktop UI in your browser via WebAssembly — zero install, lossless & MV playback, downloads, and local-only data.",
+  ],
+  ogDemoAlt: [
+    "AMDL Demo 预览卡片：在浏览器里免安装运行纯本地双 WebAssembly 架构的 AMDL。",
+    "AMDL Demo 預覽卡片：在瀏覽器裡免安裝運行純本機雙 WebAssembly 架構的 AMDL。",
+    "AMDL Demo プレビューカード：ローカル完結の WebAssembly 構成でブラウザ上から AMDL を体験。",
+    "AMDL Demo preview card: try the full AMDL desktop UI in your browser via WebAssembly with local-only data.",
+  ],
+  ogSelfHostedDesc: [
+    "在浏览器中通过 WebAssembly 运行 AMDL，免安装，账号与下载数据全部留在本地。",
+    "在瀏覽器中透過 WebAssembly 運行 AMDL，免安裝，帳號與下載資料全部留在本機。",
+    "インストール不要でブラウザ上から AMDL を起動。アカウントとデータはすべてローカル完結。",
+    "Run AMDL directly in your browser via WebAssembly — zero install and local-only data.",
+  ],
+  ogSelfHostedAlt: [
+    "AMDL 网页版：在浏览器里运行的纯本地 WebAssembly 应用。",
+    "AMDL 網頁版：在瀏覽器裡運行的純本機 WebAssembly 應用。",
+    "AMDL Web アプリ：ローカル完結でブラウザ上から動作する WebAssembly アプリ。",
+    "AMDL browser app running locally in WebAssembly.",
+  ],
+
   // Page 1 · Overview
   title: ["在浏览器里体验 AMDL", "在瀏覽器裡體驗 AMDL", "ブラウザで AMDL を試す", "Try AMDL in your browser"],
   lead1: [
@@ -34,10 +66,10 @@ const strings = {
   ],
   ovTitle1: ["完整桌面体验", "完整桌面體驗", "フルデスクトップ体験", "Full desktop interface"],
   ovBody1: [
-    "搜索公开目录、浏览专辑与歌词，试听并体验全部交互。",
-    "搜尋公開目錄、瀏覽專輯與歌詞，試聽並體驗全部互動。",
-    "公開カタログの検索・閲覧・再生までそのまま体験できます。",
-    "Search the catalog, browse albums and lyrics, and test the UI.",
+    "搜索公开目录、浏览专辑与歌词，听无损、播 MV 并体验全部交互。",
+    "搜尋公開目錄、瀏覽專輯與歌詞，聽無損、播 MV 並體驗全部互動。",
+    "公開カタログの検索・閲覧に加え、ロスレス再生や MV までそのまま体験できます。",
+    "Search the catalog, browse albums and lyrics, play lossless & MVs, and test the UI.",
   ],
   ovTitle2: ["浏览器沙箱运行", "瀏覽器沙箱運行", "ブラウザ内サンドボックス", "Runs in browser sandbox"],
   ovBody2: [
@@ -52,6 +84,13 @@ const strings = {
     "瀏覽目錄無需帳號，下載或存取資料庫時再按需登入。",
     "閲覧はアカウント不要。ダウンロード時のみアプリ内でログイン。",
     "Browse freely; sign in inside the app only for downloads or library.",
+  ],
+  ovTitle3Proxy: ["免登录即刻体验", "免登入即刻體驗", "ログイン不要ですぐ体験", "No sign-in needed to try"],
+  ovBody3Proxy: [
+    "已接共享演示后端，听歌、播 MV 与下载均可直用；个人资料库再登录。",
+    "已接共享示範後端，聽歌、播 MV 與下載皆可直用；個人資料庫再登入。",
+    "共有デモバックエンド接続済み。再生・MV・保存はそのまま利用可能。",
+    "Shared demo backend pre-connected for music, MVs & downloads; sign in for library.",
   ],
 
   // Page 2 · Local & privacy
@@ -147,19 +186,19 @@ const strings = {
     "静的配信と無状態 /wisp/ 転送のみで、Apple 代理はありません。",
     "Serves static builds and stateless /wisp/ relay, zero Apple proxy.",
   ],
-  depTitle2: ["远程解密默认关闭", "遠端解密預設關閉", "リモート復号は既定オフ", "Remote wrapper off by default"],
+  depTitle2: ["远程解密后端默认关闭", "遠端解密後端預設關閉", "リモート復号バックエンドは既定オフ", "Remote decryption backend off by default"],
   depBody2: [
-    "仅在填写远程 Wrapper 地址与密钥后启用，由浏览器直连。",
-    "僅在填寫遠端 Wrapper 位址與金鑰後啟用，由瀏覽器直連。",
-    "設定で Wrapper URL と鍵を入力したときのみ直接接続します。",
-    "Active only if you enter a Wrapper URL and token, connected directly.",
+    "仅在填写远程解密后端地址与密钥后启用，由浏览器直连。",
+    "僅在填寫遠端解密後端位址與金鑰後啟用，由瀏覽器直連。",
+    "設定でバックエンド URL と鍵を入力したときのみ直接接続します。",
+    "Active only if you enter a backend URL and token, connected directly.",
   ],
-  depTitle2Proxy: ["共享演示解密代理", "共享示範解密代理", "共有デモ用復号プロキシ", "Shared demo decrypt proxy"],
+  depTitle2Proxy: ["共享演示解密后端", "共享示範解密後端", "共有デモ用復号バックエンド", "Shared demo decryption backend"],
   depBody2Proxy: [
-    "默认启用限流代理 %，不经账号密钥，可在设置中关闭或替换。",
-    "預設啟用限流代理 %，不經帳號金鑰，可在設定中關閉或替換。",
-    "制限付き代理 % を既定使用。設定でいつでも無効化・変更可能。",
-    "Uses rate-limited % by default; disable or swap anytime in Settings.",
+    "默认接入限流后端 %，免登录可听无损、播 MV 与下载，可在设置关闭。",
+    "預設接入限流後端 %，免登入可聽無損、播 MV 與下載，可在設定關閉。",
+    "制限付き % に既定接続。ログイン不要で再生・MV・保存が可能（設定で解除可）。",
+    "Uses rate-limited % for sign-in-free playback, MVs & downloads; toggle in Settings.",
   ],
   linkRepo: ["主仓库源码", "主儲存庫原始碼", "リポジトリ", "Repository"],
   linkWisp: ["Wisp 中继源码", "Wisp 中繼原始碼", "Wisp リレー", "Wisp relay"],

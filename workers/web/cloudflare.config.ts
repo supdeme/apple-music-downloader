@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { bindings, defineConfig } from "cf/config";
+import { bindings, defineConfig, triggers } from "cf/config";
 import { loadInstanceConfig } from "./config.mjs";
 import * as entrypoint from "./worker.mjs" with { type: "cf-worker" };
 
@@ -14,6 +14,8 @@ const here = dirname(fileURLToPath(import.meta.url));
 const cfg = loadInstanceConfig();
 const name = process.env.AMDL_WEB_WORKER || (cfg.mode === "demo" ? "amdl-demo" : "amdl-web");
 const domain = process.env.AMDL_WEB_DOMAIN || (cfg.origin ? new URL(cfg.origin).host : "");
+// Only the official deployment owns a path on the main website.
+const official = cfg.mode === "demo" && name === "amdl-demo" && domain === "demo.amdl.dev" && cfg.zone === "amdl.dev";
 const wispEnabled = process.env.WISP_ENABLED ?? String(cfg.wisp.enabled);
 const wispAllowedHosts = process.env.WISP_ALLOWED_HOSTS ?? cfg.wisp.allowedHosts.join(",");
 const wispAllowedOrigins = process.env.WISP_ALLOWED_ORIGINS ?? cfg.wisp.allowedOrigins.join(",");
@@ -21,6 +23,12 @@ const wispAllowedOrigins = process.env.WISP_ALLOWED_ORIGINS ?? cfg.wisp.allowedO
 // Cache Purge is configured (both origin and zone set); otherwise bound to 60s
 // so subsequent WASM publishes propagate cleanly without manual purge.
 const pageCacheTTL = process.env.PAGE_CACHE_TTL ?? (cfg.origin && cfg.zone ? "31536000" : "60");
+const analyticsDataset =
+  process.env.AMDL_WEB_ANALYTICS_DATASET !== undefined
+    ? process.env.AMDL_WEB_ANALYTICS_DATASET.trim()
+    : cfg.mode === "demo"
+      ? "amdl_demo_telemetry"
+      : "";
 
 const runtimeConfig = {
   schema: cfg.schema,
@@ -57,8 +65,20 @@ export default defineConfig({
     entrypoint,
     compatibilityDate: "2026-11-04",
     ...(domain ? { domains: [domain], workersDev: false, previewUrls: false } : {}),
+    ...(official ? { triggers: [triggers.fetch({ pattern: "amdl.dev/dl/*", zone: cfg.zone })] } : {}),
+    observability: {
+      enabled: true,
+      headSamplingRate: 1,
+      logs: {
+        enabled: true,
+        headSamplingRate: 1,
+        invocationLogs: true,
+        persist: true,
+      },
+    },
     env: {
       ...(cfg.bucket ? { BUILDS: bindings.r2({ name: cfg.bucket }) } : {}),
+      ...(analyticsDataset ? { DEMO_AE: bindings.analyticsEngineDataset({ name: analyticsDataset }) } : {}),
       WISP_ENABLED: bindings.text(wispEnabled),
       WISP_ALLOWED_HOSTS: bindings.text(wispAllowedHosts),
       WISP_ALLOWED_ORIGINS: bindings.text(wispAllowedOrigins),

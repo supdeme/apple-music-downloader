@@ -34,6 +34,22 @@ function loadBrowserFS(overrides = {}) {
   return { fs: sandbox.fs, process: sandbox.process, api: sandbox.__amdlFS };
 }
 
+test("worker bounds scratch buffers across temporary writes and reads, never during database I/O", async () => {
+  let collections = 0;
+  const { fs, api } = loadBrowserFS({ __amdlCollectFileBuffers() { collections++; } });
+  await api.ready;
+  const buf = new Uint8Array(256 * 1024);
+  for (const path of ["/amdl/test.db", "/amdl/temp/download", "/amdl/music/song.part"]) {
+    const fd = await callAsync(fs.open, path, 66, 0o644);
+    for (let i = 0; i < 64; i++) {
+      await callAsync(fs.write, fd, buf, 0, buf.length, 0);
+      await callAsync(fs.read, fd, buf, 0, buf.length, 0);
+    }
+    await callAsync(fs.close, fd);
+    assert.equal(collections, path.endsWith(".db") ? 0 : path.endsWith("download") ? 1 : 2);
+  }
+});
+
 function folderFS(createWritable) {
   const files = new Map();
   const folder = {
@@ -144,7 +160,7 @@ test("append growth is bounded and sparse, truncated and overwritten ranges read
       if (typeof args[0] === "number") allocated += args[0];
     }
   }
-  const { fs, api } = loadBrowserFS({ Uint8Array: BufferView });
+  const { fs, api } = loadBrowserFS({ Uint8Array: BufferView, __amdlDeferZipBlobs: true });
   await api.ready;
   const fd = await callAsync(fs.open, "/amdl/temp/track", fs.constants.O_CREAT | fs.constants.O_RDWR, 0o644);
   const buf = new Uint8Array(32768).fill(42);
@@ -153,7 +169,7 @@ test("append growth is bounded and sparse, truncated and overwritten ranges read
     else await callAsync(fs.write, fd, buf, 0, buf.length, null);
   }
   const size = 64 * buf.length;
-  assert.ok(allocated < 4 * size, `allocated ${allocated} for ${size} bytes`);
+  assert.ok(allocated < 1.25 * size, `allocated ${allocated} for ${size} bytes`);
   await callAsync(fs.ftruncate, fd, size / 2 + 1);
   await callAsync(fs.ftruncate, fd, size + 1);
   await callAsync(fs.write, fd, new Uint8Array([7, 8]), 0, 2, size - 1);
@@ -654,6 +670,80 @@ test("multi-segment incremental CRC/Blob prep matches zlib.crc32 and reuses unto
   }
 });
 
+test("iPhone ZIP warm-up and retries do not pin a second copy of completed tracks", async () => {
+  const microtasks = [];
+  let segmentBytes = 0;
+  const posted = [];
+  const { fs, api } = loadBrowserFS({
+    __amdlDeferZipBlobs: true,
+    queueMicrotask(fn) { microtasks.push(fn); },
+    Blob: class extends Blob {
+      constructor(parts, opts) {
+        super(parts, opts);
+        if (!this.type) segmentBytes += this.size;
+      }
+    },
+    __amdlWorkerPost(msg) { posted.push(msg); },
+  });
+  await api.ready;
+  const path = "/amdl/music/track.m4a";
+  const payload = makePatternBytes(4 * 1024 * 1024 + 37, 7);
+  const fd = await callAsync(fs.open, path, fs.constants.O_CREAT | fs.constants.O_RDWR, 0o644);
+  fs.writeSync(fd, payload);
+  await callAsync(fs.close, fd);
+  for (const run of microtasks) await run();
+  assert.equal(segmentBytes, 0, "background prep should only hash pages");
+
+  api.finishJob("phone", "Album", [path]);
+  await api.flush();
+  assert.equal(segmentBytes, payload.length);
+  api.downloadJob("phone");
+  await api.flush();
+  assert.equal(segmentBytes, 2 * payload.length, "retry must not reuse live file Blobs");
+  assert.equal(posted.length, 2);
+  for (const msg of posted) {
+    const [entry] = parseStoreZip(await msg.blob.arrayBuffer());
+    assert.equal(entry.crc, zlib.crc32(payload) >>> 0);
+    assert.deepEqual(entry.payload, payload);
+  }
+});
+
+test("iOS ZIP retries reuse completed media instead of copying the album again", async () => {
+  const posted = [];
+  const bytes = makePatternBytes(8 * 1024 * 1024 + 37, 11);
+  let fromArrays = 0;
+  class TestBlob extends Blob {
+    constructor(parts, opts) {
+      super(parts, opts);
+      for (const part of parts) if (ArrayBuffer.isView(part)) fromArrays += part.byteLength;
+    }
+  }
+  const { fs, api } = loadBrowserFS({
+    __amdlDeferZipBlobs: true,
+    __amdlWorkerPost(msg) { posted.push(msg); },
+    Blob: TestBlob,
+    FileReaderSync: class {
+      readAsArrayBuffer() { throw new Error("ZIP should not read back immutable file data"); }
+    },
+  });
+  await api.ready;
+  const file = "/amdl/music/large.m4a";
+  const fd = await callAsync(fs.open, file, 66, 0o644);
+  fs.writeSync(fd, bytes);
+  await callAsync(fs.close, fd);
+  api.finishJob("album", "Album", [file]);
+  await api.flush();
+  api.downloadJob("album");
+  await api.flush();
+  assert.equal(posted.length, 2);
+  for (const { blob } of posted) {
+    const [entry] = parseStoreZip(await blob.arrayBuffer());
+    assert.equal(entry.crc, zlib.crc32(bytes) >>> 0);
+    assert.deepEqual(entry.payload, bytes);
+  }
+  assert.ok(fromArrays < bytes.length + 4096, `materialized ${fromArrays} bytes from arrays`);
+});
+
 test("truncate and sparse writes invalidate cached CRCs and Blobs cleanly", async () => {
   const posted = [];
   const { fs, api } = loadBrowserFS({
@@ -741,4 +831,73 @@ test("granted directory mode skips background ZIP Blob prebuilding and still exp
   assert.equal(entries.length, 1);
   assert.equal(entries[0].crc, zlib.crc32(payload) >>> 0);
   assert.deepEqual(entries[0].payload, payload);
+});
+
+test("finishJob settles cleanly when MessageChannel yield fires during ZIP prep", async () => {
+  const posted = [];
+  let now = 0;
+  const { fs, api } = loadBrowserFS({
+    MessageChannel,
+    performance: { now() { now += 20; return now; } },
+    __amdlWorkerPost(msg) { posted.push(msg); },
+  });
+  await api.ready;
+  api.setMusicDirectory(null, "none", true);
+
+  const filePath = "/amdl/music/yield-test.m4a";
+  const payload = makePatternBytes(600 * 1024, 0x33445566);
+  const fd = await callAsync(fs.open, filePath, fs.constants.O_CREAT | fs.constants.O_RDWR, 0o644);
+  fs.writeSync(fd, payload);
+  await callAsync(fs.close, fd);
+
+  api.finishJob("yield-job", "Yield", [filePath]);
+  await api.flush();
+
+  const zipMsg = posted.find(m => m.type === "fs-zip-ready" && m.id === "yield-job");
+  assert.ok(zipMsg);
+  const entries = parseStoreZip(await zipMsg.blob.arrayBuffer());
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].size, payload.byteLength);
+  assert.equal(entries[0].crc, zlib.crc32(payload) >>> 0);
+  assert.deepEqual(entries[0].payload, payload);
+});
+
+test("browser-fs syncs permission revocation on visibilitychange and falls back on stale handles", async () => {
+  let perm = "granted";
+  let picks = 0;
+  const listeners = new Map();
+  const stale = {
+    name: "AMDL",
+    async queryPermission() { return perm; },
+    async requestPermission() { throw new Error("NotFoundError"); },
+  };
+  const fresh = {
+    name: "AMDL-Fresh",
+    async queryPermission() { return "granted"; },
+    async requestPermission() { return "granted"; },
+  };
+  const doc = {
+    visibilityState: "visible",
+    addEventListener(type, fn) { listeners.set(type, fn); },
+  };
+  const { api } = loadBrowserFS({
+    window: {
+      showDirectoryPicker: async () => (++picks === 1 ? stale : fresh),
+      addEventListener() {},
+    },
+    document: doc,
+  });
+  await api.ready;
+  await api.pickMusicDirectory();
+  assert.equal(api.getStatus().dirState, "granted");
+
+  perm = "prompt";
+  listeners.get("visibilitychange")();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(api.getStatus().dirState, "prompt");
+
+  await api.resumeMusicDirectory();
+  assert.equal(picks, 2);
+  assert.equal(api.getStatus().dirState, "granted");
+  assert.equal(api.getStatus().dirName, "AMDL-Fresh");
 });

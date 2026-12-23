@@ -50,6 +50,7 @@ type accountSnap struct {
 	AppleLibrary       bool
 	NeedsLogin         bool
 	DeviceLimitReached bool
+	Locked             bool
 	SubKind            uint8
 	SubExpiresNano     int64
 }
@@ -73,6 +74,7 @@ type omniLinkSnap struct {
 	URL           string
 	State         store.LinkState
 	Err           string
+	ErrCode       string
 	LookupType    string
 	LookupID      string
 	Title         string
@@ -287,6 +289,7 @@ func (a *App) snapshotAccounts() []accountSnap {
 			AppleLibrary:       acc.AppleLibrary,
 			NeedsLogin:         acc.NeedsLogin,
 			DeviceLimitReached: acc.DeviceLimitReached,
+			Locked:             acc.Locked,
 			SubKind:            subKind,
 			SubExpiresNano:     expNano,
 		}
@@ -326,6 +329,7 @@ func (a *App) snapshotOmniLinks() []omniLinkSnap {
 			URL:           l.URL,
 			State:         l.State,
 			Err:           l.Err,
+			ErrCode:       l.ErrCode,
 			LookupType:    lk.Type,
 			LookupID:      lk.ID,
 			Title:         lk.Title,

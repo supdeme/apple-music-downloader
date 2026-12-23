@@ -6,6 +6,7 @@
   "actionDone": "Done",
   "actionDelete": "Delete",
   "actionRemove": "Remove",
+  "actionDiscard": "Discard",
   "actionRetry": "Retry",
   "actionTryAgain": "Try again",
   "actionPause": "Pause",
@@ -107,17 +108,65 @@
   },
   "sidebarDownloadingNow": "Downloading now",
   "sidebarAlbumsRunning": "{count, plural, one {# album active} other {# albums active}}",
-  "@sidebarAlbumsRunning": {"placeholders": {"count": {"type": "int"}}},
+  "@sidebarAlbumsRunning": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "sidebarJobsRunning": "{count} active",
-  "@sidebarJobsRunning": {"placeholders": {"count": {"type": "int"}}},
+  "@sidebarJobsRunning": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "sidebarAlbumsQueued": "{total} total · {count} queued",
-  "@sidebarAlbumsQueued": {"placeholders": {"total": {"type": "int"}, "count": {"type": "int"}}},
+  "@sidebarAlbumsQueued": {
+    "placeholders": {
+      "total": {
+        "type": "int"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "sidebarJobsQueued": "{total} total · {count} queued",
-  "@sidebarJobsQueued": {"placeholders": {"total": {"type": "int"}, "count": {"type": "int"}}},
+  "@sidebarJobsQueued": {
+    "placeholders": {
+      "total": {
+        "type": "int"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "sidebarAlbumsDone": "{total} total · {count} done",
-  "@sidebarAlbumsDone": {"placeholders": {"total": {"type": "int"}, "count": {"type": "int"}}},
+  "@sidebarAlbumsDone": {
+    "placeholders": {
+      "total": {
+        "type": "int"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "sidebarJobsDone": "{total} total · {count} done",
-  "@sidebarJobsDone": {"placeholders": {"total": {"type": "int"}, "count": {"type": "int"}}},
+  "@sidebarJobsDone": {
+    "placeholders": {
+      "total": {
+        "type": "int"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "sidebarTracksProgress": "{done} of {total}",
   "@sidebarTracksProgress": {
     "placeholders": {
@@ -550,6 +599,7 @@
   "linkLookingUp": "Looking up…",
   "linkNotSupported": "Not supported",
   "linkNotFound": "Not found",
+  "linkLookupFailed": "Lookup failed",
   "linkAlreadyRunning": "Already running",
   "linkInYourLibrary": "In your library",
   "linkRefused": "Refused",
@@ -1784,6 +1834,17 @@
   "settingsThemeCustomBadge": "Custom",
   "settingsThemeContrastOK": "Contrast {ratio}:1",
   "settingsThemeContrastLow": "Low contrast {ratio}:1",
+  "settingsThemeDeleteTitle": "Delete “{name}”?",
+  "@settingsThemeDeleteTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "settingsThemeDeleteBody": "This custom theme is permanently removed from your gallery.",
+  "settingsThemeDiscardTitle": "Discard unsaved theme changes?",
+  "settingsThemeDiscardBody": "Your edits in Theme Studio have not been saved yet.",
   "settingsLanguageLabel": "Language",
   "settingsLanguageSystem": "Follow system",
   "settingsFontLabel": "Interface font",
@@ -1980,7 +2041,7 @@
   },
   "browserFilesHint": "Without a folder, each finished job downloads as a ZIP.",
   "browserFilesZipOnly": "This browser automatically downloads a ZIP per finished job.",
-  "browserFilesPrompt": "Automatic ZIP downloads until you allow access to {folder}",
+  "browserFilesPrompt": "{folder} · Allow access again; ZIP until then",
   "@browserFilesPrompt": {
     "placeholders": {
       "folder": {
@@ -1988,6 +2049,15 @@
       }
     }
   },
+  "browserFilesPromptBannerTitle": "Allow access to {folder}",
+  "@browserFilesPromptBannerTitle": {
+    "placeholders": {
+      "folder": {
+        "type": "String"
+      }
+    }
+  },
+  "browserFilesPromptBannerBody": "Re-allow after reopen; ZIP until then.",
   "browserFilesWriting": "Saving to {folder}",
   "@browserFilesWriting": {
     "placeholders": {
@@ -4183,6 +4253,15 @@
       }
     }
   },
+  "drmDeleteTitle": "Delete “{name}”?",
+  "@drmDeleteTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "drmDeleteBody": "Removed permanently; re-import the file to use it again.",
   "settingsRequiresLocalAccount": "Requires a local account.",
   "fieldLocalAccountOnly": "Local account only",
   "settingsPortableConfigTitle": "Portable configuration",
@@ -4261,5 +4340,84 @@
         "type": "int"
       }
     }
-  }
+  },
+  "sidebarBreakingUpdate": "Breaking update",
+  "updatesLevelBreaking": "Breaking",
+  "updatesLevelImportant": "Important",
+  "updatesLevelStandard": "Update",
+  "updatesAvailableBreaking": "v{version} has breaking changes · review before installing",
+  "updatesAvailableBreakingAutoPaused": "v{version} has breaking changes · auto-install paused",
+  "updatesAvailableImportant": "v{version} is available · includes upgrade notes",
+  "updatesReviewAndInstall": "Review & install",
+  "updatesInstallManually": "Install manually",
+  "updatesBreakingBannerAutoPaused": "Auto-install paused for this breaking update. Review and install manually.",
+  "updatesBreakingBanner": "This release includes breaking changes. Review them before installing.",
+  "updatesManualInstallBannerAutoPaused": "Auto-install paused for this release. Review notes and install manually.",
+  "updatesNotesEmpty": "Release notes are unavailable. Open GitHub to read the full changelog.",
+  "updatesViewOnGitHub": "View on GitHub",
+  "updatesOpenOnGitHub": "Open on GitHub",
+  "updatesNotesMultiVersion": "Includes {count} releases",
+  "accountProtectionKeychain": "Credentials encrypted with macOS Keychain",
+  "accountProtectionWinCred": "Credentials encrypted with Windows Credential Manager",
+  "accountProtectionLinuxKeyring": "Credentials encrypted with system keyring",
+  "accountProtectionEnvKey": "Credentials encrypted with environment key",
+  "accountProtectionFile": "Credentials stored in local files (0600)",
+  "accountProtectionFileUnsupported": "Local files (0600) · system vault unavailable",
+  "accountProtectionFileCanceled": "Local files (0600) · keyring unlock canceled",
+  "accountProtectionFileDegraded": "Local files (0600) · keyring unavailable",
+  "accountStatusLocked": "Credentials locked",
+  "accountNoticeLocked": "Locked credentials cannot be unlocked with the current key. Reset and sign in again.",
+  "sidebarAccountLocked": "Credentials locked",
+  "accountResetAndSignIn": "Reset & sign in",
+  "accountResetAndSignInFor": "Reset locked credentials for {name}",
+  "@accountResetAndSignInFor": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "accountResetConfirmVerb": "Reset",
+  "accountResetLockedTitle": "Reset credentials for {name}?",
+  "@accountResetLockedTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "accountResetLockedBody": "Removes the locked credential files so you can sign in again.",
+  "accountExportCredentialsEllipsis": "Export credentials…",
+  "accountImportCredentialsEllipsis": "Import credentials…",
+  "actionExport": "Export",
+  "actionOverwrite": "Overwrite",
+  "accountExportTitle": "Export credentials for {name}?",
+  "@accountExportTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "accountExportBody": "The ZIP contains unencrypted login credentials. Keep it private.",
+  "accountExportSaved": "Exported credentials to {name}",
+  "@accountExportSaved": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "accountImportOverwriteTitle": "Overwrite existing account?",
+  "accountImportOverwriteBody": "This replaces the saved credentials for this account.",
+  "accountImportSuccess": "Imported account {name}",
+  "@accountImportSuccess": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "dialogExportCredentials": "Export account credentials",
+  "dialogImportCredentials": "Import account credentials"
 }

@@ -57,6 +57,7 @@ export {
 
 const MODULE_PATH = 'amdl';
 const STATICCHECK_VERSION = process.env.STATICCHECK_VERSION || 'v0.8.2';
+const ACTIONLINT_VERSION = process.env.ACTIONLINT_VERSION || 'v1.7.12';
 const GO_BIN = process.env.GO || 'go';
 const GO_BUILD_FLAGS = (process.env.GO_BUILD_FLAGS ?? '-trimpath').trim().split(/\s+/).filter(Boolean);
 
@@ -280,6 +281,14 @@ function selectNodeSuites(files, resolveGlob) {
   return { files: Array.from(testFiles).sort(), env };
 }
 
+function isWorkflowLintFile(f) {
+  return /^\.github\/(workflows|actions)\//.test(f) || /^\.github\/actionlint\.ya?ml$/.test(f);
+}
+
+function isReleaseNotesLintFile(f) {
+  return /^\.github\/release-notes\//.test(f) || /^\.github\/scripts\/(?:lint|render)-release-notes\.mjs$/.test(f);
+}
+
 // Pure planning function: returns an explicit verification plan for `files`.
 export function planVerification(rawFiles, graph, opts = {}) {
   const files = normalizeFiles(rawFiles);
@@ -303,6 +312,9 @@ export function planVerification(rawFiles, graph, opts = {}) {
 
   const nodeSelection = selectNodeSuites(files, resolveGlob);
   const ciClass = classify(files);
+  const lintWorkflows = files.some(isWorkflowLintFile);
+  const lintShellFiles = files.filter((f) => f.endsWith('.sh'));
+  const lintReleaseNotes = files.some(isReleaseNotesLintFile);
 
   // Pure light-only changes (docs, website, console, issue-intake, .claude).
   if (!ciClass.go) {
@@ -329,6 +341,9 @@ export function planVerification(rawFiles, graph, opts = {}) {
       i18nCheck: false,
       gpuVisual: false,
       lintPkgs: [],
+      lintWorkflows,
+      lintShellFiles,
+      lintReleaseNotes,
       testRunPkgs: goTestPkgs,
       testCompileOnlyPkgs: [],
       nodeTestFiles: nodeSelection.files,
@@ -412,6 +427,9 @@ export function planVerification(rawFiles, graph, opts = {}) {
     i18nCheck: touchesDesktop,
     gpuVisual: runHeavyUI,
     lintPkgs: affectedSpecs,
+    lintWorkflows,
+    lintShellFiles,
+    lintReleaseNotes,
     testRunPkgs: Array.from(testRunSet).sort(),
     testCompileOnlyPkgs: Array.from(testCompileOnlySet).sort(),
     nodeTestFiles: nodeSelection.files,
@@ -596,6 +614,43 @@ async function runPlan(plan) {
     const r = await runCommand('node-test', 'node', ['--test', ...existingNode], { env: plan.nodeTestEnv });
     if (r.code !== 0) return r.code;
     console.log(`  ok node-test (${existingNode.length} files, ${(r.ms / 1000).toFixed(2)}s)`);
+  }
+
+  // 7. Workflow and shell linting.
+  const existingShell = (plan.lintShellFiles || []).filter((f) => existsSync(f));
+  if (plan.lintWorkflows || existingShell.length > 0) {
+    const scCheck = await runCommand('shellcheck-check', 'sh', ['-c', 'command -v shellcheck >/dev/null 2>&1'], { capture: true });
+    if (scCheck.code !== 0) {
+      console.error('verify-changed: shellcheck is not installed; install shellcheck (e.g. brew install shellcheck or apt-get install shellcheck)');
+      return 1;
+    }
+  }
+  if (plan.lintWorkflows) {
+    const r = await runCommand('lint-workflows', GO_BIN, ['run', `github.com/rhysd/actionlint/cmd/actionlint@${ACTIONLINT_VERSION}`], { capture: true });
+    if (r.code !== 0) {
+      console.error(`FAIL lint-workflows (${(r.ms / 1000).toFixed(2)}s):`);
+      if (r.output.trim()) console.error(r.output.trim());
+      return 1;
+    }
+    console.log(`  ok lint-workflows (${(r.ms / 1000).toFixed(2)}s)`);
+  }
+  if (existingShell.length > 0) {
+    const r = await runCommand('lint-shell', 'shellcheck', ['--severity=style', ...existingShell], { capture: true });
+    if (r.code !== 0) {
+      console.error(`FAIL lint-shell (${(r.ms / 1000).toFixed(2)}s):`);
+      if (r.output.trim()) console.error(r.output.trim());
+      return 1;
+    }
+    console.log(`  ok lint-shell (${existingShell.length} files, ${(r.ms / 1000).toFixed(2)}s)`);
+  }
+  if (plan.lintReleaseNotes) {
+    const r = await runCommand('lint-release-notes', 'node', ['.github/scripts/lint-release-notes.mjs'], { capture: true });
+    if (r.code !== 0) {
+      console.error(`FAIL lint-release-notes (${(r.ms / 1000).toFixed(2)}s):`);
+      if (r.output.trim()) console.error(r.output.trim());
+      return 1;
+    }
+    console.log(`  ok lint-release-notes (${(r.ms / 1000).toFixed(2)}s)`);
   }
 
   console.log(`verify-changed: passed in ${((performance.now() - start) / 1000).toFixed(2)}s`);

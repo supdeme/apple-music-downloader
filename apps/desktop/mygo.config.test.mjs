@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {
   buildConfig,
   isPrereleaseVersion,
@@ -65,9 +66,39 @@ test('buildConfig omits updates block when no updater key is configured and rest
   assert.equal('updates' in cfg, false);
   assert.deepEqual(cfg.linux.formats, ['deb']);
   assert.equal(cfg.windows.installerInclude, 'windows/installer.nsh');
+  assert.equal(cfg.macos.icon, 'AppIcon.icon');
+  assert.equal(cfg.macos.dmgBackground, 'dmg-background.png');
   assert.equal(
     typeof cfg.macos?.infoPlist?.NSMotionUsageDescription,
     'string',
   );
   assert.ok(cfg.macos.infoPlist.NSMotionUsageDescription.trim().length > 0);
+  assert.equal('entitlements' in cfg.macos, false);
+  assert.equal('provisioningProfile' in cfg.macos, false);
+});
+
+test('buildConfig wires optional MACOS_ENTITLEMENTS and MACOS_PROVISIONING_PROFILE', () => {
+  const cfg = buildConfig({
+    DESKTOP_VERSION: '2.8.0',
+    MACOS_ENTITLEMENTS: 'macos/entitlements.plist',
+    MACOS_PROVISIONING_PROFILE: '/tmp/amdl.provisionprofile',
+  });
+  assert.equal(cfg.macos.entitlements, 'macos/entitlements.plist');
+  assert.equal(cfg.macos.provisioningProfile, '/tmp/amdl.provisionprofile');
+});
+
+test('macos/entitlements.plist is valid XML 1.0 without forbidden double-hyphen in comments', () => {
+  const raw = fs.readFileSync(
+    new URL('./macos/entitlements.plist', import.meta.url),
+    'utf8',
+  );
+  for (const match of raw.matchAll(/<!--([\s\S]*?)-->/g)) {
+    assert.equal(
+      match[1].includes('--'),
+      false,
+      `XML comment in macos/entitlements.plist must not contain "--": ${match[0]}`,
+    );
+  }
+  assert.match(raw, /<key>keychain-access-groups<\/key>/);
+  assert.match(raw, /<string>2VTXNMR2GL\.me\.lyjw\.amdl<\/string>/);
 });

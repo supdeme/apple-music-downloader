@@ -58,7 +58,9 @@ Options:
   -wh, --with-hash               append short commit hash links
   -wc, --with-commitizen         keep the Conventional Commits prefix
   --output-only                  print the changelog to stdout without writing CHANGELOG.md
-  --skeleton                     print a bilingual release-notes drafting skeleton to stdout
+  --skeleton                     generate a structured bilingual release-notes drafting skeleton
+  --out <path>                   write --skeleton or changelog output to <path>
+  --force                        allow --out to overwrite an existing file
   -h, --help                     show this help
 `;
 
@@ -73,6 +75,8 @@ function parseArgs(args) {
   let withCommitizen = false;
   let outputOnly = false;
   let skeleton = false;
+  let outPath = null;
+  let force = false;
   let help = false;
 
   for (let i = 0; i < args.length; i++) {
@@ -94,6 +98,10 @@ function parseArgs(args) {
       outputOnly = true;
     } else if (arg === '--skeleton') {
       skeleton = true;
+    } else if (arg === '--out') {
+      outPath = value();
+    } else if (arg === '--force') {
+      force = true;
     } else if (arg === '--help' || arg === '-h') {
       help = true;
     } else {
@@ -101,7 +109,7 @@ function parseArgs(args) {
     }
   }
 
-  return { tagName, latest, withHash, withCommitizen, outputOnly, skeleton, help };
+  return { tagName, latest, withHash, withCommitizen, outputOnly, skeleton, outPath, force, help };
 }
 
 function callGit(args, trim = true, cwd = undefined) {
@@ -359,21 +367,30 @@ function formatEntryLine(item, { withHash = false, repoUrl = null } = {}) {
   return line;
 }
 
-function generateMd(classifiedData, tagName, latest, withHash = false, repoUrl = getGitHubRepoUrl()) {
+function generateMd(
+  classifiedData,
+  tagName,
+  latest,
+  withHash = false,
+  repoUrl = getGitHubRepoUrl(),
+  { includeTitle = true } = {},
+) {
   const { categories, contributors } = classifiedData;
   const now = new Date().toISOString().slice(0, 10);
   const lines = [];
 
-  lines.push(tagName ? `# ${tagName}` : `# Changelog (${now})`);
-  lines.push('');
+  if (includeTitle) {
+    lines.push(tagName ? `# ${tagName}` : `# Changelog (${now})`);
+    lines.push('');
 
-  if (latest && repoUrl) {
-    const endTag = tagName || 'HEAD';
-    lines.push(`[Full Changelog](${repoUrl}/compare/${latest}...${endTag})`);
-    lines.push('');
-  } else if (latest) {
-    lines.push(`\`${latest}...${tagName || 'HEAD'}\``);
-    lines.push('');
+    if (latest && repoUrl) {
+      const endTag = tagName || 'HEAD';
+      lines.push(`[Full Changelog](${repoUrl}/compare/${latest}...${endTag})`);
+      lines.push('');
+    } else if (latest) {
+      lines.push(`\`${latest}...${tagName || 'HEAD'}\``);
+      lines.push('');
+    }
   }
 
   for (const section of SECTIONS) {
@@ -385,6 +402,16 @@ function generateMd(classifiedData, tagName, latest, withHash = false, repoUrl =
       lines.push(formatEntryLine(item, { withHash, repoUrl }));
     }
     lines.push('');
+  }
+  if (!includeTitle) {
+    if (latest && repoUrl) {
+      const endTag = tagName || 'HEAD';
+      lines.push(`[Full Changelog](${repoUrl}/compare/${latest}...${endTag})`);
+      lines.push('');
+    } else if (latest) {
+      lines.push(`\`${latest}...${tagName || 'HEAD'}\``);
+      lines.push('');
+    }
   }
   if (contributors.length > 0) {
     lines.push(`**Contributors:** ${contributors.join(', ')}`);
@@ -400,36 +427,61 @@ function generateSkeletonMd(classifiedData, tagName, latest, repoUrl = getGitHub
   const compare = latest && repoUrl
     ? ` · [Full Changelog](${repoUrl}/compare/${latest}...${endTag})`
     : '';
-  const allItems = SECTIONS.flatMap((s) => (categories[s.key] || []).map((item) => ({ section: s.key, ...item })));
-  const bullets = allItems.length > 0
-    ? allItems.map((i) => `- <!-- [${i.section}] --> ${i.message}`).join('\n')
-    : '- <!-- Summarize the main user-visible change -->';
+  const hasBreaking = (categories.breaking || []).length > 0;
+  const level = hasBreaking ? 'breaking' : 'standard';
+
+  const renderTier = (keys, heading, placeholder) => {
+    const items = keys.flatMap((k) => (categories[k] || []).map((item) => ({ section: k, ...item })));
+    if (items.length === 0 && !placeholder) return [];
+    const bullets = items.length > 0
+      ? items.map((i) => `- <!-- [${i.section}] --> ${i.message}`)
+      : [placeholder];
+    return [`### ${heading}`, '', ...bullets, ''];
+  };
+
+  const enSections = [
+    ...renderTier(['breaking'], 'Breaking Changes', hasBreaking ? '- <!-- Describe what broke and required user action -->' : null),
+    ...renderTier([], 'Upgrade & Migration', null),
+    ...renderTier([], 'Security', null),
+    ...renderTier(['feat'], 'New Features', !hasBreaking && (categories.feat || []).length === 0 ? '- <!-- Summarize key new capabilities -->' : null),
+    ...renderTier(['improved'], 'Improvements', null),
+    ...renderTier(['fix'], 'Fixes', null),
+  ];
+
+  const zhSections = [
+    ...renderTier(['breaking'], '破坏性改动', hasBreaking ? '- <!-- 说明破坏性改动及用户需要采取的操作 -->' : null),
+    ...renderTier([], '升级与迁移', null),
+    ...renderTier([], '安全更新', null),
+    ...renderTier(['feat'], '新功能', !hasBreaking && (categories.feat || []).length === 0 ? '- <!-- 概括本版本核心新功能 -->' : null),
+    ...renderTier(['improved'], '优化与改进', null),
+    ...renderTier(['fix'], '问题修复', null),
+  ];
 
   return [
-    `# ${endTag}`,
+    '---',
+    `level: ${level} # standard | important | breaking`,
+    'summary:',
+    '  en: "One-line summary of this release."',
+    '  zh-Hans: "一句话概括本版本的核心变化。"',
+    '---',
+    '<!-- DRAFT CHECKLIST (remove this comment before committing):',
+    '  1. Replace summary.en (plain English, ideally <= 180 chars — rendered as the top social-preview lead) and summary.zh-Hans, and set level: standard | important | breaking.',
+    '  2. Do not add a top `# vX.Y.Z` heading (GitHub Release title already displays `AMDL vX.Y.Z`).',
+    '  3. Use ONLY canonical headings in order: Breaking Changes / Upgrade & Migration / Security / New Features / Improvements / Fixes (and Chinese counterparts).',
+    '  4. Keep EN and ZH section tiers aligned, remove all draft comments, and run `make lint-release-notes`. -->',
     '',
     `[English](#english) · [简体中文](#简体中文)${compare}`,
     '',
     '## English',
     '',
-    '<!-- 1-2 plain sentences describing what this release changes for users. -->',
-    '',
-    '### Highlights',
-    '',
-    bullets,
-    '',
+    ...enSections,
     contributors.length > 0 ? `**Contributors:** ${contributors.join(', ')}` : '',
     '',
     '---',
     '',
     '## 简体中文',
     '',
-    '<!-- 用 1–2 句自然语言概括本版本给用户带来的核心变化。 -->',
-    '',
-    '### 重点变化',
-    '',
-    bullets,
-    '',
+    ...zhSections,
     contributors.length > 0 ? `**贡献者：** ${contributors.join('、')}` : '',
     '',
   ].filter((line, idx, arr) => !(line === '' && arr[idx - 1] === '')).join('\n');
@@ -456,7 +508,7 @@ function main() {
     console.log(USAGE);
     return;
   }
-  const { tagName, latest, withHash, withCommitizen, outputOnly, skeleton } = options;
+  const { tagName, latest, withHash, withCommitizen, outputOnly, skeleton, outPath, force } = options;
 
   const resolvedLatest = latest || getLatestTag();
   const resolvedTagName = tagName || getCurrentTag();
@@ -473,13 +525,25 @@ function main() {
     if (!outputOnly && !skeleton) {
       console.log('⚠️  No commits found');
     }
-    return;
+    if (!skeleton) return;
   }
 
   const grouped = classifyCommits(commits, withCommitizen);
   const markdown = skeleton
     ? generateSkeletonMd(grouped, resolvedTagName, resolvedLatest)
     : generateMd(grouped, resolvedTagName, resolvedLatest, withHash);
+
+  if (outPath) {
+    if (fs.existsSync(outPath) && !force) {
+      console.error(`Refusing to overwrite existing file: ${outPath} (pass --force to overwrite)`);
+      process.exit(1);
+    }
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, markdown, 'utf8');
+    console.log(`Wrote release notes draft to ${outPath}`);
+    console.log('Next: edit the draft, remove all <!-- ... --> comments, then run `make lint-release-notes`.');
+    return;
+  }
 
   if (outputOnly || skeleton) {
     process.stdout.write(markdown);

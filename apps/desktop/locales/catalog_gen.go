@@ -97,6 +97,18 @@ func (msgs Messages) ActionRemove() string {
 	return Catalog.Format(msgs.locale, "actionRemove", nil)
 }
 
+// ActionDiscard says "Discard"
+// in the language the app shows.
+func ActionDiscard() string {
+	return Catalog.Say("actionDiscard", nil)
+}
+
+// ActionDiscard says "Discard"
+// in the language of msgs.
+func (msgs Messages) ActionDiscard() string {
+	return Catalog.Format(msgs.locale, "actionDiscard", nil)
+}
+
 // ActionRetry says "Retry"
 // in the language the app shows.
 func ActionRetry() string {
@@ -2423,6 +2435,18 @@ func LinkNotFound() string {
 // in the language of msgs.
 func (msgs Messages) LinkNotFound() string {
 	return Catalog.Format(msgs.locale, "linkNotFound", nil)
+}
+
+// LinkLookupFailed says "Lookup failed"
+// in the language the app shows.
+func LinkLookupFailed() string {
+	return Catalog.Say("linkLookupFailed", nil)
+}
+
+// LinkLookupFailed says "Lookup failed"
+// in the language of msgs.
+func (msgs Messages) LinkLookupFailed() string {
+	return Catalog.Format(msgs.locale, "linkLookupFailed", nil)
 }
 
 // LinkAlreadyRunning says "Already running"
@@ -7429,6 +7453,54 @@ func (msgs Messages) SettingsThemeContrastLow(ratio string) string {
 	return Catalog.Format(msgs.locale, "settingsThemeContrastLow", map[string]any{"ratio": ratio})
 }
 
+// SettingsThemeDeleteTitle says "Delete “{name}”?"
+// in the language the app shows.
+func SettingsThemeDeleteTitle(name string) string {
+	return Catalog.Say("settingsThemeDeleteTitle", map[string]any{"name": name})
+}
+
+// SettingsThemeDeleteTitle says "Delete “{name}”?"
+// in the language of msgs.
+func (msgs Messages) SettingsThemeDeleteTitle(name string) string {
+	return Catalog.Format(msgs.locale, "settingsThemeDeleteTitle", map[string]any{"name": name})
+}
+
+// SettingsThemeDeleteBody says "This custom theme is permanently removed from your gallery."
+// in the language the app shows.
+func SettingsThemeDeleteBody() string {
+	return Catalog.Say("settingsThemeDeleteBody", nil)
+}
+
+// SettingsThemeDeleteBody says "This custom theme is permanently removed from your gallery."
+// in the language of msgs.
+func (msgs Messages) SettingsThemeDeleteBody() string {
+	return Catalog.Format(msgs.locale, "settingsThemeDeleteBody", nil)
+}
+
+// SettingsThemeDiscardTitle says "Discard unsaved theme changes?"
+// in the language the app shows.
+func SettingsThemeDiscardTitle() string {
+	return Catalog.Say("settingsThemeDiscardTitle", nil)
+}
+
+// SettingsThemeDiscardTitle says "Discard unsaved theme changes?"
+// in the language of msgs.
+func (msgs Messages) SettingsThemeDiscardTitle() string {
+	return Catalog.Format(msgs.locale, "settingsThemeDiscardTitle", nil)
+}
+
+// SettingsThemeDiscardBody says "Your edits in Theme Studio have not been saved yet."
+// in the language the app shows.
+func SettingsThemeDiscardBody() string {
+	return Catalog.Say("settingsThemeDiscardBody", nil)
+}
+
+// SettingsThemeDiscardBody says "Your edits in Theme Studio have not been saved yet."
+// in the language of msgs.
+func (msgs Messages) SettingsThemeDiscardBody() string {
+	return Catalog.Format(msgs.locale, "settingsThemeDiscardBody", nil)
+}
+
 // SettingsLanguageLabel says "Language"
 // in the language the app shows.
 func SettingsLanguageLabel() string {
@@ -8581,16 +8653,40 @@ func (msgs Messages) BrowserFilesZipOnly() string {
 	return Catalog.Format(msgs.locale, "browserFilesZipOnly", nil)
 }
 
-// BrowserFilesPrompt says "Automatic ZIP downloads until you allow access to {folder}"
+// BrowserFilesPrompt says "{folder} · Allow access again; ZIP until then"
 // in the language the app shows.
 func BrowserFilesPrompt(folder string) string {
 	return Catalog.Say("browserFilesPrompt", map[string]any{"folder": folder})
 }
 
-// BrowserFilesPrompt says "Automatic ZIP downloads until you allow access to {folder}"
+// BrowserFilesPrompt says "{folder} · Allow access again; ZIP until then"
 // in the language of msgs.
 func (msgs Messages) BrowserFilesPrompt(folder string) string {
 	return Catalog.Format(msgs.locale, "browserFilesPrompt", map[string]any{"folder": folder})
+}
+
+// BrowserFilesPromptBannerTitle says "Allow access to {folder}"
+// in the language the app shows.
+func BrowserFilesPromptBannerTitle(folder string) string {
+	return Catalog.Say("browserFilesPromptBannerTitle", map[string]any{"folder": folder})
+}
+
+// BrowserFilesPromptBannerTitle says "Allow access to {folder}"
+// in the language of msgs.
+func (msgs Messages) BrowserFilesPromptBannerTitle(folder string) string {
+	return Catalog.Format(msgs.locale, "browserFilesPromptBannerTitle", map[string]any{"folder": folder})
+}
+
+// BrowserFilesPromptBannerBody says "Re-allow after reopen; ZIP until then."
+// in the language the app shows.
+func BrowserFilesPromptBannerBody() string {
+	return Catalog.Say("browserFilesPromptBannerBody", nil)
+}
+
+// BrowserFilesPromptBannerBody says "Re-allow after reopen; ZIP until then."
+// in the language of msgs.
+func (msgs Messages) BrowserFilesPromptBannerBody() string {
+	return Catalog.Format(msgs.locale, "browserFilesPromptBannerBody", nil)
 }
 
 // BrowserFilesWriting says "Saving to {folder}"
@@ -18541,6 +18637,30 @@ func (msgs Messages) DrmActionRemove(name string) string {
 	return Catalog.Format(msgs.locale, "drmActionRemove", map[string]any{"name": name})
 }
 
+// DrmDeleteTitle says "Delete “{name}”?"
+// in the language the app shows.
+func DrmDeleteTitle(name string) string {
+	return Catalog.Say("drmDeleteTitle", map[string]any{"name": name})
+}
+
+// DrmDeleteTitle says "Delete “{name}”?"
+// in the language of msgs.
+func (msgs Messages) DrmDeleteTitle(name string) string {
+	return Catalog.Format(msgs.locale, "drmDeleteTitle", map[string]any{"name": name})
+}
+
+// DrmDeleteBody says "Removed permanently; re-import the file to use it again."
+// in the language the app shows.
+func DrmDeleteBody() string {
+	return Catalog.Say("drmDeleteBody", nil)
+}
+
+// DrmDeleteBody says "Removed permanently; re-import the file to use it again."
+// in the language of msgs.
+func (msgs Messages) DrmDeleteBody() string {
+	return Catalog.Format(msgs.locale, "drmDeleteBody", nil)
+}
+
 // SettingsRequiresLocalAccount says "Requires a local account."
 // in the language the app shows.
 func SettingsRequiresLocalAccount() string {
@@ -18947,4 +19067,532 @@ func VideoActivityCount(count int) string {
 // in the language of msgs.
 func (msgs Messages) VideoActivityCount(count int) string {
 	return Catalog.Format(msgs.locale, "videoActivityCount", map[string]any{"count": count})
+}
+
+// SidebarBreakingUpdate says "Breaking update"
+// in the language the app shows.
+func SidebarBreakingUpdate() string {
+	return Catalog.Say("sidebarBreakingUpdate", nil)
+}
+
+// SidebarBreakingUpdate says "Breaking update"
+// in the language of msgs.
+func (msgs Messages) SidebarBreakingUpdate() string {
+	return Catalog.Format(msgs.locale, "sidebarBreakingUpdate", nil)
+}
+
+// UpdatesLevelBreaking says "Breaking"
+// in the language the app shows.
+func UpdatesLevelBreaking() string {
+	return Catalog.Say("updatesLevelBreaking", nil)
+}
+
+// UpdatesLevelBreaking says "Breaking"
+// in the language of msgs.
+func (msgs Messages) UpdatesLevelBreaking() string {
+	return Catalog.Format(msgs.locale, "updatesLevelBreaking", nil)
+}
+
+// UpdatesLevelImportant says "Important"
+// in the language the app shows.
+func UpdatesLevelImportant() string {
+	return Catalog.Say("updatesLevelImportant", nil)
+}
+
+// UpdatesLevelImportant says "Important"
+// in the language of msgs.
+func (msgs Messages) UpdatesLevelImportant() string {
+	return Catalog.Format(msgs.locale, "updatesLevelImportant", nil)
+}
+
+// UpdatesLevelStandard says "Update"
+// in the language the app shows.
+func UpdatesLevelStandard() string {
+	return Catalog.Say("updatesLevelStandard", nil)
+}
+
+// UpdatesLevelStandard says "Update"
+// in the language of msgs.
+func (msgs Messages) UpdatesLevelStandard() string {
+	return Catalog.Format(msgs.locale, "updatesLevelStandard", nil)
+}
+
+// UpdatesAvailableBreaking says "v{version} has breaking changes · review before installing"
+// in the language the app shows.
+func UpdatesAvailableBreaking(version string) string {
+	return Catalog.Say("updatesAvailableBreaking", map[string]any{"version": version})
+}
+
+// UpdatesAvailableBreaking says "v{version} has breaking changes · review before installing"
+// in the language of msgs.
+func (msgs Messages) UpdatesAvailableBreaking(version string) string {
+	return Catalog.Format(msgs.locale, "updatesAvailableBreaking", map[string]any{"version": version})
+}
+
+// UpdatesAvailableBreakingAutoPaused says "v{version} has breaking changes · auto-install paused"
+// in the language the app shows.
+func UpdatesAvailableBreakingAutoPaused(version string) string {
+	return Catalog.Say("updatesAvailableBreakingAutoPaused", map[string]any{"version": version})
+}
+
+// UpdatesAvailableBreakingAutoPaused says "v{version} has breaking changes · auto-install paused"
+// in the language of msgs.
+func (msgs Messages) UpdatesAvailableBreakingAutoPaused(version string) string {
+	return Catalog.Format(msgs.locale, "updatesAvailableBreakingAutoPaused", map[string]any{"version": version})
+}
+
+// UpdatesAvailableImportant says "v{version} is available · includes upgrade notes"
+// in the language the app shows.
+func UpdatesAvailableImportant(version string) string {
+	return Catalog.Say("updatesAvailableImportant", map[string]any{"version": version})
+}
+
+// UpdatesAvailableImportant says "v{version} is available · includes upgrade notes"
+// in the language of msgs.
+func (msgs Messages) UpdatesAvailableImportant(version string) string {
+	return Catalog.Format(msgs.locale, "updatesAvailableImportant", map[string]any{"version": version})
+}
+
+// UpdatesReviewAndInstall says "Review & install"
+// in the language the app shows.
+func UpdatesReviewAndInstall() string {
+	return Catalog.Say("updatesReviewAndInstall", nil)
+}
+
+// UpdatesReviewAndInstall says "Review & install"
+// in the language of msgs.
+func (msgs Messages) UpdatesReviewAndInstall() string {
+	return Catalog.Format(msgs.locale, "updatesReviewAndInstall", nil)
+}
+
+// UpdatesInstallManually says "Install manually"
+// in the language the app shows.
+func UpdatesInstallManually() string {
+	return Catalog.Say("updatesInstallManually", nil)
+}
+
+// UpdatesInstallManually says "Install manually"
+// in the language of msgs.
+func (msgs Messages) UpdatesInstallManually() string {
+	return Catalog.Format(msgs.locale, "updatesInstallManually", nil)
+}
+
+// UpdatesBreakingBannerAutoPaused says "Auto-install paused for this breaking update. Review and install manually."
+// in the language the app shows.
+func UpdatesBreakingBannerAutoPaused() string {
+	return Catalog.Say("updatesBreakingBannerAutoPaused", nil)
+}
+
+// UpdatesBreakingBannerAutoPaused says "Auto-install paused for this breaking update. Review and install manually."
+// in the language of msgs.
+func (msgs Messages) UpdatesBreakingBannerAutoPaused() string {
+	return Catalog.Format(msgs.locale, "updatesBreakingBannerAutoPaused", nil)
+}
+
+// UpdatesBreakingBanner says "This release includes breaking changes. Review them before installing."
+// in the language the app shows.
+func UpdatesBreakingBanner() string {
+	return Catalog.Say("updatesBreakingBanner", nil)
+}
+
+// UpdatesBreakingBanner says "This release includes breaking changes. Review them before installing."
+// in the language of msgs.
+func (msgs Messages) UpdatesBreakingBanner() string {
+	return Catalog.Format(msgs.locale, "updatesBreakingBanner", nil)
+}
+
+// UpdatesManualInstallBannerAutoPaused says "Auto-install paused for this release. Review notes and install manually."
+// in the language the app shows.
+func UpdatesManualInstallBannerAutoPaused() string {
+	return Catalog.Say("updatesManualInstallBannerAutoPaused", nil)
+}
+
+// UpdatesManualInstallBannerAutoPaused says "Auto-install paused for this release. Review notes and install manually."
+// in the language of msgs.
+func (msgs Messages) UpdatesManualInstallBannerAutoPaused() string {
+	return Catalog.Format(msgs.locale, "updatesManualInstallBannerAutoPaused", nil)
+}
+
+// UpdatesNotesEmpty says "Release notes are unavailable. Open GitHub to read the full changelog."
+// in the language the app shows.
+func UpdatesNotesEmpty() string {
+	return Catalog.Say("updatesNotesEmpty", nil)
+}
+
+// UpdatesNotesEmpty says "Release notes are unavailable. Open GitHub to read the full changelog."
+// in the language of msgs.
+func (msgs Messages) UpdatesNotesEmpty() string {
+	return Catalog.Format(msgs.locale, "updatesNotesEmpty", nil)
+}
+
+// UpdatesViewOnGitHub says "View on GitHub"
+// in the language the app shows.
+func UpdatesViewOnGitHub() string {
+	return Catalog.Say("updatesViewOnGitHub", nil)
+}
+
+// UpdatesViewOnGitHub says "View on GitHub"
+// in the language of msgs.
+func (msgs Messages) UpdatesViewOnGitHub() string {
+	return Catalog.Format(msgs.locale, "updatesViewOnGitHub", nil)
+}
+
+// UpdatesOpenOnGitHub says "Open on GitHub"
+// in the language the app shows.
+func UpdatesOpenOnGitHub() string {
+	return Catalog.Say("updatesOpenOnGitHub", nil)
+}
+
+// UpdatesOpenOnGitHub says "Open on GitHub"
+// in the language of msgs.
+func (msgs Messages) UpdatesOpenOnGitHub() string {
+	return Catalog.Format(msgs.locale, "updatesOpenOnGitHub", nil)
+}
+
+// UpdatesNotesMultiVersion says "Includes {count} releases"
+// in the language the app shows.
+func UpdatesNotesMultiVersion(count string) string {
+	return Catalog.Say("updatesNotesMultiVersion", map[string]any{"count": count})
+}
+
+// UpdatesNotesMultiVersion says "Includes {count} releases"
+// in the language of msgs.
+func (msgs Messages) UpdatesNotesMultiVersion(count string) string {
+	return Catalog.Format(msgs.locale, "updatesNotesMultiVersion", map[string]any{"count": count})
+}
+
+// AccountProtectionKeychain says "Credentials encrypted with macOS Keychain"
+// in the language the app shows.
+func AccountProtectionKeychain() string {
+	return Catalog.Say("accountProtectionKeychain", nil)
+}
+
+// AccountProtectionKeychain says "Credentials encrypted with macOS Keychain"
+// in the language of msgs.
+func (msgs Messages) AccountProtectionKeychain() string {
+	return Catalog.Format(msgs.locale, "accountProtectionKeychain", nil)
+}
+
+// AccountProtectionWinCred says "Credentials encrypted with Windows Credential Manager"
+// in the language the app shows.
+func AccountProtectionWinCred() string {
+	return Catalog.Say("accountProtectionWinCred", nil)
+}
+
+// AccountProtectionWinCred says "Credentials encrypted with Windows Credential Manager"
+// in the language of msgs.
+func (msgs Messages) AccountProtectionWinCred() string {
+	return Catalog.Format(msgs.locale, "accountProtectionWinCred", nil)
+}
+
+// AccountProtectionLinuxKeyring says "Credentials encrypted with system keyring"
+// in the language the app shows.
+func AccountProtectionLinuxKeyring() string {
+	return Catalog.Say("accountProtectionLinuxKeyring", nil)
+}
+
+// AccountProtectionLinuxKeyring says "Credentials encrypted with system keyring"
+// in the language of msgs.
+func (msgs Messages) AccountProtectionLinuxKeyring() string {
+	return Catalog.Format(msgs.locale, "accountProtectionLinuxKeyring", nil)
+}
+
+// AccountProtectionEnvKey says "Credentials encrypted with environment key"
+// in the language the app shows.
+func AccountProtectionEnvKey() string {
+	return Catalog.Say("accountProtectionEnvKey", nil)
+}
+
+// AccountProtectionEnvKey says "Credentials encrypted with environment key"
+// in the language of msgs.
+func (msgs Messages) AccountProtectionEnvKey() string {
+	return Catalog.Format(msgs.locale, "accountProtectionEnvKey", nil)
+}
+
+// AccountProtectionFile says "Credentials stored in local files (0600)"
+// in the language the app shows.
+func AccountProtectionFile() string {
+	return Catalog.Say("accountProtectionFile", nil)
+}
+
+// AccountProtectionFile says "Credentials stored in local files (0600)"
+// in the language of msgs.
+func (msgs Messages) AccountProtectionFile() string {
+	return Catalog.Format(msgs.locale, "accountProtectionFile", nil)
+}
+
+// AccountProtectionFileUnsupported says "Local files (0600) · system vault unavailable"
+// in the language the app shows.
+func AccountProtectionFileUnsupported() string {
+	return Catalog.Say("accountProtectionFileUnsupported", nil)
+}
+
+// AccountProtectionFileUnsupported says "Local files (0600) · system vault unavailable"
+// in the language of msgs.
+func (msgs Messages) AccountProtectionFileUnsupported() string {
+	return Catalog.Format(msgs.locale, "accountProtectionFileUnsupported", nil)
+}
+
+// AccountProtectionFileCanceled says "Local files (0600) · keyring unlock canceled"
+// in the language the app shows.
+func AccountProtectionFileCanceled() string {
+	return Catalog.Say("accountProtectionFileCanceled", nil)
+}
+
+// AccountProtectionFileCanceled says "Local files (0600) · keyring unlock canceled"
+// in the language of msgs.
+func (msgs Messages) AccountProtectionFileCanceled() string {
+	return Catalog.Format(msgs.locale, "accountProtectionFileCanceled", nil)
+}
+
+// AccountProtectionFileDegraded says "Local files (0600) · keyring unavailable"
+// in the language the app shows.
+func AccountProtectionFileDegraded() string {
+	return Catalog.Say("accountProtectionFileDegraded", nil)
+}
+
+// AccountProtectionFileDegraded says "Local files (0600) · keyring unavailable"
+// in the language of msgs.
+func (msgs Messages) AccountProtectionFileDegraded() string {
+	return Catalog.Format(msgs.locale, "accountProtectionFileDegraded", nil)
+}
+
+// AccountStatusLocked says "Credentials locked"
+// in the language the app shows.
+func AccountStatusLocked() string {
+	return Catalog.Say("accountStatusLocked", nil)
+}
+
+// AccountStatusLocked says "Credentials locked"
+// in the language of msgs.
+func (msgs Messages) AccountStatusLocked() string {
+	return Catalog.Format(msgs.locale, "accountStatusLocked", nil)
+}
+
+// AccountNoticeLocked says "Locked credentials cannot be unlocked with the current key. Reset and sign in again."
+// in the language the app shows.
+func AccountNoticeLocked() string {
+	return Catalog.Say("accountNoticeLocked", nil)
+}
+
+// AccountNoticeLocked says "Locked credentials cannot be unlocked with the current key. Reset and sign in again."
+// in the language of msgs.
+func (msgs Messages) AccountNoticeLocked() string {
+	return Catalog.Format(msgs.locale, "accountNoticeLocked", nil)
+}
+
+// SidebarAccountLocked says "Credentials locked"
+// in the language the app shows.
+func SidebarAccountLocked() string {
+	return Catalog.Say("sidebarAccountLocked", nil)
+}
+
+// SidebarAccountLocked says "Credentials locked"
+// in the language of msgs.
+func (msgs Messages) SidebarAccountLocked() string {
+	return Catalog.Format(msgs.locale, "sidebarAccountLocked", nil)
+}
+
+// AccountResetAndSignIn says "Reset & sign in"
+// in the language the app shows.
+func AccountResetAndSignIn() string {
+	return Catalog.Say("accountResetAndSignIn", nil)
+}
+
+// AccountResetAndSignIn says "Reset & sign in"
+// in the language of msgs.
+func (msgs Messages) AccountResetAndSignIn() string {
+	return Catalog.Format(msgs.locale, "accountResetAndSignIn", nil)
+}
+
+// AccountResetAndSignInFor says "Reset locked credentials for {name}"
+// in the language the app shows.
+func AccountResetAndSignInFor(name string) string {
+	return Catalog.Say("accountResetAndSignInFor", map[string]any{"name": name})
+}
+
+// AccountResetAndSignInFor says "Reset locked credentials for {name}"
+// in the language of msgs.
+func (msgs Messages) AccountResetAndSignInFor(name string) string {
+	return Catalog.Format(msgs.locale, "accountResetAndSignInFor", map[string]any{"name": name})
+}
+
+// AccountResetConfirmVerb says "Reset"
+// in the language the app shows.
+func AccountResetConfirmVerb() string {
+	return Catalog.Say("accountResetConfirmVerb", nil)
+}
+
+// AccountResetConfirmVerb says "Reset"
+// in the language of msgs.
+func (msgs Messages) AccountResetConfirmVerb() string {
+	return Catalog.Format(msgs.locale, "accountResetConfirmVerb", nil)
+}
+
+// AccountResetLockedTitle says "Reset credentials for {name}?"
+// in the language the app shows.
+func AccountResetLockedTitle(name string) string {
+	return Catalog.Say("accountResetLockedTitle", map[string]any{"name": name})
+}
+
+// AccountResetLockedTitle says "Reset credentials for {name}?"
+// in the language of msgs.
+func (msgs Messages) AccountResetLockedTitle(name string) string {
+	return Catalog.Format(msgs.locale, "accountResetLockedTitle", map[string]any{"name": name})
+}
+
+// AccountResetLockedBody says "Removes the locked credential files so you can sign in again."
+// in the language the app shows.
+func AccountResetLockedBody() string {
+	return Catalog.Say("accountResetLockedBody", nil)
+}
+
+// AccountResetLockedBody says "Removes the locked credential files so you can sign in again."
+// in the language of msgs.
+func (msgs Messages) AccountResetLockedBody() string {
+	return Catalog.Format(msgs.locale, "accountResetLockedBody", nil)
+}
+
+// AccountExportCredentialsEllipsis says "Export credentials…"
+// in the language the app shows.
+func AccountExportCredentialsEllipsis() string {
+	return Catalog.Say("accountExportCredentialsEllipsis", nil)
+}
+
+// AccountExportCredentialsEllipsis says "Export credentials…"
+// in the language of msgs.
+func (msgs Messages) AccountExportCredentialsEllipsis() string {
+	return Catalog.Format(msgs.locale, "accountExportCredentialsEllipsis", nil)
+}
+
+// AccountImportCredentialsEllipsis says "Import credentials…"
+// in the language the app shows.
+func AccountImportCredentialsEllipsis() string {
+	return Catalog.Say("accountImportCredentialsEllipsis", nil)
+}
+
+// AccountImportCredentialsEllipsis says "Import credentials…"
+// in the language of msgs.
+func (msgs Messages) AccountImportCredentialsEllipsis() string {
+	return Catalog.Format(msgs.locale, "accountImportCredentialsEllipsis", nil)
+}
+
+// ActionExport says "Export"
+// in the language the app shows.
+func ActionExport() string {
+	return Catalog.Say("actionExport", nil)
+}
+
+// ActionExport says "Export"
+// in the language of msgs.
+func (msgs Messages) ActionExport() string {
+	return Catalog.Format(msgs.locale, "actionExport", nil)
+}
+
+// ActionOverwrite says "Overwrite"
+// in the language the app shows.
+func ActionOverwrite() string {
+	return Catalog.Say("actionOverwrite", nil)
+}
+
+// ActionOverwrite says "Overwrite"
+// in the language of msgs.
+func (msgs Messages) ActionOverwrite() string {
+	return Catalog.Format(msgs.locale, "actionOverwrite", nil)
+}
+
+// AccountExportTitle says "Export credentials for {name}?"
+// in the language the app shows.
+func AccountExportTitle(name string) string {
+	return Catalog.Say("accountExportTitle", map[string]any{"name": name})
+}
+
+// AccountExportTitle says "Export credentials for {name}?"
+// in the language of msgs.
+func (msgs Messages) AccountExportTitle(name string) string {
+	return Catalog.Format(msgs.locale, "accountExportTitle", map[string]any{"name": name})
+}
+
+// AccountExportBody says "The ZIP contains unencrypted login credentials. Keep it private."
+// in the language the app shows.
+func AccountExportBody() string {
+	return Catalog.Say("accountExportBody", nil)
+}
+
+// AccountExportBody says "The ZIP contains unencrypted login credentials. Keep it private."
+// in the language of msgs.
+func (msgs Messages) AccountExportBody() string {
+	return Catalog.Format(msgs.locale, "accountExportBody", nil)
+}
+
+// AccountExportSaved says "Exported credentials to {name}"
+// in the language the app shows.
+func AccountExportSaved(name string) string {
+	return Catalog.Say("accountExportSaved", map[string]any{"name": name})
+}
+
+// AccountExportSaved says "Exported credentials to {name}"
+// in the language of msgs.
+func (msgs Messages) AccountExportSaved(name string) string {
+	return Catalog.Format(msgs.locale, "accountExportSaved", map[string]any{"name": name})
+}
+
+// AccountImportOverwriteTitle says "Overwrite existing account?"
+// in the language the app shows.
+func AccountImportOverwriteTitle() string {
+	return Catalog.Say("accountImportOverwriteTitle", nil)
+}
+
+// AccountImportOverwriteTitle says "Overwrite existing account?"
+// in the language of msgs.
+func (msgs Messages) AccountImportOverwriteTitle() string {
+	return Catalog.Format(msgs.locale, "accountImportOverwriteTitle", nil)
+}
+
+// AccountImportOverwriteBody says "This replaces the saved credentials for this account."
+// in the language the app shows.
+func AccountImportOverwriteBody() string {
+	return Catalog.Say("accountImportOverwriteBody", nil)
+}
+
+// AccountImportOverwriteBody says "This replaces the saved credentials for this account."
+// in the language of msgs.
+func (msgs Messages) AccountImportOverwriteBody() string {
+	return Catalog.Format(msgs.locale, "accountImportOverwriteBody", nil)
+}
+
+// AccountImportSuccess says "Imported account {name}"
+// in the language the app shows.
+func AccountImportSuccess(name string) string {
+	return Catalog.Say("accountImportSuccess", map[string]any{"name": name})
+}
+
+// AccountImportSuccess says "Imported account {name}"
+// in the language of msgs.
+func (msgs Messages) AccountImportSuccess(name string) string {
+	return Catalog.Format(msgs.locale, "accountImportSuccess", map[string]any{"name": name})
+}
+
+// DialogExportCredentials says "Export account credentials"
+// in the language the app shows.
+func DialogExportCredentials() string {
+	return Catalog.Say("dialogExportCredentials", nil)
+}
+
+// DialogExportCredentials says "Export account credentials"
+// in the language of msgs.
+func (msgs Messages) DialogExportCredentials() string {
+	return Catalog.Format(msgs.locale, "dialogExportCredentials", nil)
+}
+
+// DialogImportCredentials says "Import account credentials"
+// in the language the app shows.
+func DialogImportCredentials() string {
+	return Catalog.Say("dialogImportCredentials", nil)
+}
+
+// DialogImportCredentials says "Import account credentials"
+// in the language of msgs.
+func (msgs Messages) DialogImportCredentials() string {
+	return Catalog.Format(msgs.locale, "dialogImportCredentials", nil)
 }

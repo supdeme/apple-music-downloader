@@ -167,15 +167,19 @@ export const PRIVATE_ADDRESS = /\b(?:127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d
 
 // ---- content security policy -----------------------------------------------
 
-// Every script and stylesheet is inline, so the policy allows exactly those by
-// hash and nothing from anywhere else.
+// Every inline script and stylesheet is pinned by hash; Cloudflare Web
+// Analytics (RUM) beacon is explicitly allowed without adding any third-party
+// tag to the static HTML itself.
+const CF_RUM_SCRIPT = 'https://static.cloudflareinsights.com';
+const CF_RUM_CONNECT = 'https://cloudflareinsights.com';
 const sha = (text) => `'sha256-${crypto.createHash('sha256').update(text, 'utf8').digest('base64')}'`;
 export function csp({ scripts, styles }) {
   return [
     "default-src 'none'",
-    `script-src ${scripts.map(sha).join(' ')}`,
+    `script-src ${[...scripts.map(sha), CF_RUM_SCRIPT].join(' ')}`,
     `style-src ${styles.map(sha).join(' ')}`,
     "img-src 'self'",
+    `connect-src 'self' ${CF_RUM_CONNECT}`,
     "base-uri 'none'",
     "form-action 'none'",
   ].join('; ');
@@ -189,8 +193,9 @@ export const markLead = (s) => inline(s).replace(/<strong>([\s\S]*?)<\/strong>/,
 const icon = (name, size, stroke) => sized(ICON[name], size, stroke);
 const arrow = `<span class="btn-arrow">${icon('arrow', 16)}</span>`;
 
-// The AMDL mark, four bars on a dark tile (static/favicon.svg).
-const MARK = `<svg class="mark" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true" focusable="false"><rect width="32" height="32" rx="8" fill="#0a0a0a"/><rect x="6.5" y="13" width="4" height="12" rx="2" fill="#fb7185"/><rect x="11.8" y="7" width="4" height="18" rx="2" fill="#fbbf24"/><rect x="17.1" y="16" width="4" height="9" rx="2" fill="#34d399"/><rect x="22.4" y="10" width="4" height="15" rx="2" fill="#818cf8"/><rect class="mark-ring" x=".5" y=".5" width="31" height="31" rx="7.5" fill="none" stroke="#ffffff" stroke-opacity="0"/></svg>`;
+// The AMDL mark: five tapered slanted exclamation marks (MyGO!!!!!) on an
+// adaptive ceramic-light / anodized-dark squircle (matching static/favicon.svg).
+const MARK = `<svg class="mark" viewBox="0 0 256 256" width="22" height="22" aria-hidden="true" focusable="false"><path class="mark-bg" d="M128 0 L176 0 C214 0 229.5 3.8 240.8 15.2 C252.2 26.5 256 42 256 80 L256 176 C256 214 252.2 229.5 240.8 240.8 C229.5 252.2 214 256 176 256 L80 256 C42 256 26.5 252.2 15.2 240.8 C3.8 229.5 0 214 0 176 L0 80 C0 42 3.8 26.5 15.2 15.2 C26.5 3.8 42 0 80 0 Z"/><g transform="translate(-2 0)"><g class="mark-b1" transform="rotate(6 48 205)"><path d="M36.85 128.98A11.20 11.20 0 1 1 59.15 128.98L54.77 172.62A6.80 6.80 0 0 1 41.23 172.62Z"/><circle cx="48" cy="205" r="10.2"/></g><g class="mark-b2" transform="rotate(10 85 191)"><path d="M73.42 88.55A11.60 11.60 0 1 1 96.58 88.55L91.99 158.03A7.00 7.00 0 0 1 78.01 158.03Z"/><circle cx="85" cy="191" r="10.4"/></g><g class="mark-b3" transform="rotate(7 124 183)"><path d="M112.02 69.42A12.00 12.00 0 1 1 135.98 69.42L131.19 149.60A7.20 7.20 0 0 1 116.81 149.60Z"/><circle cx="124" cy="183" r="10.6"/></g><g class="mark-b4" transform="rotate(12 162 197)"><path d="M151.02 103.64A11.00 11.00 0 1 1 172.98 103.64L168.79 164.53A6.80 6.80 0 0 1 155.21 164.53Z"/><circle cx="162" cy="197" r="10.1"/></g><g class="mark-b5" transform="rotate(9 197 181)"><path d="M185.63 95.53A11.40 11.40 0 1 1 208.37 95.53L203.98 148.23A7.00 7.00 0 0 1 190.02 148.23Z"/><circle cx="197" cy="181" r="10.3"/></g></g><path class="mark-ring" d="M128 3 L176 3 C212.5 3 227.6 6.6 238.5 17.5 C249.4 28.4 253 43.5 253 80 L253 176 C253 212.5 249.4 227.6 238.5 238.5 C227.6 249.4 212.5 253 176 253 L80 253 C43.5 253 28.4 249.4 17.5 238.5 C6.6 227.6 3 212.5 3 176 L3 80 C3 43.5 6.6 28.4 17.5 17.5 C28.4 6.6 43.5 3 80 3 Z" fill="none" stroke-width="6"/></svg>`;
 
 const NAV = ['benchmarks', 'how', 'formats', 'apps', 'install'];
 
@@ -450,7 +455,10 @@ export function renderPage(c, ctx) {
     `<meta property="og:title" content="${esc(c.meta.title)}">`,
     `<meta property="og:description" content="${esc(c.meta.description)}">`,
     `<meta property="og:locale" content="${lang.og}">`,
+    `<meta property="og:locale:alternate" content="${other.og}">`,
     `<meta name="twitter:card" content="summary_large_image">`,
+    `<meta name="twitter:title" content="${esc(c.meta.title)}">`,
+    `<meta name="twitter:description" content="${esc(c.meta.description)}">`,
   ];
   if (base) {
     head.push(
@@ -459,7 +467,12 @@ export function renderPage(c, ctx) {
       `<link rel="alternate" hreflang="x-default" href="${base}">`,
       `<meta property="og:url" content="${url(lang.code)}">`,
       `<meta property="og:image" content="${base}og.png">`,
+      `<meta property="og:image:type" content="image/png">`,
+      `<meta property="og:image:width" content="1200">`,
+      `<meta property="og:image:height" content="630">`,
       `<meta property="og:image:alt" content="${esc(c.meta.ogAlt)}">`,
+      `<meta name="twitter:image" content="${base}og.png">`,
+      `<meta name="twitter:image:alt" content="${esc(c.meta.ogAlt)}">`,
     );
   }
   head.push(`<script>${HEAD_SCRIPT}</script>`, `<style>${ctx.css}</style>`, NOSCRIPT_TABS.html);
@@ -494,20 +507,47 @@ ${footer(c, other)}
 const ROOT_SCRIPT = `(function(){var l;try{l=localStorage.getItem(${JSON.stringify(LANG_KEY)})}catch(e){}if(l!=="en"&&l!=="zh-CN"){l="en";var a=navigator.languages||[navigator.language||""];for(var i=0;i<a.length;i++){var s=String(a[i]).toLowerCase();if(s.indexOf("zh")===0){l="zh-CN";break}if(s.indexOf("en")===0)break}}location.replace(l+"/"+location.hash)})()`;
 const ROOT_STYLE = 'body{font:16px/1.6 system-ui,sans-serif;margin:0;display:grid;place-items:center;min-height:100vh;background:#fffdf7;color:#172723}@media(prefers-color-scheme:dark){body{background:#0e1412;color:#e6ece8}}a{color:inherit;margin:0 .75em}';
 
-export function renderRoot(base) {
-  const links = base ? LANGS.map((l) => `<link rel="alternate" hreflang="${l.code}" href="${base}${l.code}/">`).join('\n') : '';
+export function renderRoot(base, c = loadContent('en')) {
+  const head = [
+    `<meta charset="utf-8">`,
+    `<meta http-equiv="Content-Security-Policy" content="${csp({ scripts: [ROOT_SCRIPT], styles: [ROOT_STYLE] })}">`,
+    `<meta name="viewport" content="width=device-width, initial-scale=1">`,
+    `<title>${esc(c.meta.title)}</title>`,
+    `<meta name="description" content="${esc(c.meta.description)}">`,
+    `<meta name="color-scheme" content="light dark">`,
+    `<meta name="theme-color" media="(prefers-color-scheme: light)" content="#fffdf7">`,
+    `<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0e1412">`,
+    `<link rel="icon" href="favicon.svg" type="image/svg+xml">`,
+    `<meta property="og:type" content="website">`,
+    `<meta property="og:site_name" content="AMDL">`,
+    `<meta property="og:title" content="${esc(c.meta.title)}">`,
+    `<meta property="og:description" content="${esc(c.meta.description)}">`,
+    `<meta property="og:locale" content="en_US">`,
+    `<meta property="og:locale:alternate" content="zh_CN">`,
+    `<meta name="twitter:card" content="summary_large_image">`,
+    `<meta name="twitter:title" content="${esc(c.meta.title)}">`,
+    `<meta name="twitter:description" content="${esc(c.meta.description)}">`,
+  ];
+  if (base) {
+    head.push(
+      `<link rel="canonical" href="${base}">`,
+      ...LANGS.map((l) => `<link rel="alternate" hreflang="${l.code}" href="${base}${l.code}/">`),
+      `<link rel="alternate" hreflang="x-default" href="${base}">`,
+      `<meta property="og:url" content="${base}">`,
+      `<meta property="og:image" content="${base}og.png">`,
+      `<meta property="og:image:type" content="image/png">`,
+      `<meta property="og:image:width" content="1200">`,
+      `<meta property="og:image:height" content="630">`,
+      `<meta property="og:image:alt" content="${esc(c.meta.ogAlt)}">`,
+      `<meta name="twitter:image" content="${base}og.png">`,
+      `<meta name="twitter:image:alt" content="${esc(c.meta.ogAlt)}">`,
+    );
+  }
+  head.push(`<script>${ROOT_SCRIPT}</script>`, `<style>${ROOT_STYLE}</style>`);
   return `<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="${csp({ scripts: [ROOT_SCRIPT], styles: [ROOT_STYLE] })}">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AMDL</title>
-${links}
-${base ? `<link rel="alternate" hreflang="x-default" href="${base}">` : ''}
-<link rel="icon" href="favicon.svg" type="image/svg+xml">
-<script>${ROOT_SCRIPT}</script>
-<style>${ROOT_STYLE}</style>
+${head.join('\n')}
 </head>
 <body>
 <p><a href="en/" hreflang="en">English</a><a href="zh-CN/" hreflang="zh-CN" lang="zh-CN">简体中文</a></p>

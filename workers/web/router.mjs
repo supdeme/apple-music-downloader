@@ -1,5 +1,6 @@
 import { renderStaticPage, serializeBuilds } from "./page.mjs";
 import { locales } from "./public/strings.js";
+import { classifyBuildFileKind, recordHttpTelemetry } from "./telemetry.mjs";
 
 const types = {
   html: "text/plain; charset=utf-8", // The launcher parses this shell, never navigate to it.
@@ -74,6 +75,42 @@ export const pageHeaders = {
 export const unavailable = (status = 404) =>
   new Response(null, { status, headers: { "Cache-Control": "no-store" } });
 
+const releases = "https://github.com/AMDL-Web/apple-music-downloader/releases";
+const desktopPackages = new Map();
+for (const [cpu, arch] of [["x64", "amd64"], ["arm64", "arm64"]]) {
+  desktopPackages.set(`win-${cpu}`, v => `amdl-desktop-setup-${v}-${arch}.exe`);
+  desktopPackages.set(`win-${cpu}-portable`, v => `amdl-desktop-${v}-windows-${arch}.tar.gz`);
+  desktopPackages.set(cpu === "x64" ? "mac-intel" : "mac-arm64", v => `amdl-desktop-${v}-${arch}.dmg`);
+  desktopPackages.set(`deb-${cpu}`, v => `amdl-desktop_${v}_${arch}.deb`);
+  desktopPackages.set(`linux-${cpu}`, v => `amdl-desktop-${v}-linux-${arch}.tar.gz`);
+}
+
+// The asset names include the version, so GitHub's latest/download/<name>
+// cannot address them. Read only the tag redirect and let GitHub serve the file.
+async function desktopDownload(slug, fetchFn) {
+  const filename = desktopPackages.get(slug);
+  if (!filename) return unavailable();
+  const latest = `${releases}/latest`;
+  const redirect = location => new Response(null, {
+    status: 302, headers: { Location: location, "Cache-Control": "no-store" },
+  });
+  try {
+    const response = await fetchFn(latest, {
+      method: "HEAD", redirect: "manual", signal: AbortSignal.timeout(5000),
+    });
+    const prefix = `${releases}/tag/v`;
+    const location = response.headers.get("Location") || "";
+    const version = location.startsWith(prefix) && location.slice(prefix.length);
+    if (response.status === 302 && version && /^\d+\.\d+\.\d+$/.test(version)) {
+      return redirect(`${releases}/download/v${version}/${filename(version)}`);
+    }
+    console.warn("Unexpected GitHub latest release redirect", response.status);
+  } catch (error) {
+    console.warn("Could not resolve the latest desktop release", error.message);
+  }
+  return redirect(latest);
+}
+
 async function readLiveIndex(bucket, { upstreamOrigin = "", fetchFn = fetch, cache, requestOrigin = "", ctx } = {}) {
   if (bucket) {
     const obj = await bucket.get("v1/index.json");
@@ -131,7 +168,14 @@ export async function serveBuild(request, bucket, cache, ctx, options = {}) {
     ? options.upstreamOrigin.trim().replace(/\/+$/, "")
     : (typeof instance?.upstreamOrigin === "string" ? instance.upstreamOrigin.trim().replace(/\/+$/, "") : "");
   const fetchFn = options.fetchFn || fetch;
+  const telemetryEnv = options.env || null;
+  const startedAt = Date.now();
   const url = new URL(request.url);
+
+  if (url.pathname.startsWith("/dl/")) {
+    if (url.origin !== "https://amdl.dev" || instance?.mode !== "demo") return unavailable();
+    return desktopDownload(url.pathname.slice(4), fetchFn);
+  }
 
   if (url.pathname === "/" || url.pathname === "/index.html") {
     const lang = pickLocaleTag(request.headers.get("Accept-Language") || "");
@@ -143,32 +187,77 @@ export async function serveBuild(request, bucket, cache, ctx, options = {}) {
       cached = null;
     }
     const cacheStatus = cached ? "HIT" : "MISS";
+    let byteLen = 0;
     if (!cached) {
       const idx = await readLiveIndex(bucket, { upstreamOrigin, fetchFn, cache, requestOrigin: url.origin, ctx });
-      if (!idx) return unavailable(503);
-      const html = renderStaticPage(localeIndex, idx.live, instance);
+      if (!idx) {
+        recordHttpTelemetry(telemetryEnv, request, {
+          eventType: "page",
+          detail: safeLang,
+          cacheStatus,
+          status: 503,
+          durationMs: Date.now() - startedAt,
+        });
+        return unavailable(503);
+      }
+      const html = renderStaticPage(localeIndex, idx.live, instance, { requestOrigin: url.origin });
+      byteLen = new TextEncoder().encode(html).byteLength;
       // Store without Vary in caches.default so exact-URL Zone Purge matches cleanly.
       const storeHeaders = new Headers({
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": `public, max-age=${pageCacheTTL}`,
+        "X-Demo-Bytes": String(byteLen),
       });
       if (templateRev) storeHeaders.set("X-Template-Rev", templateRev);
       const etagParts = [idx.rawEtag, templateRev, safeLang].filter(Boolean);
       if (etagParts.length) storeHeaders.set("ETag", `"${etagParts.join("-")}"`);
       cached = new Response(html, { headers: storeHeaders });
       ctx.waitUntil(cache.put(cacheKey, cached.clone()));
+    } else {
+      byteLen = Number(cached.headers.get("X-Demo-Bytes") || cached.headers.get("Content-Length") || 0) || 0;
     }
     const headers = new Headers(pageHeaders);
     const etag = cached.headers.get("ETag");
     if (etag) headers.set("ETag", etag);
     headers.set("X-Demo-Cache", cacheStatus);
+    recordHttpTelemetry(telemetryEnv, request, {
+      eventType: "page",
+      detail: safeLang,
+      cacheStatus,
+      status: 200,
+      durationMs: Date.now() - startedAt,
+      bytes: request.method === "HEAD" ? 0 : byteLen,
+    });
     return new Response(request.method === "HEAD" ? null : cached.body, { headers });
   }
 
   if (url.pathname === "/versions.json") {
     const idx = await readLiveIndex(bucket, { upstreamOrigin, fetchFn, cache, requestOrigin: url.origin, ctx });
-    if (!idx) return unavailable(503);
-    return Response.json(serializeBuilds(idx.live, instance?.channels), { headers: { "Cache-Control": "no-store" } });
+    if (!idx) {
+      recordHttpTelemetry(telemetryEnv, request, {
+        eventType: "versions",
+        detail: Array.isArray(instance?.channels) ? instance.channels.join(",") : "",
+        cacheStatus: "NONE",
+        status: 503,
+        durationMs: Date.now() - startedAt,
+      });
+      return unavailable(503);
+    }
+    const body = JSON.stringify(serializeBuilds(idx.live, instance?.channels));
+    recordHttpTelemetry(telemetryEnv, request, {
+      eventType: "versions",
+      detail: Array.isArray(instance?.channels) ? instance.channels.join(",") : "",
+      cacheStatus: "NONE",
+      status: 200,
+      durationMs: Date.now() - startedAt,
+      bytes: request.method === "HEAD" ? 0 : body.length,
+    });
+    return new Response(request.method === "HEAD" ? null : body, {
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+      },
+    });
   }
 
   const path = /^\/build\/([a-f0-9]{16,64})\/([a-zA-Z0-9_.-]+)$/.exec(url.pathname);
@@ -179,16 +268,30 @@ export async function serveBuild(request, bucket, cache, ctx, options = {}) {
   const ext = isRawWasmBr ? "wasm.br" : file.split(".").pop();
   if (!isRawWasmBr && !Object.hasOwn(types, ext)) return unavailable();
   const stored = ext === "wasm" ? file + ".br" : file;
+  const fileKind = classifyBuildFileKind(file);
+  const eventType = ext === "wasm" || isRawWasmBr ? "wasm" : "build_asset";
 
   // Store the compressed representation as opaque bytes without Vary.
   // Revocation deletes the R2 objects and actively purges these cache keys.
   const key = `${url.origin}/_objects/${id}/${stored}`;
   let response = await cache.match(key);
   const cacheStatus = response ? "HIT" : "MISS";
+  let assetBytes = 0;
   if (!response) {
     if (bucket) {
       const asset = await bucket.get(`v1/${id}/${stored}`);
-      if (!asset) return unavailable();
+      if (!asset) {
+        recordHttpTelemetry(telemetryEnv, request, {
+          eventType,
+          detail: fileKind,
+          cacheStatus,
+          buildId: id,
+          status: 404,
+          durationMs: Date.now() - startedAt,
+        });
+        return unavailable();
+      }
+      assetBytes = Number(asset.size) || 0;
       const headers = {
         "Content-Type": "application/octet-stream",
         "X-Content-Type-Options": "nosniff",
@@ -196,6 +299,7 @@ export async function serveBuild(request, bucket, cache, ctx, options = {}) {
         "Cross-Origin-Resource-Policy": "same-origin",
         ETag: asset.httpEtag,
       };
+      if (assetBytes > 0) headers["X-Demo-Bytes"] = String(assetBytes);
       if (ext === "wasm" || isRawWasmBr) headers["X-Stored-Encoding"] = "br";
       response = new Response(asset.body, { headers });
       ctx.waitUntil(cache.put(key, response.clone()));
@@ -208,8 +312,18 @@ export async function serveBuild(request, bucket, cache, ctx, options = {}) {
         storedEncoding = "identity";
       }
       if (!upstreamRes.ok) {
-        return unavailable(upstreamRes.status === 404 ? 404 : 502);
+        const errStatus = upstreamRes.status === 404 ? 404 : 502;
+        recordHttpTelemetry(telemetryEnv, request, {
+          eventType,
+          detail: fileKind,
+          cacheStatus,
+          buildId: id,
+          status: errStatus,
+          durationMs: Date.now() - startedAt,
+        });
+        return unavailable(errStatus);
       }
+      assetBytes = Number(upstreamRes.headers.get("Content-Length") || 0) || 0;
       const headers = {
         "Content-Type": "application/octet-stream",
         "X-Content-Type-Options": "nosniff",
@@ -218,18 +332,39 @@ export async function serveBuild(request, bucket, cache, ctx, options = {}) {
       };
       const upstreamEtag = upstreamRes.headers.get("ETag");
       if (upstreamEtag) headers.ETag = upstreamEtag;
+      if (assetBytes > 0) headers["X-Demo-Bytes"] = String(assetBytes);
       if (storedEncoding) headers["X-Stored-Encoding"] = storedEncoding;
       response = new Response(upstreamRes.body, { headers });
       ctx.waitUntil(cache.put(key, response.clone()));
     } else {
+      recordHttpTelemetry(telemetryEnv, request, {
+        eventType,
+        detail: fileKind,
+        cacheStatus,
+        buildId: id,
+        status: 503,
+        durationMs: Date.now() - startedAt,
+      });
       return unavailable(503);
     }
+  } else {
+    assetBytes = Number(response.headers.get("X-Demo-Bytes") || response.headers.get("Content-Length") || 0) || 0;
   }
   const headers = new Headers(response.headers);
   const storedEncoding = headers.get("X-Stored-Encoding") || (ext === "wasm" ? "br" : "");
   headers.delete("X-Stored-Encoding");
+  headers.delete("X-Demo-Bytes");
   headers.set("Content-Type", isRawWasmBr ? "application/octet-stream" : types[ext]);
   headers.set("X-Demo-Cache", cacheStatus);
+  recordHttpTelemetry(telemetryEnv, request, {
+    eventType,
+    detail: fileKind,
+    cacheStatus,
+    buildId: id,
+    status: 200,
+    durationMs: Date.now() - startedAt,
+    bytes: request.method === "HEAD" ? 0 : assetBytes,
+  });
   const useManualBrotli = ext === "wasm" && storedEncoding === "br";
   if (useManualBrotli) {
     headers.set("Content-Encoding", "br");

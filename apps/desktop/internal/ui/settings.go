@@ -2,7 +2,6 @@ package ui
 
 import (
 	"math"
-	"slices"
 	"strings"
 	"time"
 
@@ -100,6 +99,8 @@ type settingsForm struct {
 	cliBusyAction string
 	cliErr        string
 	cliCopiedAt   time.Time
+	// Legacy Wrapper / Native Lite account import state in Settings -> Migrations.
+	wrapperImport wrapperImportState
 
 	// First-entry warm gate: hold the previous screen briefly while initial
 	// Server/Config state is fetched so fast local/Wasm answers land directly
@@ -237,6 +238,13 @@ var themeNames = []string{"system", "light", "dark"}
 
 // GoSettings opens Settings at page.
 func (a *App) GoSettings(page string) {
+	if a.SetupBlocksNavigation() {
+		return
+	}
+	a.goSettingsAllowed(page)
+}
+
+func (a *App) goSettingsAllowed(page string) {
 	a.showSection(page)
 	target := page
 	if target == "status" {
@@ -250,7 +258,7 @@ func (a *App) GoSettings(page string) {
 	}
 	a.mobileSettingsPending = target
 	a.setMobileSettingsSection(target)
-	a.Go(ScreenSettings)
+	a.goScreenAllowed(ScreenSettings, a.autoFocusHome())
 }
 
 // showSection brings section id to the top of Settings' page and holds it
@@ -377,7 +385,7 @@ func (a *App) settings() {
 	f.ensureSignals()
 
 	if a.BrowserFiles != nil && a.BrowserFiles.Watch != nil {
-		f.browserFiles = a.BrowserFiles.watchStatus()
+		f.browserFiles = a.BrowserFiles.sharedStatus()
 	}
 	width := a.settingsWidth
 	available := ui.NewMemo(a.settingsBackendAvailable)
@@ -504,22 +512,29 @@ func (a *App) mobileSettingsIndex(available func() bool) {
 
 func (a *App) mobileSettingsUtilityCard() {
 	type utilUpdateKey struct {
-		show  bool
-		title string
-		sub   string
-		demo  bool
+		show      bool
+		title     string
+		sub       string
+		breaking  bool
+		available bool
+		demo      bool
 	}
 	readUpdate := func() utilUpdateKey {
 		_ = a.sig.revUpdater.Get()
 		if u := a.Updater; u != nil && u.HasPrompt() {
 			title, sub := locales.SidebarUpdateAvailable(), ""
+			breaking := u.IsBreakingUpdate()
+			available := u.State == updater.PhaseAvailable && u.Available != nil
 			if u.State == updater.PhaseReadyToRestart {
 				title = locales.SidebarUpdateReady()
 				sub = locales.SidebarRestartForVersion(u.Installed)
 			} else if u.Available != nil {
+				if breaking {
+					title = locales.SidebarBreakingUpdate()
+				}
 				sub = "v" + u.Available.Version
 			}
-			return utilUpdateKey{show: true, title: title, sub: sub}
+			return utilUpdateKey{show: true, title: title, sub: sub, breaking: breaking, available: available}
 		}
 		if d := a.BrowserDemo; d != nil && d.AvailableUpdate != nil {
 			if upd := d.AvailableUpdate(); upd != nil && upd.Version != "" {
@@ -545,9 +560,7 @@ func (a *App) mobileSettingsUtilityCard() {
 				style.Pressed(style.Background(adaptiveInk.TrackPressed)),
 			)
 			srv.OnClick(func() {
-				if slices.ContainsFunc(a.Store.Server.Accounts, func(acc client.Account) bool {
-					return acc.DeviceLimitReached || acc.NeedsLogin
-				}) {
+				if activeAccountIssue(a.Store.Server.Accounts) != accountIssueNone {
 					a.setMobileSettingsSection("account")
 					return
 				}
@@ -582,10 +595,14 @@ func (a *App) mobileSettingsUtilityCard() {
 					if !uk.show {
 						return
 					}
+					softBg, badgeBg, iconFg, accentFg, ic := adaptiveInk.AccentSoft, adaptiveInk.Accent, adaptiveInk.AccentInk, adaptiveInk.Accent, icDown
+					if uk.breaking {
+						softBg, badgeBg, iconFg, accentFg, ic = adaptiveInk.BadSoft, adaptiveInk.Bad, adaptiveInk.Raise, adaptiveInk.Bad, icWarn
+					}
 					upd := ui.ButtonBase().Key("mobile-util-update").Label(uk.title).Style(
 						style.Width(style.Fill), style.MinHeight(52), style.Padding(9, 14), style.Gap(12),
 						style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer),
-						style.Background(adaptiveInk.AccentSoft),
+						style.Background(softBg),
 						style.Hover(style.Background(adaptiveInk.Track)),
 						style.Pressed(style.Background(adaptiveInk.TrackPressed)),
 					)
@@ -594,25 +611,67 @@ func (a *App) mobileSettingsUtilityCard() {
 							a.setMobileSettingsSection("connection")
 						} else {
 							a.setMobileSettingsSection("updates")
+							if uk.available {
+								a.OpenUpdateNotes()
+							}
 						}
 					})
 					upd.Children(func() {
 						ui.Box().Style(
 							style.Width(32), style.Height(32), style.Radius(radiusInner), style.NoShrink(true),
-							style.Background(adaptiveInk.Accent), style.Align(style.Center), style.Justify(style.Center),
+							style.Background(badgeBg), style.Align(style.Center), style.Justify(style.Center),
 						).Children(func() {
-							ui.Icon(icDown).Style(style.FontSize(15), style.TextColor(adaptiveInk.AccentInk))
+							ui.Icon(ic).Style(style.FontSize(15), style.TextColor(iconFg))
 						})
 						ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(2)).Children(func() {
 							ui.Text(uk.title).Style(style.FontSize(13.5), style.FontWeight(600), style.SingleLine(true), style.Ellipsis("…"))
 							if uk.sub != "" {
-								metaText(uk.sub, 11.5).Style(style.TextColor(adaptiveInk.Accent), style.SingleLine(true), style.Ellipsis("…"))
+								metaText(uk.sub, 11.5).Style(style.TextColor(accentFg), style.SingleLine(true), style.Ellipsis("…"))
 							}
 						})
-						ui.Icon(icForward).Style(style.FontSize(13), style.TextColor(adaptiveInk.Accent), style.NoShrink(true))
+						ui.Icon(icForward).Style(style.FontSize(13), style.TextColor(accentFg), style.NoShrink(true))
 					})
 				})
 			})
+
+			// Browser folder permission recovery row (e.g. Android Chromium resets
+			// File System Access grants between sessions).
+			if files := a.BrowserFiles; files != nil && files.Watch != nil {
+				c := ui.Current()
+				bfStatus := files.sharedStatus()
+				op, _ := files.ensureState()
+				resume := files.runAction(c, files.Resume)
+				ui.Show(func() bool {
+					s := bfStatus.Get()
+					return s.Supported && s.State == "prompt"
+				}, func() {
+					row := ui.ButtonBase().Key("mobile-util-browser-files").Label(locales.BrowserFilesResume()).Style(
+						style.Width(style.Fill), style.MinHeight(52), style.Padding(9, 14), style.Gap(12),
+						style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer),
+						style.Background(adaptiveInk.WarnSoft),
+						style.Hover(style.Background(adaptiveInk.Track)),
+						style.Pressed(style.Background(adaptiveInk.TrackPressed)),
+					).Disabled(func() bool { return op.Get().busy })
+					row.OnClick(resume)
+					row.Children(func() {
+						ui.Box().Style(
+							style.Width(32), style.Height(32), style.Radius(radiusInner), style.NoShrink(true),
+							style.Background(adaptiveInk.Warn), style.Align(style.Center), style.Justify(style.Center),
+						).Children(func() {
+							ui.Icon(icDisk).Style(style.FontSize(15), style.TextColor(adaptiveInk.Raise))
+						})
+						ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+							ui.Text(func() string { return locales.BrowserFilesPromptBannerTitle(bfStatus.Get().Name) }).Style(
+								style.FontSize(13.5), style.FontWeight(600), style.SingleLine(true), style.Ellipsis("…"),
+							)
+							ui.Text(locales.BrowserFilesPromptBannerBody()).Style(
+								style.FontSize(11.5), style.TextColor(adaptiveInk.Warn), style.SingleLine(true), style.Ellipsis("…"),
+							)
+						})
+						ui.Icon(icForward).Style(style.FontSize(13), style.TextColor(adaptiveInk.Warn), style.NoShrink(true))
+					})
+				})
+			}
 
 			// Browser demo mode row.
 			if a.BrowserDemo != nil {
@@ -1354,6 +1413,9 @@ func (a *App) navMark(page string) (*ui.SVG, style.Color) {
 	if page == "updates" {
 		_ = a.sig.revUpdater.Get()
 		if a.Updater != nil && a.Updater.HasPrompt() {
+			if a.Updater.IsBreakingUpdate() {
+				return icWarn, adaptiveInk.Bad
+			}
 			return icDown, adaptiveInk.Accent
 		}
 	}
@@ -1361,6 +1423,17 @@ func (a *App) navMark(page string) (*ui.SVG, style.Color) {
 		_ = a.sig.revUpdater.Get()
 		if upd := a.BrowserDemo.AvailableUpdate(); upd != nil && upd.Version != "" {
 			return icDown, adaptiveInk.Accent
+		}
+	}
+	if page == "files" {
+		if st := a.browserFilesStatus(); st != nil {
+			s := st.Get()
+			if s.MirrorError != "" || s.ZipError != "" {
+				return icCross, adaptiveInk.Bad
+			}
+			if s.Supported && s.State == "prompt" {
+				return icWarn, adaptiveInk.Warn
+			}
 		}
 	}
 	_ = a.sig.revConfig.Get()

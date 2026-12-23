@@ -16,9 +16,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"amdl/internal/config"
+	"amdl/internal/credstore"
 	"amdl/internal/logging"
 
 	"github.com/SyngUp/amcore-hiro-go"
@@ -47,6 +49,8 @@ var (
 	ErrSessionExpired       = errors.New("session expired")
 	ErrReauthRequired       = errors.New("fresh authentication required")
 	ErrDeviceLimitReached   = errors.New("device slot limit reached")
+	ErrCredentialLocked     = errors.New("account credentials are locked")
+	ErrAccountExists        = errors.New("account already exists")
 )
 
 const (
@@ -69,6 +73,7 @@ type Instance struct {
 	Name               string `json:"name"`
 	Region             string `json:"region"`
 	Ready              bool   `json:"ready"`
+	Locked             bool   `json:"locked,omitempty"`
 	NeedsLogin         bool   `json:"needs_login,omitempty"`
 	DeviceLimitReached bool   `json:"device_limit_reached,omitempty"`
 }
@@ -111,36 +116,51 @@ func (e *ReplyError) Error() string {
 	return fmt.Sprintf("upstream status %d", e.Code)
 }
 
-// RemoteStatus summarizes the configured remote wrapper compatibility backend.
+// RemoteCapabilities mirrors the capability flags advertised by a remote
+// decryption backend's /status endpoint. Legacy wrapper-lite backends omit it.
+type RemoteCapabilities struct {
+	Key             bool     `json:"key"`
+	KeyFormats      []string `json:"key_formats,omitempty"`
+	WebPlayback     bool     `json:"web_playback,omitempty"`
+	License         bool     `json:"license,omitempty"`
+	LicenseDRMTypes []string `json:"license_drm_types,omitempty"`
+	MVFairPlayKey   bool     `json:"mv_fairplay_key,omitempty"`
+	Classic         bool     `json:"classic,omitempty"`
+}
+
+// RemoteStatus summarizes the configured remote decryption backend.
 type RemoteStatus struct {
-	Configured  bool     `json:"configured"`
-	Active      bool     `json:"active"`
-	Address     string   `json:"address,omitempty"`
-	Ready       bool     `json:"ready"`
-	Regions     []string `json:"regions"`
-	ClientCount int      `json:"client_count,omitempty"`
-	Degraded    int      `json:"degraded,omitempty"`
-	CompactKey  bool     `json:"compact_key,omitempty"`
-	Error       string   `json:"error,omitempty"`
+	Configured   bool                `json:"configured"`
+	Active       bool                `json:"active"`
+	Address      string              `json:"address,omitempty"`
+	Ready        bool                `json:"ready"`
+	Regions      []string            `json:"regions"`
+	ClientCount  int                 `json:"client_count,omitempty"`
+	Degraded     int                 `json:"degraded,omitempty"`
+	CompactKey   bool                `json:"compact_key,omitempty"`
+	Capabilities *RemoteCapabilities `json:"capabilities,omitempty"`
+	Error        string              `json:"error,omitempty"`
 }
 
 // Status is the engine's account and region state as GET /api/v1/wrapper/status
 // returns it. Regions is never nil, so it encodes as [] when empty.
 type Status struct {
-	Ready          bool          `json:"ready"`
-	LoggedIn       bool          `json:"logged_in"`
-	Regions        []string      `json:"regions"`
-	LoginSupported bool          `json:"login_supported"`
-	Remote         *RemoteStatus `json:"remote,omitempty"`
-	Instances      []Instance    `json:"-"`
-	Listed         bool          `json:"-"`
-	Name           string        `json:"-"`
+	Ready                bool              `json:"ready"`
+	LoggedIn             bool              `json:"logged_in"`
+	Regions              []string          `json:"regions"`
+	LoginSupported       bool              `json:"login_supported"`
+	CredentialProtection *credstore.Status `json:"credential_protection,omitempty"`
+	Remote               *RemoteStatus     `json:"remote,omitempty"`
+	Instances            []Instance        `json:"-"`
+	Listed               bool              `json:"-"`
+	Name                 string            `json:"-"`
 }
 
 // Client wraps an in-process *amcore.Manager together with an optional
 // decrypt-only remote wrapper (*amwrapper.Client).
 type Client struct {
-	mgr *amcore.Manager
+	mgr            *amcore.Manager
+	credProtection *credstore.Status
 
 	stateMu             sync.RWMutex
 	health              amcore.AccountHealth
@@ -160,6 +180,14 @@ type Client struct {
 	remoteCancel       context.CancelFunc
 	remoteRegions      []string
 	remoteRegionsKnown bool
+	remoteReady        bool
+	remoteCaps         amwrapper.Capabilities
+	remoteCapsKnown    bool
+	remoteLastSeq      uint64
+	remoteLastStatus   amwrapper.Status
+	remoteHasStatus    bool
+	remoteLastErr      error
+	remoteStatusSeq    atomic.Uint64
 	remoteProbeAt      time.Time
 	oldRemotes         []*amwrapper.Client
 	maxRemoteParallel  int
@@ -431,12 +459,14 @@ func (c *Client) observeError(ctx context.Context, selector string, err error) {
 // OpenOptions configures Open for the in-process native Apple Music engine and
 // optional remote wrapper compatibility backend.
 type OpenOptions struct {
-	KeyCacheDir       string
-	MigrateFrom       string
-	HTTPClient        *http.Client
-	AMPClient         *ampapi.Client
-	Wrapper           config.WrapperConfig
-	MaxRemoteParallel int
+	KeyCacheDir          string
+	MigrateFrom          string
+	HTTPClient           *http.Client
+	AMPClient            *ampapi.Client
+	Wrapper              config.WrapperConfig
+	MaxRemoteParallel    int
+	StorageCodec         amcore.StorageCodec
+	CredentialProtection *credstore.Status
 }
 
 // PlaybackRouteObserver receives pooled playback routing events (same-region
@@ -528,12 +558,17 @@ func Open(stateDir string, opts OpenOptions) (*Client, error) {
 		maxRemoteParallel: opts.MaxRemoteParallel,
 		httpClient:        opts.HTTPClient,
 	}
+	if opts.CredentialProtection != nil {
+		cp := *opts.CredentialProtection
+		c.credProtection = &cp
+	}
 	mgr, err := amcore.Open(stateDir, amcore.ManagerOptions{
 		KeyCacheDir:     opts.KeyCacheDir,
 		HTTPClient:      opts.HTTPClient,
 		AMPClient:       opts.AMPClient,
 		CrossRegionMode: amcore.CrossRegionEAFP,
 		Health:          &c.health,
+		StorageCodec:    opts.StorageCodec,
 		OnAccountOutcome: func(accountID string, err error) {
 			c.observeError(context.Background(), accountID, err)
 		},
@@ -601,6 +636,13 @@ func (c *Client) ConfigureRemote(cfg config.WrapperConfig) error {
 	}
 	c.remoteRegions = nil
 	c.remoteRegionsKnown = false
+	c.remoteReady = false
+	c.remoteCaps = amwrapper.Capabilities{}
+	c.remoteCapsKnown = false
+	c.remoteLastSeq = 0
+	c.remoteLastStatus = amwrapper.Status{}
+	c.remoteHasStatus = false
+	c.remoteLastErr = nil
 	c.remoteProbeAt = time.Time{}
 	c.remoteMu.Unlock()
 	if oldCancel != nil {
@@ -641,15 +683,85 @@ func ProbeRemote(ctx context.Context, cfg config.WrapperConfig) (RemoteStatus, e
 		}, mapped
 	}
 	return RemoteStatus{
-		Configured:  true,
-		Active:      true,
-		Address:     rc.Address(),
-		Ready:       st.Ready,
-		Regions:     st.Regions,
-		ClientCount: st.ClientCount,
-		Degraded:    st.Degraded,
-		CompactKey:  rc.SupportsCompactKey(),
+		Configured:   true,
+		Active:       true,
+		Address:      rc.Address(),
+		Ready:        st.Ready,
+		Regions:      append([]string{}, st.Regions...),
+		ClientCount:  st.ClientCount,
+		Degraded:     st.Degraded,
+		CompactKey:   rc.SupportsCompactKey(),
+		Capabilities: toRemoteCapabilities(st.Capabilities),
 	}, nil
+}
+
+func toRemoteCapabilities(caps *amwrapper.Capabilities) *RemoteCapabilities {
+	if caps == nil {
+		return nil
+	}
+	return &RemoteCapabilities{
+		Key:             caps.Key,
+		KeyFormats:      slices.Clone(caps.KeyFormats),
+		WebPlayback:     caps.WebPlayback,
+		License:         caps.License,
+		LicenseDRMTypes: slices.Clone(caps.LicenseDRMTypes),
+		MVFairPlayKey:   caps.MVFairPlayKey,
+		Classic:         caps.Classic,
+	}
+}
+
+func capabilitiesEqual(a, b amwrapper.Capabilities) bool {
+	return a.Key == b.Key &&
+		a.DecryptSample == b.DecryptSample &&
+		a.WebPlayback == b.WebPlayback &&
+		a.License == b.License &&
+		a.MVFairPlayKey == b.MVFairPlayKey &&
+		a.Classic == b.Classic &&
+		slices.Equal(a.KeyFormats, b.KeyFormats) &&
+		slices.Equal(a.LicenseDRMTypes, b.LicenseDRMTypes)
+}
+
+func (c *Client) effectiveRemoteCapsLocked() amwrapper.Capabilities {
+	if !c.remoteReady {
+		return amwrapper.Capabilities{}
+	}
+	return c.remoteCaps.Clone()
+}
+
+func (c *Client) remoteCapabilitiesFor(rc *amwrapper.Client) (amwrapper.Capabilities, bool) {
+	if c == nil || rc == nil {
+		return amwrapper.Capabilities{}, false
+	}
+	c.remoteMu.RLock()
+	defer c.remoteMu.RUnlock()
+	if c.remote != rc || !c.remoteReady {
+		return amwrapper.Capabilities{}, false
+	}
+	return c.remoteCaps.Clone(), true
+}
+
+func (c *Client) activeRemoteCaps() (*amwrapper.Client, amwrapper.Capabilities, []string, bool) {
+	if c == nil {
+		return nil, amwrapper.Capabilities{}, nil, false
+	}
+	c.remoteMu.RLock()
+	defer c.remoteMu.RUnlock()
+	if c.remote == nil || !c.remoteReady {
+		return nil, amwrapper.Capabilities{}, nil, false
+	}
+	return c.remote, c.remoteCaps.Clone(), append([]string(nil), c.remoteRegions...), true
+}
+
+func classicReplyToDispatch(reply *amwrapper.ClassicReply, accountID string) *amcore.ClassicDispatch {
+	if reply == nil {
+		return nil
+	}
+	return amcore.NewClassicDispatch(amcore.ClassicDispatchConfig{
+		Title:      reply.Title,
+		AccountID:  accountID,
+		CDNHeaders: reply.CDNHeaders,
+		Assets:     reply.Assets,
+	})
 }
 
 // TokenSet reports whether a remote wrapper Bearer token is configured.
@@ -704,6 +816,21 @@ func (c *Client) HasReadyLocalAccount(selector string) bool {
 		}
 	}
 	return false
+}
+
+// LockedAccountIDs returns the IDs of local accounts whose encrypted on-disk
+// credentials could not be unlocked at startup (in-memory read, zero network I/O).
+func (c *Client) LockedAccountIDs() []string {
+	if c == nil {
+		return nil
+	}
+	var ids []string
+	for _, a := range c.localAccounts() {
+		if a.Locked && a.ID != "" {
+			ids = append(ids, a.ID)
+		}
+	}
+	return ids
 }
 
 // SetPlaybackChangeHandler notifies the embedded player after a scheduling
@@ -1019,14 +1146,14 @@ func runPooledLocal[T any](
 
 const remoteRegionRetryCooldown = 15 * time.Second
 
-// ensureRemoteRegions lazily probes GET /status once in hybrid mode if no
-// Status call has populated the remote storefront list yet.
+// ensureRemoteRegions lazily probes GET /status once if no Status call has
+// populated the remote storefront list and capability snapshot yet.
 func (c *Client) ensureRemoteRegions(ctx context.Context) {
 	if c == nil {
 		return
 	}
 	c.remoteMu.RLock()
-	known := c.remoteRegionsKnown
+	known := c.remoteRegionsKnown && c.remoteCapsKnown
 	rc := c.remote
 	lastProbe := c.remoteProbeAt
 	c.remoteMu.RUnlock()
@@ -1041,7 +1168,7 @@ func (c *Client) ensureRemoteRegions(ctx context.Context) {
 	defer c.remoteProbeMu.Unlock()
 
 	c.remoteMu.RLock()
-	known = c.remoteRegionsKnown
+	known = c.remoteRegionsKnown && c.remoteCapsKnown
 	rc = c.remote
 	cfg := c.remoteCfg
 	lastProbe = c.remoteProbeAt
@@ -1056,8 +1183,22 @@ func (c *Client) ensureRemoteRegions(ctx context.Context) {
 	}
 	probeCtx, cancel := context.WithTimeout(probeCtx, min(cfg.Timeout(), hybridRemoteStatusTimeout))
 	defer cancel()
+	seq := c.remoteStatusSeq.Add(1)
 	st, err := rc.Status(probeCtx)
-	c.recordRemoteStatus(rc, st, err)
+	_, _, _ = c.recordRemoteStatus(seq, rc, st, err)
+}
+
+func (c *Client) ensureRemoteStatus(ctx context.Context) {
+	c.ensureRemoteRegions(ctx)
+}
+
+// PrepareRemoteStatus lazily warms remote decryption backend status once when
+// no local ready account exists and remote capabilities have not been probed.
+func (c *Client) PrepareRemoteStatus(ctx context.Context) {
+	if c == nil || c.HasReadyLocalAccount("") {
+		return
+	}
+	c.ensureRemoteStatus(ctx)
 }
 
 func (c *Client) remoteCovers(selector string) bool {
@@ -1233,14 +1374,16 @@ func (c *Client) remoteStatus(ctx context.Context, rc *amwrapper.Client, timeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, min(timeout, hybridRemoteStatusTimeout))
 	defer cancel()
+	seq := c.remoteStatusSeq.Add(1)
 	st, err := rc.Status(ctx)
-	if !c.recordRemoteStatus(rc, st, err) {
+	effSt, effErr, ok := c.recordRemoteStatus(seq, rc, st, err)
+	if !ok {
 		return amwrapper.Status{}, ErrUnavailable
 	}
-	if b != nil && err == nil && st.Ready && len(st.Regions) > 0 {
-		b.remote, b.status = rc, st
+	if b != nil && effErr == nil && effSt.Ready && len(effSt.Regions) > 0 {
+		b.remote, b.status = rc, effSt
 	}
-	return st, err
+	return effSt, effErr
 }
 
 // Status reports authenticated accounts and covered storefronts across the
@@ -1254,7 +1397,7 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 	localRegions := make([]string, 0, len(accts))
 	seenRegions := make(map[string]struct{}, len(accts))
 	for _, a := range accts {
-		if c.isSchedulingExcluded(a.ID) {
+		if a.Locked || c.isSchedulingExcluded(a.ID) {
 			continue
 		}
 		reg := strings.ToLower(strings.TrimSpace(a.Region))
@@ -1268,27 +1411,50 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 	}
 	instances := make([]Instance, 0, len(accts))
 	now := c.now()
+	hasReadyLocal := false
 	for _, a := range accts {
+		if a.Locked {
+			instances = append(instances, Instance{
+				ID:         a.ID,
+				Name:       a.Name,
+				Region:     a.Region,
+				Ready:      false,
+				Locked:     true,
+				NeedsLogin: false,
+			})
+			continue
+		}
 		state := c.health.State(a.ID)
 		expired := state.SessionExpired
 		deviceLimited := now.Before(state.DeviceLimitUntil)
+		ready := a.Ready && !expired && !deviceLimited
+		if ready {
+			hasReadyLocal = true
+		}
 		instances = append(instances, Instance{
 			ID:                 a.ID,
 			Name:               a.Name,
 			Region:             a.Region,
-			Ready:              a.Ready && !expired && !deviceLimited,
+			Ready:              ready,
 			NeedsLogin:         expired || !a.Ready,
 			DeviceLimitReached: deviceLimited,
 		})
 	}
 
+	var credProt *credstore.Status
+	if c.credProtection != nil {
+		cp := *c.credProtection
+		credProt = &cp
+	}
+
 	out := Status{
-		Ready:          true,
-		LoggedIn:       len(accts) > 0,
-		Regions:        append([]string{}, localRegions...),
-		LoginSupported: true,
-		Instances:      instances,
-		Listed:         true,
+		Ready:                true,
+		LoggedIn:             hasReadyLocal,
+		Regions:              append([]string{}, localRegions...),
+		LoginSupported:       true,
+		CredentialProtection: credProt,
+		Instances:            instances,
+		Listed:               true,
 	}
 
 	if rc != nil {
@@ -1310,14 +1476,15 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 			}
 		} else {
 			out.Remote = &RemoteStatus{
-				Configured:  true,
-				Active:      true,
-				Address:     rc.Address(),
-				Ready:       rst.Ready,
-				Regions:     append([]string{}, rst.Regions...),
-				ClientCount: rst.ClientCount,
-				Degraded:    rst.Degraded,
-				CompactKey:  rc.SupportsCompactKey(),
+				Configured:   true,
+				Active:       true,
+				Address:      rc.Address(),
+				Ready:        rst.Ready,
+				Regions:      append([]string{}, rst.Regions...),
+				ClientCount:  rst.ClientCount,
+				Degraded:     rst.Degraded,
+				CompactKey:   rc.SupportsCompactKey(),
+				Capabilities: toRemoteCapabilities(rst.Capabilities),
 			}
 			if rst.Ready && len(rst.Regions) > 0 {
 				out.Regions = mergeRegions(out.Regions, rst.Regions)
@@ -1336,38 +1503,109 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 	return out, nil
 }
 
+func isRemoteStatusUnsupported(err error) bool {
+	var replyErr *amwrapper.ReplyError
+	if !errors.As(err, &replyErr) {
+		return false
+	}
+	return replyErr.HTTPStatus == http.StatusNotFound ||
+		replyErr.HTTPStatus == http.StatusMethodNotAllowed ||
+		replyErr.HTTPStatus == http.StatusNotImplemented
+}
+
+func cloneWrapperStatus(st amwrapper.Status) amwrapper.Status {
+	out := st
+	if st.Regions != nil {
+		out.Regions = append([]string(nil), st.Regions...)
+	}
+	if st.Capabilities != nil {
+		c := st.Capabilities.Clone()
+		out.Capabilities = &c
+	}
+	if st.Instances != nil {
+		out.Instances = append([]amwrapper.Instance(nil), st.Instances...)
+	}
+	return out
+}
+
 // A status request outlives its configuration when the user changes
 // remotes. Neither its regions nor its error cooldown belong to the new one.
-func (c *Client) recordRemoteStatus(rc *amwrapper.Client, st amwrapper.Status, err error) bool {
+func (c *Client) recordRemoteStatus(seq uint64, rc *amwrapper.Client, st amwrapper.Status, err error) (amwrapper.Status, error, bool) {
 	c.remoteMu.Lock()
 	if c.remote != rc {
 		c.remoteMu.Unlock()
-		return false
+		return amwrapper.Status{}, nil, false
+	}
+	if seq < c.remoteLastSeq {
+		if c.remoteHasStatus {
+			eff := cloneWrapperStatus(c.remoteLastStatus)
+			c.remoteMu.Unlock()
+			return eff, nil, true
+		}
+		if c.remoteLastErr != nil {
+			effErr := c.remoteLastErr
+			c.remoteMu.Unlock()
+			return amwrapper.Status{}, effErr, true
+		}
+		c.remoteMu.Unlock()
+		return cloneWrapperStatus(st), err, true
 	}
 	c.remoteProbeAt = time.Now()
-	if err != nil {
-		// Transient probe errors (for example, a /status timeout) must not wipe
-		// last confirmed storefront coverage and drop active hybrid playback.
+	if err != nil && !isRemoteStatusUnsupported(err) {
+		// Transient/canceled probe errors must neither wipe last confirmed
+		// coverage/capabilities nor advance remoteLastSeq past an in-flight
+		// definitive downgrade.
 		c.remoteMu.Unlock()
-		return true
+		return amwrapper.Status{}, err, true
 	}
-	prev := append([]string(nil), c.remoteRegions...)
-	if st.Ready {
-		c.remoteRegions = append([]string(nil), st.Regions...)
-		c.remoteRegionsKnown = true
-	} else {
-		// An unready status clears active coverage for new routing decisions,
-		// while keeping remoteRegionsKnown false so lazy hybrid probes retry
-		// after remoteRegionRetryCooldown without an explicit Status() call.
+	c.remoteLastSeq = seq
+	prevReady := c.remoteReady
+	prevRegions := append([]string(nil), c.remoteRegions...)
+	prevCaps := c.effectiveRemoteCapsLocked()
+	if err != nil {
+		// Explicit 404/405/501 on /status signals a legacy backend without
+		// status/extended protocol support: fail closed on extended capabilities.
+		c.remoteReady = false
 		c.remoteRegions = nil
 		c.remoteRegionsKnown = false
+		c.remoteCaps = amwrapper.Capabilities{}
+		c.remoteCapsKnown = true
+		c.remoteLastStatus = amwrapper.Status{}
+		c.remoteHasStatus = false
+		c.remoteLastErr = err
+	} else if st.Ready {
+		c.remoteReady = true
+		c.remoteRegions = append([]string(nil), st.Regions...)
+		c.remoteRegionsKnown = true
+		if st.Capabilities != nil {
+			c.remoteCaps = st.Capabilities.Clone()
+		} else {
+			c.remoteCaps = amwrapper.Capabilities{}
+		}
+		c.remoteCapsKnown = true
+		c.remoteLastStatus = cloneWrapperStatus(st)
+		c.remoteHasStatus = true
+		c.remoteLastErr = nil
+	} else {
+		// An unready status clears both active coverage and capabilities
+		// (fail-closed even if st.Capabilities is non-empty), while keeping
+		// known flags false so lazy probes retry after remoteRegionRetryCooldown.
+		c.remoteReady = false
+		c.remoteRegions = nil
+		c.remoteRegionsKnown = false
+		c.remoteCaps = amwrapper.Capabilities{}
+		c.remoteCapsKnown = false
+		c.remoteLastStatus = cloneWrapperStatus(st)
+		c.remoteHasStatus = true
+		c.remoteLastErr = nil
 	}
-	changed := !slices.Equal(prev, c.remoteRegions)
+	nextCaps := c.effectiveRemoteCapsLocked()
+	changed := prevReady != c.remoteReady || !slices.Equal(prevRegions, c.remoteRegions) || !capabilitiesEqual(prevCaps, nextCaps)
 	c.remoteMu.Unlock()
 	if changed {
 		c.playbackChanged()
 	}
-	return true
+	return cloneWrapperStatus(st), err, true
 }
 
 func mergeRegions(primary, secondary []string) []string {
@@ -1485,6 +1723,92 @@ func (c *Client) LogoutAccount(_ context.Context, id string) error {
 	}
 	c.clearAccountFailures(id)
 	return mapError(c.mgr.RemoveAccount(id))
+}
+
+// ExportAccountFiles returns validated plaintext account files for in-process
+// desktop export. Never exposed over unauthenticated HTTP.
+func (c *Client) ExportAccountFiles(selector string) (amcore.AccountFiles, error) {
+	if c == nil || c.mgr == nil {
+		return amcore.AccountFiles{}, ErrUnavailable
+	}
+	files, err := c.mgr.ExportAccountFiles(selector)
+	if err != nil {
+		return amcore.AccountFiles{}, mapError(err)
+	}
+	return files, nil
+}
+
+// ImportAccountFiles imports validated plaintext account files in-process.
+func (c *Client) ImportAccountFiles(ctx context.Context, files amcore.AccountFiles, overwrite bool) (amcore.AccountInfo, error) {
+	if c == nil || c.mgr == nil {
+		return amcore.AccountInfo{}, ErrUnavailable
+	}
+	info, err := c.mgr.ImportAccountFiles(ctx, files, overwrite)
+	if err != nil {
+		return amcore.AccountInfo{}, mapError(err)
+	}
+	if info.ID != "" {
+		c.clearAccountFailures(info.ID)
+	}
+	if info.Name != "" {
+		c.clearAccountFailures(info.Name)
+	}
+	c.playbackChanged()
+	return info, nil
+}
+
+// ResolveWrapperDir resolves a user-chosen Wrapper or Native Lite folder to
+// the directory containing ANDROID_ID (supporting direct session/data folders
+// as well as parent wrapper roots containing data/ or rootfs/data/).
+func ResolveWrapperDir(dir string) string {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return ""
+	}
+	if info, err := os.Stat(filepath.Join(trimmed, "ANDROID_ID")); err == nil && info.Mode().IsRegular() {
+		return trimmed
+	}
+	for _, sub := range []string{"data", filepath.Join("rootfs", "data")} {
+		cand := filepath.Join(trimmed, sub)
+		if info, err := os.Stat(filepath.Join(cand, "ANDROID_ID")); err == nil && info.Mode().IsRegular() {
+			return cand
+		}
+	}
+	return trimmed
+}
+
+// ImportWrapperDir reads and imports a legacy Wrapper or Native Lite data
+// directory in-process via amcore.Manager.ImportWrapperDir.
+func (c *Client) ImportWrapperDir(ctx context.Context, srcDir string, overwrite bool) (amcore.WrapperImportResult, error) {
+	if c == nil || c.mgr == nil {
+		return amcore.WrapperImportResult{}, ErrUnavailable
+	}
+	res, err := c.mgr.ImportWrapperDir(ctx, ResolveWrapperDir(srcDir), overwrite)
+	if err != nil {
+		return amcore.WrapperImportResult{}, mapError(err)
+	}
+	if res.Account.ID != "" {
+		c.clearAccountFailures(res.Account.ID)
+	}
+	if res.Account.Name != "" {
+		c.clearAccountFailures(res.Account.Name)
+	}
+	c.playbackChanged()
+	return res, nil
+}
+
+// ResetLockedAccount explicitly removes confirmed credential files of a locked
+// account so the user can sign in again.
+func (c *Client) ResetLockedAccount(selector string) error {
+	if c == nil || c.mgr == nil {
+		return ErrUnavailable
+	}
+	if err := c.mgr.ResetLockedAccount(selector); err != nil {
+		return mapError(err)
+	}
+	c.clearAccountFailures(selector)
+	c.playbackChanged()
+	return nil
 }
 
 // MusicToken mints or returns a cached media-user-token for instance (empty
@@ -1630,19 +1954,26 @@ func (c *Client) M3U8(ctx context.Context, adamID string) (string, error) {
 }
 
 // ClassicDispatch resolves Classic non-fragmented assets (.m4p/.m4v) and their
-// account-bound key derivation context for adamID via the local native manager.
-// Remote-only wrapper routes return nil, nil without masking local account errors.
+// key derivation context for adamID via an active remote decryption backend
+// advertising classic=true or the local native manager. Remote-only backends
+// without classic support return nil, nil without making unauthorized HTTP calls.
 func (c *Client) ClassicDispatch(ctx context.Context, adamID string) (*amcore.ClassicDispatch, error) {
 	if c == nil {
 		return nil, ErrUnavailable
 	}
-	if c.nativeClassicDispatchFn == nil && c.mgr == nil {
+	if rc, callCtx, useRemote, failClosed := c.routeRemoteForCapability(ctx, func(caps amwrapper.Capabilities) bool {
+		return caps.Classic
+	}); useRemote {
+		reply, err := rc.Classic(callCtx, adamID, amwrapper.ClassicOptions{})
+		if err != nil {
+			return nil, mapError(err)
+		}
+		return classicReplyToDispatch(reply, remoteScopeID(rc)), nil
+	} else if failClosed {
 		return nil, nil
 	}
-	if c.nativeClassicDispatchFn == nil {
-		if _, ok := c.routeRemote(ctx); ok {
-			return nil, nil
-		}
+	if c.nativeClassicDispatchFn == nil && c.mgr == nil {
+		return nil, nil
 	}
 	var (
 		disp *amcore.ClassicDispatch
@@ -1659,13 +1990,15 @@ func (c *Client) ClassicDispatch(ctx context.Context, adamID string) (*amcore.Cl
 	return disp, nil
 }
 
-// InvalidateM3U8 evicts cached master HLS playlist URLs for adamID.
+// InvalidateM3U8 evicts cached master HLS playlist URLs and Classic dispatches
+// for adamID.
 func (c *Client) InvalidateM3U8(ctx context.Context, adamID string) {
 	if c == nil {
 		return
 	}
 	if _, rc := c.remoteSnapshot(); rc != nil {
 		rc.InvalidateM3U8(adamID)
+		rc.InvalidateClassic(adamID)
 	}
 	if c.mgr == nil {
 		return
@@ -1900,6 +2233,9 @@ func mapError(err error) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, amwrapper.ErrNoClassicAssets) {
+		return fmt.Errorf("%w: %v", amcore.ErrNoClassicAssets, err)
+	}
 	var remoteReply *amwrapper.ReplyError
 	if errors.As(err, &remoteReply) {
 		code := remoteReply.Code
@@ -1941,6 +2277,10 @@ func mapError(err error) error {
 		return fmt.Errorf("%w: %v", ErrLoginSessionNotFound, err)
 	case errors.Is(err, amcore.ErrAccountNotFound):
 		return fmt.Errorf("%w: %v", ErrAccountNotFound, err)
+	case errors.Is(err, amcore.ErrCredentialLocked):
+		return fmt.Errorf("%w: %v", ErrCredentialLocked, err)
+	case errors.Is(err, amcore.ErrAccountExists):
+		return fmt.Errorf("%w: %v", ErrAccountExists, err)
 	case errors.Is(err, amcore.ErrNoAccount):
 		return fmt.Errorf("%w: %v", ErrNoToken, err)
 	case errors.Is(err, amcore.ErrUnauthorized):

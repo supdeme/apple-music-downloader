@@ -93,8 +93,16 @@ func TestAppleLibraryPlaysWithoutOpeningDetails(t *testing.T) {
 					t.Fatalf("library playlist: %+v (%d tracks)", track, len(p.original))
 				}
 			case "songs":
-				if track.ID != item.CatalogID || track.Album != item.AlbumName || len(p.original) != 1 {
-					t.Fatalf("song: %+v", track)
+				playableCount := 0
+				for _, it := range a.Store.Library.Apple.Items {
+					if a.canPlaySong(appleSongHit(it)) {
+						playableCount++
+					}
+				}
+				if track.ID != item.CatalogID || track.Album != item.AlbumName ||
+					track.Entry != appleSongEntry(a.appleLibraryAccount(), item) ||
+					len(p.original) != playableCount || playableCount < 2 || !p.HasNext() {
+					t.Fatalf("song: %+v (queue=%d want=%d hasNext=%t)", track, len(p.original), playableCount, p.HasNext())
 				}
 			}
 			type playShots struct {
@@ -103,6 +111,7 @@ func TestAppleLibraryPlaysWithoutOpeningDetails(t *testing.T) {
 			}
 			var states []playShots
 			for i, playing := range []bool{true, false} {
+				command = ""
 				p.Update(listening.Status{ID: track.ID, Playing: playing, Position: time.Minute})
 				tt.MoveTo(away)
 				tt.Advance(300 * time.Millisecond)
@@ -131,6 +140,241 @@ func TestAppleLibraryPlaysWithoutOpeningDetails(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestAppleLibrarySongsQueueFilteredAndRestart(t *testing.T) {
+	t.Parallel()
+	songs := []domain.AppleLibraryItem{
+		{ID: "i.local", Kind: "songs", Name: "Echo Unplayable", ArtistName: "Mira", AlbumName: "Demo"},
+		{ID: "i.1", Kind: "songs", CatalogID: "1001", Name: "Echo One", ArtistName: "Mira", AlbumName: "Demo", URL: "https://music.apple.com/us/song/1001", DurationMS: 180000},
+		{ID: "i.other", Kind: "songs", CatalogID: "1002", Name: "Other Song", ArtistName: "Someone", AlbumName: "Other", URL: "https://music.apple.com/us/song/1002", DurationMS: 190000},
+		{ID: "i.2", Kind: "songs", CatalogID: "1003", Name: "Echo Two", ArtistName: "Mira", AlbumName: "Demo", URL: "https://music.apple.com/us/song/1003", DurationMS: 200000},
+		{ID: "i.3", Kind: "songs", CatalogID: "1003", Name: "Echo Three Duplicate", ArtistName: "Mira", AlbumName: "Demo", URL: "https://music.apple.com/us/song/1003", DurationMS: 210000},
+	}
+	for _, tc := range []struct {
+		name  string
+		w, h  float32
+		phone bool
+	}{
+		{name: "desktop", w: 1280, h: 800, phone: false},
+		{name: "phone", w: 390, h: 844, phone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ui.TakeTurn(t)
+			a, run := demoOver(t, map[string]http.HandlerFunc{
+				"GET /api/v1/apple-library/songs": func(w http.ResponseWriter, _ *http.Request) {
+					testkit.Reply(w, http.StatusOK, client.AppleLibraryPage{Kind: "songs", Items: songs, Total: len(songs)})
+				},
+			})
+			a.Art = nil
+			p := NewPlayback()
+			a.Player = p
+			p.Available.Set(true)
+			starts := 0
+			p.Play = func(q []listening.Track, start listening.Start) {
+				starts++
+				p.Begin(q, start)
+			}
+			var cmds []string
+			p.Send = func(action string, _ float64) { cmds = append(cmds, action) }
+			run(func() bool { return a.Store.Loaded })
+			a.Go(ScreenLibrary)
+			a.AppleKind("songs")
+			tt := stillTester(a.View, tc.w, tc.h)
+			defer tt.Close()
+			run(func() bool {
+				return a.Store.Library.AppleStatus == store.SearchReady && len(a.Store.Library.Apple.Items) == len(songs)
+			})
+			a.lib.filter = "Echo"
+			a.Sync()
+			tt.Frame()
+
+			clickSong := func(name string, wantLabel string) {
+				t.Helper()
+				if tc.phone {
+					btn, ok := tt.AccessByRole(ui.RoleButton, name)
+					if !ok {
+						t.Fatalf("missing phone song button %q", name)
+					}
+					if wantLabel != "" && btn.Description != wantLabel {
+						t.Fatalf("phone song %q description = %q, want %q", name, btn.Description, wantLabel)
+					}
+					tt.ClickAt(btn.Bounds.Center())
+					tt.Frame()
+					return
+				}
+				pointAt(t, tt, name)
+				nodes := tt.Access().Nodes
+				foundIdx := -1
+				for i := range nodes {
+					if nodes[i].Role == ui.RoleButton && nodes[i].Label == wantLabel && nodes[i].Description == name {
+						foundIdx = i
+						break
+					}
+				}
+				if foundIdx < 0 {
+					t.Fatalf("missing desktop button label=%q description=%q", wantLabel, name)
+				}
+				b := nodes[foundIdx].Bounds
+				tt.ClickAt(ui.Point{X: float32(b.X + b.W/2), Y: float32(b.Y + b.H/2)})
+				tt.Frame()
+			}
+
+			// Start the second playable filtered song ("Echo Two", index 1).
+			clickSong("Echo Two", locales.PlayerPlay())
+			if starts != 1 {
+				t.Fatalf("starts = %d, want 1", starts)
+			}
+			if len(p.original) != 3 {
+				t.Fatalf("queued %d tracks, want 3 playable filtered tracks: %+v", len(p.original), p.original)
+			}
+			if p.original[0].ID != "1001" || p.original[1].ID != "1003" || p.original[2].ID != "1003" {
+				t.Fatalf("unexpected queue IDs: %+v", p.original)
+			}
+			if p.original[1].Entry == p.original[2].Entry || p.original[1].Entry == "" {
+				t.Fatalf("duplicate catalog IDs did not get distinct non-empty Entry keys: %q vs %q", p.original[1].Entry, p.original[2].Entry)
+			}
+			if p.State.Peek().Index != 1 || p.Current().Entry != p.original[1].Entry || !p.HasNext() {
+				t.Fatalf("started at wrong index/entry: index=%d current=%+v hasNext=%t", p.State.Peek().Index, p.Current(), p.HasNext())
+			}
+			if a.appleSongCurrent(songs[4]) {
+				t.Fatal("duplicate catalog song with different library ID was falsely marked active")
+			}
+
+			// Song shortcuts always start the selection, even on the current row.
+			for i, playing := range []bool{true, false} {
+				p.Update(listening.Status{ID: "1003", Index: 1, Playing: playing, Position: 45 * time.Second})
+				tt.Frame()
+				clickSong("Echo Two", locales.PlayerPlay())
+				if starts != i+2 || len(cmds) != 0 || p.State.Peek().Position != 0 || p.State.Peek().Index != 1 {
+					t.Fatalf("playing=%t: shortcut starts=%d cmds=%v state=%+v", playing, starts, cmds, p.State.Peek())
+				}
+			}
+
+			// Clicking a different song starts a new queue at its index.
+			clickSong("Echo One", locales.PlayerPlay())
+			if starts != 4 || p.State.Peek().Index != 0 || p.Current().Entry != p.original[0].Entry {
+				t.Fatalf("switching to Echo One failed: starts=%d index=%d current=%+v", starts, p.State.Peek().Index, p.Current())
+			}
+		})
+	}
+}
+
+func TestAppleLibrarySongFilterClearDoesNotUseStaleSignal(t *testing.T) {
+	t.Parallel()
+	ui.TakeTurn(t)
+	songs := []domain.AppleLibraryItem{
+		{ID: "i.1", Kind: "songs", CatalogID: "1001", Name: "Echo One", ArtistName: "Mira", AlbumName: "Demo", URL: "https://music.apple.com/us/song/1001", DurationMS: 180000},
+		{ID: "i.2", Kind: "songs", CatalogID: "1002", Name: "Other Song", ArtistName: "Someone", AlbumName: "Other", URL: "https://music.apple.com/us/song/1002", DurationMS: 190000},
+		{ID: "i.3", Kind: "songs", CatalogID: "1003", Name: "Echo Two", ArtistName: "Mira", AlbumName: "Demo", URL: "https://music.apple.com/us/song/1003", DurationMS: 200000},
+	}
+	a, run := demoOver(t, map[string]http.HandlerFunc{
+		"GET /api/v1/apple-library/songs": func(w http.ResponseWriter, _ *http.Request) {
+			testkit.Reply(w, http.StatusOK, client.AppleLibraryPage{Kind: "songs", Items: songs, Total: len(songs)})
+		},
+	})
+	a.Art = nil
+	p := NewPlayback()
+	a.Player = p
+	p.Available.Set(true)
+	run(func() bool { return a.Store.Loaded })
+	a.Go(ScreenLibrary)
+	a.AppleKind("songs")
+	tt := stillTester(a.View, 1280, 800)
+	defer tt.Close()
+	run(func() bool {
+		return a.Store.Library.AppleStatus == store.SearchReady && len(a.Store.Library.Apple.Items) == len(songs)
+	})
+
+	// Establish a synced filter ("Echo") in both a.lib.filter and a.lib.filterSig.
+	a.lib.filter = "Echo"
+	a.Sync()
+	tt.Frame()
+	if a.lib.filterSig == nil || a.lib.filterSig.Peek() != "Echo" {
+		t.Fatalf("expected filterSig to sync to %q, got %v", "Echo", a.lib.filterSig)
+	}
+
+	// Clearing a.lib.filter before filterSig catches up must not fall back to the stale signal.
+	a.lib.filter = ""
+	if got := a.appleFilterQuery(); got != "" {
+		t.Fatalf("appleFilterQuery() after clearing a.lib.filter = %q, want empty", got)
+	}
+	q, idx := a.appleSongQueue(songs[1])
+	if len(q) != 3 || idx != 1 || q[idx].ID != "1002" {
+		t.Fatalf("appleSongQueue after cleared filter = (len=%d, idx=%d), want 3 songs starting at index 1", len(q), idx)
+	}
+
+	// Whitespace-only filter must also override a stale signal instead of falling back.
+	a.lib.filter = "   "
+	if got := a.appleFilterQuery(); got != "" {
+		t.Fatalf("appleFilterQuery() for whitespace filter = %q, want empty", got)
+	}
+
+	// Direct live signal updates still take effect once plain-field state is synced.
+	a.lib.filter = ""
+	a.Sync()
+	tt.Frame()
+	a.lib.filterSig.Set("Other")
+	if got := a.appleFilterQuery(); got != "Other" {
+		t.Fatalf("appleFilterQuery() after live filterSig.Set = %q, want %q", got, "Other")
+	}
+	q, idx = a.appleSongQueue(songs[1])
+	if len(q) != 1 || idx != 0 || q[0].ID != "1002" {
+		t.Fatalf("appleSongQueue with live filterSig = (len=%d, idx=%d), want 1 song at index 0", len(q), idx)
+	}
+}
+
+func TestAppleLibraryMobileSongDisabledPlayerDoesNotToggle(t *testing.T) {
+	t.Parallel()
+	ui.TakeTurn(t)
+	songs := []domain.AppleLibraryItem{
+		{ID: "i.1", Kind: "songs", CatalogID: "1001", Name: "Echo One", ArtistName: "Mira", AlbumName: "Demo", URL: "https://music.apple.com/us/song/1001", DurationMS: 180000},
+	}
+	a, run := demoOver(t, map[string]http.HandlerFunc{
+		"GET /api/v1/apple-library/songs": func(w http.ResponseWriter, _ *http.Request) {
+			testkit.Reply(w, http.StatusOK, client.AppleLibraryPage{Kind: "songs", Items: songs, Total: len(songs)})
+		},
+	})
+	a.Art = nil
+	p := NewPlayback()
+	a.Player = p
+	p.Available.Set(true)
+	starts := 0
+	p.Play = func(q []listening.Track, start listening.Start) {
+		starts++
+		p.Begin(q, start)
+	}
+	var cmds []string
+	p.Send = func(action string, _ float64) { cmds = append(cmds, action) }
+	run(func() bool { return a.Store.Loaded })
+	a.Go(ScreenLibrary)
+	a.AppleKind("songs")
+	tt := stillTester(a.View, 390, 844)
+	defer tt.Close()
+	run(func() bool {
+		return a.Store.Library.AppleStatus == store.SearchReady && len(a.Store.Library.Apple.Items) == len(songs)
+	})
+	tt.Frame()
+
+	// Seed an active matching track, then disable the player backend.
+	a.playAppleLibrarySong(songs[0])
+	p.Update(listening.Status{ID: "1001", Index: 0, Playing: true, Position: 10 * time.Second})
+	p.Available.Set(false)
+	tt.Frame()
+
+	btn, ok := tt.AccessByRole(ui.RoleButton, "Echo One")
+	if !ok {
+		t.Fatal("missing mobile song row button")
+	}
+	if btn.Description != "" {
+		t.Fatalf("disabled player mobile row description = %q, want empty", btn.Description)
+	}
+	tt.ClickAt(btn.Bounds.Center())
+	tt.Frame()
+	if len(cmds) != 0 || starts != 1 {
+		t.Fatalf("disabled player mobile row triggered playback action: cmds=%v starts=%d", cmds, starts)
 	}
 }
 

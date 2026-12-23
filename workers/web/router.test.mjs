@@ -109,6 +109,72 @@ test("older builds get a dedicated per-schema database when shared DB has a newe
 
 const request = (path, headers = {}) => new Request("https://demo.amdl.dev" + path, { headers });
 
+const releases = "https://github.com/AMDL-Web/apple-music-downloader/releases";
+const downloadRequest = (slug, method = "GET") => new Request(`https://amdl.dev/dl/${slug}`, { method });
+
+test("both READMEs link to the correct stable desktop packages without proxying the binaries", async () => {
+  const expected = new Map([
+    ["win-x64", "amdl-desktop-setup-2.10.3-amd64.exe"],
+    ["win-x64-portable", "amdl-desktop-2.10.3-windows-amd64.tar.gz"],
+    ["win-arm64", "amdl-desktop-setup-2.10.3-arm64.exe"],
+    ["win-arm64-portable", "amdl-desktop-2.10.3-windows-arm64.tar.gz"],
+    ["mac-arm64", "amdl-desktop-2.10.3-arm64.dmg"],
+    ["mac-intel", "amdl-desktop-2.10.3-amd64.dmg"],
+    ["linux-x64", "amdl-desktop-2.10.3-linux-amd64.tar.gz"],
+    ["linux-arm64", "amdl-desktop-2.10.3-linux-arm64.tar.gz"],
+    ["deb-x64", "amdl-desktop_2.10.3_amd64.deb"],
+    ["deb-arm64", "amdl-desktop_2.10.3_arm64.deb"],
+  ]);
+  for (const file of ["README.md", "README.zh-CN.md"]) {
+    const readme = readFileSync(new URL("../../" + file, import.meta.url), "utf8");
+    const links = readme.matchAll(/https:\/\/amdl\.dev\/dl\/([^"\s)]+)/g);
+    assert.deepEqual(new Set(Array.from(links, m => m[1])), new Set(expected.keys()), file);
+  }
+  const instance = loadInstanceConfig({ profile: "demo" });
+  const fetchFn = async (url, init) => {
+    assert.equal(url, releases + "/latest");
+    assert.equal(init.method, "HEAD");
+    assert.equal(init.redirect, "manual");
+    return Response.redirect(releases + "/tag/v2.10.3", 302);
+  };
+  for (const [slug, filename] of expected) {
+    const res = await serveBuild(downloadRequest(slug), null, null, null, { instance, fetchFn });
+    assert.equal(res.status, 302);
+    assert.equal(res.headers.get("Location"), releases + "/download/v2.10.3/" + filename);
+    assert.equal(res.headers.get("Cache-Control"), "no-store");
+    assert.equal(res.body, null);
+  }
+});
+
+test("desktop downloads fall back to the release page when the stable tag is unavailable", async () => {
+  const instance = loadInstanceConfig({ profile: "demo" });
+  for (const fetchFn of [
+    async () => Response.redirect(releases + "/tag/v3.0.0-rc.1", 302),
+    async () => Response.redirect("https://example.org/tag/v3.0.0", 302),
+    async () => new Response(null, { status: 503 }),
+    async () => { throw new Error("offline"); },
+  ]) {
+    const res = await serveBuild(downloadRequest("win-x64", "HEAD"), null, null, null, { instance, fetchFn });
+    assert.equal(res.status, 302);
+    assert.equal(res.headers.get("Location"), releases + "/latest");
+  }
+});
+
+test("unknown shortcuts, the demo host and self-hosted deployments never look up a release", async () => {
+  let calls = 0;
+  const fetchFn = async () => { calls++; };
+  for (const [req, mode] of [
+    [downloadRequest("unknown"), "demo"],
+    [downloadRequest("win-x64/extra"), "demo"],
+    [request("/dl/mac-arm64"), "demo"],
+    [downloadRequest("mac-arm64"), "self-hosted"],
+  ]) {
+    const res = await serveBuild(req, null, null, null, { instance: { mode }, fetchFn });
+    assert.equal(res.status, 404);
+  }
+  assert.equal(calls, 0);
+});
+
 test("non-asset routes never access the bucket or the edge cache", async () => {
   for (const path of ["/catalog/v1/storefronts", "/wisp/", "/v1/index.json", "/api/v1/"]) {
     assert.equal((await serveBuild(request(path))).status, 404);
@@ -202,13 +268,16 @@ test("Worker renders 4-locale HTML from v1/index.json, caches without Vary, and 
   assert.match(firstHTML, /21\.77 MB/);
   assert.match(firstHTML, new RegExp(`<input type="radio" name="build" value="${latestId}" data-channel="main" checked>`));
   assert.match(firstHTML, /零 Cookie/);
-  assert.match(firstHTML, /wrapper-demo\.amdl\.dev/);
+  assert.match(firstHTML, /demo\.amdl\.dev\/wrapper/);
   assert.match(firstHTML, /"lowPressure":false/);
-  assert.match(firstHTML, /"wrapperUrl":"https:\/\/wrapper-demo\.amdl\.dev"/);
+  assert.match(firstHTML, /"wrapperUrl":"https:\/\/demo\.amdl\.dev\/wrapper"/);
   assert.match(firstHTML, /"defaultTheme":"album-glass"/);
   assert.match(firstHTML, /"defaultAtmos":"ec3"/);
   assert.match(firstHTML, /"channels":\["main","stable","rc"\]/);
+  assert.match(firstHTML, /"default_storefront":"jp"/);
   assert.match(firstHTML, /"max_parallel_downloads":3/);
+  assert.match(firstHTML, /免登录即刻体验/);
+  assert.match(firstHTML, /共享演示解密后端/);
   assert.equal((firstHTML.match(/<section class="slide/g) || []).length, 4);
   assert.match(firstHTML, /id="start" class="btn-primary" hidden disabled>/);
   assert.equal((firstHTML.match(/disabled aria-disabled="true"/g) || []).length, 3);
@@ -432,4 +501,52 @@ test("upstream pull-through mode works without R2, caches pre-compressed wasm.br
   assert.equal(fallback.headers.get("Content-Type"), "application/wasm");
   assert.equal(fallback.headers.get("Content-Encoding"), null);
   assert.deepEqual(Buffer.from(await fallback.arrayBuffer()), rawWasm);
+});
+
+test("SSR homepage emits localized Open Graph & Twitter card metadata and ships 1200x630 og.png", async () => {
+  const demo = loadInstanceConfig({ profile: "demo" });
+  const pages = renderStaticPages([], demo);
+
+  const enHtml = pages.get("en");
+  assert.match(enHtml, /<meta property="og:title" content="AMDL Demo — Try AMDL in your browser">/);
+  assert.match(enHtml, /<meta property="og:description" content="[^"]*WebAssembly[^"]*">/);
+  assert.match(enHtml, /<meta property="og:url" content="https:\/\/demo\.amdl\.dev\/">/);
+  assert.match(enHtml, /<meta property="og:image" content="https:\/\/demo\.amdl\.dev\/og\.png">/);
+  assert.match(enHtml, /<meta property="og:image:width" content="1200">/);
+  assert.match(enHtml, /<meta property="og:image:height" content="630">/);
+  assert.match(enHtml, /<meta property="og:locale" content="en_US">/);
+  assert.match(enHtml, /<meta name="twitter:card" content="summary_large_image">/);
+  assert.match(enHtml, /<meta name="twitter:image" content="https:\/\/demo\.amdl\.dev\/og\.png">/);
+
+  const zhHtml = pages.get("zh-Hans");
+  assert.match(zhHtml, /<meta property="og:title" content="AMDL Demo — 在浏览器里体验 AMDL">/);
+  assert.match(zhHtml, /<meta property="og:locale" content="zh_CN">/);
+
+  // Self-hosted instances derive absolute og:image from request origin without leaking demo.amdl.dev.
+  const selfHosted = loadInstanceConfig({ profile: "self-hosted" });
+  const cache = new Map();
+  const res = await serveBuild(
+    new Request("https://my-amdl.example.com/", { headers: { "Accept-Language": "en-US" } }),
+    undefined,
+    { match: k => cache.get(k)?.clone(), put: async (k, v) => cache.set(k, v) },
+    { waitUntil() {} },
+    {
+      instance: selfHosted,
+      templateRev: "og-sh-1",
+      fetchFn: async () => Response.json([]),
+    },
+  );
+  assert.equal(res.status, 200);
+  const shHtml = await res.text();
+  assert.match(shHtml, /<meta property="og:title" content="AMDL">/);
+  assert.match(shHtml, /<meta property="og:url" content="https:\/\/my-amdl\.example\.com\/">/);
+  assert.match(shHtml, /<meta property="og:image" content="https:\/\/my-amdl\.example\.com\/og\.png">/);
+  assert.doesNotMatch(shHtml, /demo\.amdl\.dev/);
+
+  // Committed static asset public/og.png is a valid 1200x630 PNG.
+  const ogBuf = readFileSync(new URL("./public/og.png", import.meta.url));
+  assert.equal(ogBuf.toString("ascii", 1, 4), "PNG");
+  assert.equal(ogBuf.toString("ascii", 12, 16), "IHDR");
+  assert.equal(ogBuf.readUInt32BE(16), 1200);
+  assert.equal(ogBuf.readUInt32BE(20), 630);
 });

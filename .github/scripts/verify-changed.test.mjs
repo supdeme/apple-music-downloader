@@ -73,6 +73,35 @@ test('light-only docs or site edits skip Go vet/lint and run only repocheck + ma
   assert.equal(intakePlan.mode, 'light');
   assert.deepEqual(intakePlan.nodeTestFiles, ['.github/scripts/issue-intake/issue-intake.test.mjs']);
   assert.equal(intakePlan.nodeTestEnv.AMDL_SANDBOX_BWRAP_TEST, '1');
+  assert.equal(intakePlan.lintWorkflows, false);
+  assert.deepEqual(intakePlan.lintShellFiles, []);
+});
+
+test('workflow and shell script edits trigger workflow and shell linting in light and scoped modes', () => {
+  const wfPlan = planVerification(['.github/workflows/issue-intake.yml'], SAMPLE_GRAPH, { resolveGlob });
+  assert.equal(wfPlan.mode, 'light');
+  assert.equal(wfPlan.lintWorkflows, true);
+  assert.equal(wfPlan.lintReleaseNotes, false);
+  assert.deepEqual(wfPlan.lintShellFiles, []);
+
+  const notesPlan = planVerification(['.github/release-notes/v2.8.0.md'], SAMPLE_GRAPH, { resolveGlob });
+  assert.equal(notesPlan.mode, 'light');
+  assert.equal(notesPlan.lintReleaseNotes, true);
+  assert.deepEqual(notesPlan.testRunPkgs, ['./tools/repocheck']);
+
+  const lightShellPlan = planVerification(['.claude/hooks/session-start.sh', 'apps/console/e2e/docker.sh'], SAMPLE_GRAPH, { resolveGlob });
+  assert.equal(lightShellPlan.mode, 'light');
+  assert.equal(lightShellPlan.lintWorkflows, false);
+  assert.deepEqual(lightShellPlan.lintShellFiles, ['.claude/hooks/session-start.sh', 'apps/console/e2e/docker.sh']);
+
+  const scopedBothPlan = planVerification([
+    'internal/media/enhanced.go',
+    '.github/workflows/upstream-watch.yml',
+    '.claude/hooks/session-start.sh',
+  ], SAMPLE_GRAPH, { resolveGlob });
+  assert.equal(scopedBothPlan.mode, 'scoped');
+  assert.equal(scopedBothPlan.lintWorkflows, true);
+  assert.deepEqual(scopedBothPlan.lintShellFiles, ['.claude/hooks/session-start.sh']);
 });
 
 test('backend edits skip executing heavy desktop UI/golden tests while still compile-checking them', () => {
