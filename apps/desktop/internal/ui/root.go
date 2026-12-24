@@ -291,6 +291,7 @@ func (a *App) View() {
 
 	root := ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill))
 	a.linkTarget(root)
+	a.fileTarget(root)
 	a.bindOrderRoot(root)
 	a.bindDRMOrderRoot(root)
 	a.bindQueueRoot(root)
@@ -396,12 +397,18 @@ func (a *App) View() {
 			}, func() {
 				a.dropZone()
 			})
+			ui.Show(func() bool {
+				return a.sig.fileOver.Get() && !a.sig.cloudOpen.Get() && a.sig.screen.Get() != ScreenSetup
+			}, func() {
+				a.fileDropZone()
+			})
 		})
 		a.codecDragGhost()
 		a.drmDragGhost()
 		a.queueDragGhost()
 		a.playerOverlay(shell)
 	})
+	a.cloudDialog()
 	a.deleteDialog()
 	a.removeDialog()
 	a.clearDialog()

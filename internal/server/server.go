@@ -29,6 +29,7 @@ import (
 	"amdl/internal/applemusic"
 	"amdl/internal/browserturn"
 	"amdl/internal/buildinfo"
+	"amdl/internal/cloudupload"
 	"amdl/internal/config"
 	"amdl/internal/credstore"
 	"amdl/internal/db"
@@ -103,9 +104,6 @@ type Options struct {
 	// never creates config.yaml or hooks.yaml and migrates legacy client files
 	// into amdl.db.
 	LocalMode bool
-	// LowPressure bounds speculative download track lookahead and remote wrapper
-	// data concurrency to 1 for shared or rate-limited hosted deployments.
-	LowPressure bool
 	// DefaultTheme optionally overrides the built-in theme preset used before
 	// the user persists an explicit theme choice (for example "album-glass").
 	DefaultTheme string
@@ -149,8 +147,6 @@ type Options struct {
 	// OnCompleted delivers a committed job to the embedded host, never on
 	// history reads or SSE replay.
 	OnCompleted func(domain.Job, []domain.JobItem)
-	// VolatileOutputs checks undelivered runs for lost files after a restart.
-	VolatileOutputs bool
 	// InProcOnly skips opening a TCP listener and serves requests exclusively
 	// through OnHandler (used by the standalone browser Wasm app).
 	InProcOnly  bool
@@ -328,10 +324,6 @@ func Run(ctx context.Context, opts Options) (err error) {
 		DeveloperTokenProvider: catalog.WebTokenProvider(),
 		TokenTTL:               cfg.Catalog.TokenTTL(),
 	})
-	maxRemoteParallel := 0
-	if opts.LowPressure {
-		maxRemoteParallel = 1
-	}
 	credStore, err := credstore.Open(credstore.OpenOptions{
 		StateDir:     accountsDir,
 		Vault:        opts.CredentialVault,
@@ -354,7 +346,6 @@ func Run(ctx context.Context, opts Options) (err error) {
 		HTTPClient:           nativeHTTP,
 		AMPClient:            sharedAMP,
 		Wrapper:              cfg.Wrapper,
-		MaxRemoteParallel:    maxRemoteParallel,
 		StorageCodec:         storageCodec,
 		CredentialProtection: &credStatus,
 	})
@@ -368,14 +359,10 @@ func Run(ctx context.Context, opts Options) (err error) {
 		Logger: logSystem.Logger.With("component", "usertoken"),
 	})
 	downloader := media.NewDownloader(cfgStore, tokens, catalog, wrapperClient, logSystem.Logger.With("component", "media"))
-	if opts.LowPressure {
-		downloader.SetLowPressure(true)
-	}
 	qualityService := media.NewQualityService(downloader)
 	manager := jobs.NewManager(store, hub, downloader, cfg.Download.MaxRunningJobs, logSystem.Logger.With("component", "jobs"))
 	manager.SetDownloadWindow(downloader.DownloadWindow)
 	manager.SetOnCompleted(opts.OnCompleted)
-	manager.SetVolatileOutputs(opts.VolatileOutputs)
 	hookDispatcher := hooks.NewDispatcher(boot.hooksCfg, manager.Event, logSystem.Logger.With("component", "hooks"))
 	manager.SetHooks(hookDispatcher)
 	manager.SetConfig(cfgStore.Get)
@@ -474,6 +461,7 @@ func Run(ctx context.Context, opts Options) (err error) {
 	}
 	downloader.SetRules(rulesManager)
 	downloader.SetAlbumDirChecker(store)
+	downloader.SetLibraryOwnerLookup(store)
 	upgradeManager := upgrade.NewManager(
 		store,
 		logSystem.Logger.With("component", "upgrade"),
@@ -601,8 +589,11 @@ func Run(ctx context.Context, opts Options) (err error) {
 	}
 	defer drmStore.Close()
 	downloader.SetDRM(drmStore, wrapperClient)
+	cloudBridge := cloudHost{wrapper: wrapperClient, tokens: tokens, library: appleLibrary, catalog: catalog, store: store, manager: manager, logger: logger}
+	cloud := cloudupload.New(cloudupload.Deps{Store: store, Hub: hub, Accounts: accountService, CloudClients: cloudBridge, Tokens: cloudBridge, Catalog: catalog, Media: downloader, LocalLibrary: cloudBridge, AppleLibrary: cloudBridge, TempDir: func() string { return cfgStore.Get().Download.TempDir }, Logger: logger})
 	apiServer, err := api.New(api.Deps{
-		Config: cfgStore, Store: store, Hub: hub, Manager: manager,
+		CloudLibrary: cloud,
+		Config:       cfgStore, Store: store, Hub: hub, Manager: manager,
 		Logger: logSystem.Logger, Logging: logSystem,
 		RuntimePressure: func() api.RuntimePressure {
 			return api.RuntimePressure{Pressure: downloader.PressureSnapshot(), Catalog: catalog.PressureSnapshot()}
@@ -651,6 +642,8 @@ func Run(ctx context.Context, opts Options) (err error) {
 	// until the signal: cancelling Start's context would read as a user cancel.
 	manager.Start(context.Background())
 	var background sync.WaitGroup
+	cloud.Start(backgroundCtx)
+	background.Go(func() { <-backgroundCtx.Done(); closeLogged(logger, "close cloud library", cloud.Close) })
 	// Keeps the scraped music.apple.com web token warm, so requests never pay
 	// the inline scrape.
 	background.Go(func() { catalog.RunTokenRefresher(backgroundCtx) })

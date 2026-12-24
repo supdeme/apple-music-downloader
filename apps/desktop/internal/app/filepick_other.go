@@ -9,6 +9,8 @@ import (
 
 	"github.com/egoist/mygo"
 
+	appui "amdl/apps/desktop/internal/ui"
+	"amdl/apps/desktop/locales"
 	"amdl/internal/drm"
 	"amdl/internal/themes"
 )
@@ -80,5 +82,64 @@ func (a *App) pickDRMFile(done func(name string, data []byte, err string)) {
 		}
 		name := filepath.Base(paths[0])
 		a.post(func() { done(name, raw, "") })
+	}()
+}
+
+func (a *App) pickAudioFiles(done func(appui.AudioSelection)) {
+	if done == nil {
+		return
+	}
+	title := locales.CloudChooseFiles()
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:   a.win,
+			Title:    title,
+			Multiple: true,
+			Filters:  []mygo.FileFilter{{Name: "M4A, MP3, FLAC", Extensions: []string{"m4a", "mp3", "flac"}, MIMETypes: []string{"audio/mp4", "audio/mpeg", "audio/flac"}}},
+		})
+		if err != nil {
+			a.post(func() { done(appui.AudioSelection{Err: err.Error()}) })
+			return
+		}
+		if len(paths) == 0 {
+			return
+		}
+		sel := scanAudioPathsFS(paths, false)
+		a.post(func() { done(sel) })
+	}()
+}
+
+func (a *App) pickAudioFolder(done func(appui.AudioSelection)) {
+	if done == nil {
+		return
+	}
+	title := locales.CloudChooseFolder()
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:    a.win,
+			Title:     title,
+			Directory: true,
+			Multiple:  true,
+		})
+		if err != nil {
+			a.post(func() { done(appui.AudioSelection{Err: err.Error()}) })
+			return
+		}
+		if len(paths) == 0 {
+			return
+		}
+		sel := scanAudioPathsFS(paths, false)
+		a.post(func() { done(sel) })
+	}()
+}
+
+func (a *App) scanAudioPaths(paths []string, done func(appui.AudioSelection)) {
+	if done == nil || len(paths) == 0 {
+		return
+	}
+	copied := append([]string(nil), paths...)
+	go func() {
+		sel := scanAudioPathsFS(copied, false)
+		a.post(func() { done(sel) })
 	}()
 }

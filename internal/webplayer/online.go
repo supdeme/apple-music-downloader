@@ -13,6 +13,7 @@ import (
 	"time"
 
 	amcore "github.com/SyngUp/amcore-hiro-go"
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	"github.com/SyngUp/amcore-hiro-go/cdnhttp"
 	"github.com/SyngUp/amcore-hiro-go/fairplay"
 	"github.com/SyngUp/amcore-hiro-go/hls"
@@ -87,8 +88,8 @@ func (s *Service) recheckAccount() {
 func (s *Service) newOwnerHTTPClient() (*cdnhttp.EdgeTransport, *http.Client) {
 	var edge *cdnhttp.EdgeTransport
 	hc := &http.Client{Timeout: 30 * time.Second}
-	if ct := browsernet.ControlTransport(8); ct != nil {
-		hc.Transport = ct
+	if pt := browsernet.PlaylistRoundTripper(8); pt != nil {
+		hc.Transport = pt
 	} else if s.cfg.NewPlaybackTransport != nil {
 		edge = s.cfg.NewPlaybackTransport()
 		hc.Transport = edge
@@ -169,7 +170,50 @@ func streamRequest(req playerrpc.ResolveRequest) playback.StreamRequest {
 	}
 }
 
+func (s *Service) resolveUploadOnline(ctx context.Context, owner *playbackOwner, songID string, req playerrpc.ResolveRequest) (playerrpc.ResolveResult, error) {
+	sr := streamRequest(req)
+	info, err := owner.binding.UploadAsset(ctx, songID)
+	if err != nil {
+		return playerrpc.ResolveResult{}, classifyOnlineError(err)
+	}
+	bitRate := info.BitRate
+	if bitRate <= 0 {
+		bitRate = 256000
+	}
+	ct := "audio/mp4"
+	codec := "aac"
+	switch info.FileExtension {
+	case "flac":
+		ct, codec = "audio/flac", "flac"
+	case "mp3":
+		ct, codec = "audio/mpeg", "mp3"
+	}
+	policy := playback.QualityPolicy{Mode: sr.Mode}
+	if sr.Mode == playback.Strict && (sr.Slot != "" && sr.Slot != "high" || sr.Atmos != playback.AtmosOff) {
+		return playerrpc.ResolveResult{}, &ResolveError{Category: "quality", Status: http.StatusNotAcceptable, Err: playback.ErrQualityUnavailable}
+	}
+	fixed, perr := policy.FixedAAC(sr.Level, bitRate)
+	if perr != nil {
+		return playerrpc.ResolveResult{}, &ResolveError{Category: "quality", Status: http.StatusNotAcceptable, Err: perr}
+	}
+	return playerrpc.ResolveResult{
+		ContentType:      ct,
+		Codec:            codec,
+		SampleRate:       info.SampleRate,
+		BitRate:          bitRate,
+		DurationMS:       int64(info.DurationMS),
+		Quality:          fixed.ActualQuality,
+		RequestedQuality: fixed.RequestedQuality,
+		FallbackReason:   string(fixed.FallbackReason),
+		MediaURL:         info.URL,
+		Direct:           true,
+	}, nil
+}
+
 func (s *Service) resolveOnline(ctx context.Context, owner *playbackOwner, storefront, songID string, req playerrpc.ResolveRequest) (playerrpc.ResolveResult, error) {
+	if ampapi.IsLibrarySongID(songID) {
+		return s.resolveUploadOnline(ctx, owner, songID, req)
+	}
 	hints := s.audioHints(storefront, songID)
 	if req.Refresh {
 		owner.binding.InvalidateM3U8(ctx, songID)
@@ -295,6 +339,7 @@ func (s *Service) resolveOnline(ctx context.Context, owner *playbackOwner, store
 		SampleRate:       selection.SampleRate,
 		BitRate:          selection.BitRate,
 		DurationMS:       int64(math.Round(chosen.Media.Duration * 1000)),
+		DurationSeconds:  chosen.Media.Duration,
 		Quality:          selection.ActualQuality,
 		RequestedQuality: selection.RequestedQuality,
 		FallbackReason:   string(selection.FallbackReason),

@@ -6,6 +6,8 @@ import {
   decodePNG,
   diffSceneMetadata,
   encodePNG,
+  evaluateDiffCoverageGate,
+  evaluateStrictDesktopIgnoreBypass,
   matchSceneIgnore,
   parseArgs,
   parseCoverProfile,
@@ -146,20 +148,24 @@ test('parseCoverProfile aggregates statement coverage accurately', () => {
   assert.equal(cov.files[0].uncovered, 6);
 });
 
-test('matchSceneIgnore matches canonical baseId and stripped dual-theme IDs', () => {
-  const ignoreSet = new Set(['settings-cdn-1048', 'nonexistent-scene']);
+test('matchSceneIgnore matches canonical baseId and stripped dual-theme IDs, and ignores group/kind under strictDesktop', () => {
+  const ignoreSet = new Set(['settings-cdn-1048', 'nonexistent-scene', 'screen', 'desktop']);
   const matched = new Set();
   assert.equal(
-    matchSceneIgnore({ id: 'settings-cdn-1048-dark', baseId: 'settings-cdn-1048', group: 'desktop', tags: ['network'] }, ignoreSet, matched),
+    matchSceneIgnore({ id: 'settings-cdn-1048-dark', baseId: 'settings-cdn-1048', group: 'desktop', kind: 'screen', tags: ['network'] }, ignoreSet, matched, { strictDesktop: true }),
     true,
   );
   assert.equal(
-    matchSceneIgnore({ id: 'settings-cdn-1048-light', group: 'desktop', tags: ['network'] }, ignoreSet, matched),
+    matchSceneIgnore({ id: 'settings-cdn-1048-light', group: 'desktop', kind: 'screen', tags: ['network'] }, ignoreSet, matched, { strictDesktop: true }),
     true,
   );
   assert.equal(
-    matchSceneIgnore({ id: 'player-deck-1280-dark', baseId: 'player-deck-1280', group: 'desktop', tags: ['player'] }, ignoreSet, matched),
+    matchSceneIgnore({ id: 'player-deck-1280-dark', baseId: 'player-deck-1280', group: 'desktop', kind: 'screen', tags: ['player'] }, ignoreSet, matched, { strictDesktop: true }),
     false,
+  );
+  assert.equal(
+    matchSceneIgnore({ id: 'player-deck-1280-dark', baseId: 'player-deck-1280', group: 'desktop', kind: 'screen', tags: ['player'] }, new Set(['screen']), new Set(), { strictDesktop: false }),
+    true,
   );
   assert.deepEqual([...matched], ['settings-cdn-1048']);
 });
@@ -180,5 +186,49 @@ test('resolveCompilePair gracefully degrades to Head-only when old Base fails to
   assert.equal(bothOk.baseFallback, null);
 
   const headFail = { status: 'rejected', reason: new Error('Head syntax error') };
+  assert.equal(headFail.status, 'rejected');
   assert.throws(() => resolveCompilePair(headFail, ok), /Head syntax error/);
+});
+
+test('evaluateDiffCoverageGate blocks unexercised new UI dialogs while ignoring tiny edits below minDiffStmts', () => {
+  // Negative example: new 250-statement dialog with 0% GPU coverage fails.
+  const missedDialog = evaluateDiffCoverageGate(
+    { executableTouched: 250, coveredTouched: 0, pct: 0 },
+    { minDiffCoverage: 20, minDiffStmts: 20 },
+  );
+  assert.equal(missedDialog.failed, true);
+  assert.match(missedDialog.reason, /gpu_visual_diff_suites_test\.go/);
+
+  // Small 8-statement error-path edit below minDiffStmts does not false-positive.
+  const tinyEdit = evaluateDiffCoverageGate(
+    { executableTouched: 8, coveredTouched: 0, pct: 0 },
+    { minDiffCoverage: 20, minDiffStmts: 20 },
+  );
+  assert.equal(tinyEdit.failed, false);
+
+  // Adequately covered UI change passes.
+  const covered = evaluateDiffCoverageGate(
+    { executableTouched: 250, coveredTouched: 180, pct: 72 },
+    { minDiffCoverage: 20, minDiffStmts: 20 },
+  );
+  assert.equal(covered.failed, false);
+
+  // Disabled gate (0 or null) passes.
+  assert.equal(
+    evaluateDiffCoverageGate({ executableTouched: 250, coveredTouched: 0, pct: 0 }, { minDiffCoverage: 0, minDiffStmts: 20 }).failed,
+    false,
+  );
+});
+
+test('evaluateStrictDesktopIgnoreBypass rejects allowlists that cover every desktop scene', () => {
+  const scenes = [
+    { id: 'home-1280-dark', baseId: 'home-1280', group: 'desktop', kind: 'screen', tags: ['home'] },
+    { id: 'album-1280-dark', baseId: 'album-1280', group: 'desktop', kind: 'screen', tags: ['album'] },
+    { id: 'mobile-home-dark', baseId: 'mobile-home', group: 'mobile', kind: 'screen', tags: ['home'] },
+  ];
+  assert.equal(evaluateStrictDesktopIgnoreBypass(scenes, new Set(['album']), { strictDesktop: true }), null);
+  assert.equal(evaluateStrictDesktopIgnoreBypass(scenes, new Set(['screen']), { strictDesktop: true }), null);
+  const bypassErr = evaluateStrictDesktopIgnoreBypass(scenes, new Set(['home', 'album']), { strictDesktop: true });
+  assert.match(bypassErr || '', /match all 2 desktop scenes/);
+  assert.equal(evaluateStrictDesktopIgnoreBypass(scenes, new Set(['home', 'album']), { strictDesktop: false }), null);
 });

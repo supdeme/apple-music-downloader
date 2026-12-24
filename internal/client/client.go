@@ -239,6 +239,7 @@ func (c *Client) WithTimeout(d time.Duration) *Client {
 // okStatus lists the statuses that count as success; empty means any 2xx.
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body, out any, okStatus ...int) error {
 	var reader io.Reader
+	var contentType string
 	if body != nil {
 		var buf bytes.Buffer
 		enc := json.NewEncoder(&buf)
@@ -247,14 +248,19 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 			return err
 		}
 		reader = bytes.NewReader(bytes.TrimSuffix(buf.Bytes(), []byte("\n")))
+		contentType = "application/json"
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.url(path, query), reader)
+	return c.doRaw(ctx, method, path, query, contentType, reader, out, okStatus...)
+}
+
+func (c *Client) doRaw(ctx context.Context, method, path string, query url.Values, contentType string, body io.Reader, out any, okStatus ...int) error {
+	req, err := http.NewRequestWithContext(ctx, method, c.url(path, query), body)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Accept", "application/json")
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 	resp, err := c.api.Do(req)
 	if err != nil {

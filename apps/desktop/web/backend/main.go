@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"os"
 	"path"
-	"runtime"
 	"strings"
 	"sync"
 	"syscall/js"
@@ -38,14 +37,6 @@ type bridge struct {
 }
 
 func main() {
-	if os.Getenv("BROWSER_CONSTRAINED_MEMORY") == "1" {
-		// syscall/fs_js allocates a fresh JS buffer per read and write. Go
-		// accounts only for its handle; collect on external I/O pressure too.
-		js.Global().Set("__amdlCollectFileBuffers", js.FuncOf(func(js.Value, []js.Value) any {
-			runtime.GC()
-			return nil
-		}))
-	}
 	b := &bridge{ready: make(chan struct{}), reqs: make(map[string]requestState)}
 	js.Global().Set("amdlBackendRequest", js.FuncOf(func(_ js.Value, args []js.Value) any {
 		if len(args) > 0 {
@@ -99,19 +90,19 @@ func (b *bridge) runServer() {
 		}
 	}
 
-	lowPressure := os.Getenv("BROWSER_LOW_PRESSURE") == "1"
-	parallelDownloads := "2"
-	if lowPressure {
-		parallelDownloads = "1"
-	}
 	initSeeds := []config.Seed{
 		{Key: "download.max_running_jobs", Value: "1"},
-		{Key: "download.max_parallel_downloads", Value: parallelDownloads},
+		{Key: "download.max_parallel_downloads", Value: "2"},
 	}
 	if wrapperURL := strings.TrimSpace(os.Getenv("BROWSER_WRAPPER_URL")); wrapperURL != "" {
 		initSeeds = append(initSeeds,
 			config.Seed{Key: "wrapper.enabled", Value: "true"},
 			config.Seed{Key: "wrapper.address", Value: wrapperURL},
+		)
+	}
+	if rateLimit := strings.TrimSpace(os.Getenv("BROWSER_WRAPPER_RATE_LIMIT")); rateLimit != "" {
+		initSeeds = append(initSeeds,
+			config.Seed{Key: "wrapper.max_requests_per_second", Value: rateLimit},
 		)
 	}
 
@@ -120,7 +111,6 @@ func (b *bridge) runServer() {
 		err := server.Run(ctx, server.Options{
 			LocalMode:    true,
 			InProcOnly:   true,
-			LowPressure:  lowPressure,
 			DefaultTheme: strings.TrimSpace(os.Getenv("BROWSER_DEFAULT_THEME")),
 			// Keep one job with bounded transfers on first launch; optional
 			// hosted portable seedConfig overlays these on fresh DB init, and
@@ -132,7 +122,6 @@ func (b *bridge) runServer() {
 			LocalTempDir:      tempDir,
 			LogOutput:         os.Stdout,
 			OnCompleted:       browserJobFinished,
-			VolatileOutputs:   os.Getenv("BROWSER_CONSTRAINED_MEMORY") == "1",
 			OnHandler: func(h http.Handler) {
 				b.mu.Lock()
 				b.handler = h

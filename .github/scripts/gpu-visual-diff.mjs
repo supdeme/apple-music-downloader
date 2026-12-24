@@ -907,6 +907,7 @@ Options:
   --locale <lang>       Locale: en, zh-Hans, zh-Hant, ja (default: en)
   --no-coverage         Disable Go compiler -coverprofile measurement on Head
   --min-diff-coverage <p> Fail if changed UI executable lines covered on GPU < p% (0..100)
+  --min-diff-stmts <n>  Minimum touched UI statements before --min-diff-coverage enforces (default: 0)
   --list-scenes         List all registered suites & auto-discovered settings sections
   --out <dir>           Directory to keep PNGs, 3-up diffs, summary.json, and report.html
   --strict              Exit 1 if any non-ignored scene differs or fails an invariant
@@ -931,6 +932,7 @@ export function parseArgs(argv) {
     locale: 'en',
     coverage: true,
     minDiffCoverage: null,
+    minDiffStmts: 0,
     listScenes: false,
     out: null,
     strict: false,
@@ -954,6 +956,7 @@ export function parseArgs(argv) {
     else if (a === '--locale') opts.locale = argv[++i];
     else if (a === '--no-coverage') opts.coverage = false;
     else if (a === '--min-diff-coverage') opts.minDiffCoverage = Number(argv[++i]);
+    else if (a === '--min-diff-stmts') opts.minDiffStmts = Number(argv[++i]);
     else if (a === '--list-scenes') opts.listScenes = true;
     else if (a === '--out') opts.out = path.resolve(argv[++i]);
     else if (a === '--strict') opts.strict = true;
@@ -968,9 +971,32 @@ export function parseArgs(argv) {
   return opts;
 }
 
-export function matchSceneIgnore(rec, ignoreSet, matchedIgnores) {
+export function evaluateDiffCoverageGate(changedLines, { minDiffCoverage = null, minDiffStmts = 0 } = {}) {
+  if (minDiffCoverage == null || !Number.isFinite(minDiffCoverage) || minDiffCoverage <= 0) {
+    return { failed: false, reason: null };
+  }
+  if (!changedLines || changedLines.executableTouched <= 0) {
+    return { failed: false, reason: null };
+  }
+  const minStmts = Number.isFinite(minDiffStmts) && minDiffStmts > 0 ? minDiffStmts : 0;
+  if (changedLines.executableTouched < minStmts) {
+    return { failed: false, reason: null };
+  }
+  if (changedLines.pct >= minDiffCoverage) {
+    return { failed: false, reason: null };
+  }
+  const thresholdNote = minStmts > 0 ? ` (min ${minDiffCoverage}% when >= ${minStmts} touched stmts)` : ` (min ${minDiffCoverage}%)`;
+  return {
+    failed: true,
+    reason: `changed UI lines covered on GPU = ${changedLines.pct}% (${changedLines.coveredTouched}/${changedLines.executableTouched} stmts)${thresholdNote} — add or extend scenes in apps/desktop/internal/ui/gpu_visual_diff_suites_test.go so new/changed desktop UI executes on the hardware GPU.`,
+  };
+}
+
+export function matchSceneIgnore(rec, ignoreSet, matchedIgnores, { strictDesktop = false } = {}) {
   if (ignoreSet.size === 0) return false;
-  const keys = [rec.id, rec.baseId, rec.group, rec.kind, ...(rec.tags || [])].filter(Boolean);
+  const keys = strictDesktop
+    ? [rec.id, rec.baseId, ...(rec.tags || [])].filter(Boolean)
+    : [rec.id, rec.baseId, rec.group, rec.kind, ...(rec.tags || [])].filter(Boolean);
   // Also allow canonical ID stripped of -dark / -light suffix for older manifests.
   const stripped = rec.id.replace(/-(?:dark|light)$/, '');
   if (stripped !== rec.id) keys.push(stripped);
@@ -982,6 +1008,16 @@ export function matchSceneIgnore(rec, ignoreSet, matchedIgnores) {
     }
   }
   return hit;
+}
+
+export function evaluateStrictDesktopIgnoreBypass(scenes, ignoreSet, { strictDesktop = false } = {}) {
+  if (!strictDesktop || !ignoreSet || ignoreSet.size === 0) return null;
+  const desktopScenes = (scenes || []).filter((s) => s.group === 'desktop');
+  if (desktopScenes.length <= 1) return null;
+  if (!desktopScenes.every((s) => matchSceneIgnore(s, ignoreSet, new Set(), { strictDesktop: true }))) {
+    return null;
+  }
+  return `strict-desktop --ignore pattern(s) (${[...ignoreSet].join(', ')}) match all ${desktopScenes.length} desktop scenes; list only the specific scenes or feature tags intentionally changed`;
 }
 
 // resolveCompilePair decides whether a parallel Head+Base compile can proceed.
@@ -1123,7 +1159,7 @@ export async function runGpuVisualDiff(opts) {
 
     for (const hRec of headRun.manifest.scenes) {
       const issues = [...(hRec.issues || [])];
-      const ignored = matchSceneIgnore(hRec, ignoreSet, matchedIgnores);
+      const ignored = matchSceneIgnore(hRec, ignoreSet, matchedIgnores, { strictDesktop: opts.strictDesktop });
 
       let selfParity = null;
       if (hRec.parityPeer && headById.has(hRec.parityPeer)) {
@@ -1239,12 +1275,11 @@ export async function runGpuVisualDiff(opts) {
       };
     }
 
-    const diffCovFailed = Boolean(
-      opts.minDiffCoverage != null &&
-      coverage?.changedLines &&
-      coverage.changedLines.executableTouched > 0 &&
-      coverage.changedLines.pct < opts.minDiffCoverage,
-    );
+    const diffCovGate = evaluateDiffCoverageGate(coverage?.changedLines, {
+      minDiffCoverage: opts.minDiffCoverage,
+      minDiffStmts: opts.minDiffStmts,
+    });
+    const diffCovFailed = diffCovGate.failed;
 
     const counts = {
       total: sceneResults.length,
@@ -1255,6 +1290,9 @@ export async function runGpuVisualDiff(opts) {
       fail: sceneResults.filter((s) => s.status === 'FAIL').length,
     };
     const unusedIgnores = [...ignoreSet].filter((k) => !matchedIgnores.has(k));
+    const ignoreBypassError = evaluateStrictDesktopIgnoreBypass(headRun.manifest.scenes, ignoreSet, {
+      strictDesktop: opts.strictDesktop,
+    });
     const summary = {
       mode: baseFallback ? 'self-only-fallback' : (opts.selfOnly ? 'self-only' : 'base-vs-head'),
       baseLabel,
@@ -1278,13 +1316,15 @@ export async function runGpuVisualDiff(opts) {
         base: baseRun ? Math.round(baseRun.manifest.totalMs) : 0,
       },
       coverage,
+      diffCovGate,
+      ignoreBypassError,
       outDir: outRoot,
       counts,
       scenes: sceneResults,
     };
 
-    const shouldFail = anyFail || diffCovFailed || (opts.strict && anyChanged) || (opts.strictDesktop && anyDesktopChanged);
-    const keepArtifacts = keepOut || anyFail || diffCovFailed || anyChanged || counts.new > 0;
+    const shouldFail = anyFail || diffCovFailed || Boolean(ignoreBypassError) || (opts.strict && anyChanged) || (opts.strictDesktop && anyDesktopChanged);
+    const keepArtifacts = keepOut || anyFail || diffCovFailed || Boolean(ignoreBypassError) || anyChanged || counts.new > 0;
     if (keepArtifacts) {
       writeFileSync(path.join(outRoot, 'summary.json'), JSON.stringify(summary, null, 2) + '\n', 'utf8');
       writeFileSync(path.join(outRoot, 'report.html'), buildHTMLReport(summary), 'utf8');
@@ -1329,6 +1369,12 @@ function printHumanSummary(summary) {
         console.log(`    - ${blk}`);
       }
     }
+  }
+  if (summary.diffCovGate?.failed) {
+    console.log(`  FAIL [diff-coverage] ${summary.diffCovGate.reason}`);
+  }
+  if (summary.ignoreBypassError) {
+    console.log(`  FAIL [strict-desktop] ${summary.ignoreBypassError}`);
   }
   console.log('');
   for (const sc of summary.scenes) {

@@ -192,9 +192,11 @@ type Store struct {
 	// DeviceSlots holds the state of the "Manage Devices" dialog.
 	DeviceSlots DeviceSlotsState
 	// Upgrades holds backend-hosted major-upgrade migration tools.
-	Upgrades UpgradesState
-	Themes   ThemesState
-	DRM      DRMState
+	Upgrades      UpgradesState
+	Themes        ThemesState
+	DRM           DRMState
+	Cloud         *CloudLibrary
+	CloudActivity CloudActivity
 	// accountOps counts the account changes waiting for their answer.
 	accountOps int
 	// A poll started before a completed account change cannot publish its
@@ -308,6 +310,8 @@ func (s *Store) reset() {
 	s.Upgrades = UpgradesState{}
 	s.Themes = defaultThemesState()
 	s.DRM = defaultDRMState()
+	s.Cloud = nil
+	s.CloudActivity.reset()
 	s.accountsRead, s.accountsReading, s.accountsDirty, s.accountsInvSeq, s.everLive = time.Time{}, false, false, 0, false
 	s.Records.reset()
 	s.Queue.reset()

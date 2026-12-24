@@ -98,6 +98,22 @@ func TestExplanatoryTextSingleLine(t *testing.T) {
 				boxes = append(boxes, boxCase{where, text, boxW, size, lh, getRef(size, lh)})
 			}
 
+			// Cloud dialogs (460-580 DIP), allowing for card and notice padding.
+			for _, text := range []string{
+				locales.CloudDropHint(), locales.CloudScanningFiles(), locales.CloudNoAudioFound(),
+				locales.CloudSkippedFiles("2"), locales.CloudBatchTruncated("200"),
+				locales.CloudInvalidFile(), locales.CloudInvalidCover(), locales.CloudReadFailed(),
+				locales.CloudCheckingDuplicate(), locales.CloudDuplicateSingle(), locales.CloudDuplicateAll(),
+				locales.CloudDuplicatePartial("2"), locales.CloudCheckingRegion("JP"),
+				locales.CloudVerdictAllCatalog("5", "JP"), locales.CloudVerdictAllUpload("JP", "5", "CN"),
+				locales.CloudVerdictMixed("3", "JP", "2"), locales.CloudVerdictAlreadyUploaded("JP"),
+				locales.CloudVerdictNoneAvailable("JP"), locales.CloudNoSourceAccount("CN"),
+				locales.CloudAlacWarning(), locales.CloudNoTracks(),
+			} {
+				assertOneLineInBox("Cloud library", text, 420, 12.5, 1.4)
+			}
+			assertOneLineInBox("Cloud delete", locales.CloudDeleteWarning(), 250, 12.5, 1.4)
+
 			// --- 1. Upgrade Wizards (Faststart M4A & Legacy Wrapper) ---
 			s := mode.DefaultSettings()
 			s.Mode = mode.Standalone
@@ -341,12 +357,21 @@ func TestExplanatoryTextSingleLine(t *testing.T) {
 			saAct.localCreds = true
 			sa.set.wrapperImport.warning = locales.MigrationWrapperExpiredHint()
 			sa.Store.Server.Read = time.Now()
-			sa.Store.Server.Wrapper = &client.WrapperStatus{Ready: true, LoggedIn: true}
+			sa.Store.Server.Wrapper = &client.WrapperStatus{
+				Ready:    true,
+				LoggedIn: true,
+				Remote:   &client.RemoteWrapperStatus{Configured: true, Active: true, Ready: true, Address: "https://wrapper.example.com", Regions: []string{"jp"}},
+			}
 			sa.Store.Server.Accounts = []client.Account{{ID: "a1", Region: "jp"}}
 			sa.Store.Upgrades.Loaded = true
 			sa.Store.Upgrades.Tools = append([]client.UpgradeTool(nil), a.Store.Upgrades.Tools...)
 			sa.Store.Upgrades.Tools[1].State = client.UpgradeStateIdle
 			sa.Store.Config.Values = map[string]any{
+				"wrapper": map[string]any{
+					"enabled":                 true,
+					"address":                 "https://wrapper.example.com",
+					"max_requests_per_second": 5,
+				},
 				"catalog": map[string]any{
 					"language": "",
 				},
@@ -455,6 +480,7 @@ func TestExplanatoryTextSingleLine(t *testing.T) {
 
 			// --- 5. Account Notices & Storage Advice Cards (742px / 738px, fs 12) ---
 			assertOneLineInBox("remote-wrapper-paused-detail", locales.RemoteWrapperPausedDetail(), 520, 11.5, 1.45)
+			assertOneLineInBox("remote-wrapper-rate-limit-help", locales.FieldWrapperRateLimitHelp(), 520, 11.5, 1.45)
 			assertOneLineInBox("account-notice-limit", locales.AccountNoticeDeviceLimit(), 742, 12, 1.45)
 			assertOneLineInBox("account-notice-login", locales.AccountNoticeNeedsLogin(), 742, 12, 1.45)
 			assertOneLineInBox("account-notice-locked", locales.AccountNoticeLocked(), 742, 12, 1.45)

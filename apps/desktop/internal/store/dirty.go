@@ -27,7 +27,8 @@ const (
 	DirtyActivity                          // Job.Activity log lines
 	DirtyThemes                            // Themes (Active, Custom, Loading, Saving, Uploading, Err)
 	DirtyDRM                               // DRM (Credentials, Capabilities, Loading, Importing, Verifying, Err)
-	DirtyAll       DirtyDomain = (1 << 20) - 1
+	DirtyCloudLibrary
+	DirtyAll DirtyDomain = (1 << 21) - 1
 )
 
 // ItemKey identifies a single track item within a job.
@@ -50,6 +51,9 @@ type DirtyDelta struct {
 func (s *Store) markDirty(d DirtyDomain) {
 	s.dirty.Domains |= d
 }
+
+// MarkDirty records d in the pending dirty mask for the next SyncStore pass.
+func (s *Store) MarkDirty(d DirtyDomain) { s.markDirty(d) }
 
 func (s *Store) markJobDirty(id string) {
 	s.dirty.Domains |= DirtyJobs | DirtySummary

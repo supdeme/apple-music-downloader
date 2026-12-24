@@ -126,6 +126,8 @@ type appSignals struct {
 	revActivity    *ui.Signal[uint64]
 	revThemes      *ui.Signal[uint64]
 	revDRM         *ui.Signal[uint64]
+	revCloud       *ui.Signal[uint64]
+	cloudOpen      *ui.Signal[bool]
 
 	// Non-store domain revisions: Setup, Updater, and scoped per-feature UI
 	// form/drag revisions (each read only by its own feature subtree).
@@ -206,6 +208,7 @@ type appSignals struct {
 	sidebar  *ui.Signal[bool]
 	mainSize *ui.Signal[ui.Size]
 	linkOver *ui.Signal[bool]
+	fileOver *ui.Signal[bool]
 
 	webSafeArea           *ui.Signal[ui.Insets]
 	drawerOpen            *ui.Signal[bool]
@@ -263,6 +266,8 @@ func (a *App) ensureSignals() {
 	a.sig.revActivity = ui.NewSignal(uint64(1))
 	a.sig.revThemes = ui.NewSignal(uint64(1))
 	a.sig.revDRM = ui.NewSignal(uint64(1))
+	a.sig.revCloud = ui.NewSignal(uint64(1))
+	a.sig.cloudOpen = ui.NewSignal(false)
 	a.sig.revSetup = ui.NewSignal(uint64(1))
 	a.sig.revUpdater = ui.NewSignal(uint64(1))
 	a.sig.revSettingsForm = ui.NewSignal(uint64(1))
@@ -311,6 +316,7 @@ func (a *App) ensureSignals() {
 	a.sig.sidebar = ui.NewSignal(a.SidebarShown())
 	a.sig.mainSize = ui.NewSignal(ui.Size{})
 	a.sig.linkOver = ui.NewSignal(a.linkOver)
+	a.sig.fileOver = ui.NewSignal(a.fileOver)
 	a.sig.webSafeArea = ui.NewSignal(ui.Insets{})
 	a.sig.drawerOpen = ui.NewSignal(false)
 	a.sig.mobileSettingsSection = ui.NewSignal("")
@@ -583,8 +589,9 @@ func (a *App) PanelOpened() {
 }
 
 func (a *App) syncAppFields() {
-	if a.Screen == ScreenSetup && a.linkOver {
+	if a.Screen == ScreenSetup {
 		a.linkOver = false
+		a.fileOver = false
 	}
 	a.sig.screen.Set(a.Screen)
 	a.sig.tab.Set(a.Tab)
@@ -594,6 +601,7 @@ func (a *App) syncAppFields() {
 	a.sig.sidebar.Set(a.SidebarShown())
 	a.sig.setupBlocks.Set(a.SetupBlocksNavigation())
 	a.sig.linkOver.Set(a.linkOver)
+	a.sig.fileOver.Set(a.fileOver)
 	a.sig.deleteOpen.Set(a.deleteOpen)
 	a.sig.removeOpen.Set(a.removeOpen)
 	a.sig.clearOpen.Set(a.clearOpen)
@@ -708,6 +716,12 @@ func (a *App) flushStoreDelta(delta store.DirtyDelta) {
 		}
 		if mask&store.DirtyThemes != 0 {
 			bumpSignal(a.sig.revThemes)
+		}
+		if mask&store.DirtyCloudLibrary != 0 {
+			bumpSignal(a.sig.revCloud)
+		}
+		if mask&store.DirtyServer != 0 && a.Store != nil && !a.Demo && a.BrowserDemo == nil {
+			a.Store.PrimeCloudActivity()
 		}
 		if mask&store.DirtyDRM != 0 {
 			bumpSignal(a.sig.revDRM)

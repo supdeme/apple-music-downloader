@@ -576,6 +576,22 @@ func (b *PlaybackBinding) ClassicDispatch(ctx context.Context, adamID string) (*
 	return classicReplyToDispatch(reply, b.scope.AccountID), nil
 }
 
+// UploadAsset resolves the unencrypted blobstore asset URL and Apple metadata
+// for an uploaded library song (i.*) pinned to this bound local login.
+func (b *PlaybackBinding) UploadAsset(ctx context.Context, libraryID string) (ampapi.UploadAssetInfo, error) {
+	if !b.Ready() {
+		return ampapi.UploadAssetInfo{}, ErrUnavailable
+	}
+	if b.local != nil {
+		info, err := b.local.UploadAsset(ctx, libraryID)
+		if err != nil {
+			return ampapi.UploadAssetInfo{}, mapError(err)
+		}
+		return info, nil
+	}
+	return ampapi.UploadAssetInfo{}, ErrUnavailable
+}
+
 // WebPlaybackMusicVideo resolves the multi-DRM HLS master playlist metadata
 // pinned to this bound local login or capable remote decryption backend.
 func (b *PlaybackBinding) WebPlaybackMusicVideo(ctx context.Context, adamID string) (ampapi.WebPlaybackVideo, error) {
@@ -595,6 +611,7 @@ func (b *PlaybackBinding) WebPlaybackMusicVideo(ctx context.Context, adamID stri
 	}
 	vid, err := b.remote.WebPlayback(b.remoteCallCtx(ctx), adamID)
 	if err != nil {
+		b.client.syncRemoteCapsFromClient(b.remote)
 		return ampapi.WebPlaybackVideo{}, mapError(err)
 	}
 	return vid, nil
@@ -634,6 +651,7 @@ func (b *PlaybackBinding) AcquireDRMLicense(ctx context.Context, adamID, keySyst
 	}
 	raw, err := b.remote.AcquireLicense(b.remoteCallCtx(ctx), adamID, keySystem, keyURI, challenge)
 	if err != nil {
+		b.client.syncRemoteCapsFromClient(b.remote)
 		return nil, mapError(err)
 	}
 	return raw, nil

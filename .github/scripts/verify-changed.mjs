@@ -136,7 +136,10 @@ const NODE_TEST_SUITES = [
   },
   {
     name: 'site',
-    triggers: [/^apps\/site\//, /^internal\/capability\//],
+    triggers: [
+      /^apps\/site\//, /^internal\/capability\//, /^docs\/assets\/desktop-[^/]+\.webp$/,
+      /^README(?:\.zh-CN)?\.md$/, /^workers\/web\/profiles\/demo\.json$/,
+    ],
     glob: 'apps/site/*.test.mjs',
   },
   {
@@ -657,6 +660,64 @@ async function runPlan(plan) {
   return 0;
 }
 
+export const DEFAULT_GPU_DIFF_MIN_COVERAGE = 20;
+export const DEFAULT_GPU_DIFF_MIN_STMTS = 20;
+
+const FORBIDDEN_GPU_DIFF_ALLOW_PATTERNS = new Set([
+  'desktop',
+  'mobile',
+  'all',
+  '*',
+  'screen',
+  'action',
+  'settings-auto',
+  'roundtrip',
+  'core',
+]);
+
+export function parseGpuDiffAllowList(raw) {
+  const items = String(raw || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const item of items) {
+    if (FORBIDDEN_GPU_DIFF_ALLOW_PATTERNS.has(item.toLowerCase())) {
+      throw new Error(
+        `AMDL_GPU_DIFF_ALLOW cannot use blanket pattern "${item}"; list only the specific desktop scene IDs or feature tags intentionally changed by this PR`,
+      );
+    }
+  }
+  return items;
+}
+
+export function buildGpuVisualDiffArgs(diffScript, {
+  baseRef = null,
+  minDiffCoverage = DEFAULT_GPU_DIFF_MIN_COVERAGE,
+  minDiffStmts = DEFAULT_GPU_DIFF_MIN_STMTS,
+  strictDesktop = true,
+  allowDesktopDiff = [],
+} = {}) {
+  const diffArgs = [diffScript, '--scenes', 'desktop'];
+  if (baseRef) {
+    diffArgs.push('--base', baseRef);
+    if (strictDesktop) {
+      diffArgs.push('--strict-desktop');
+    }
+    if (Array.isArray(allowDesktopDiff) && allowDesktopDiff.length > 0) {
+      diffArgs.push('--ignore', allowDesktopDiff.join(','));
+    }
+    if (Number.isFinite(minDiffCoverage) && minDiffCoverage > 0) {
+      diffArgs.push('--min-diff-coverage', String(minDiffCoverage));
+      if (Number.isFinite(minDiffStmts) && minDiffStmts > 0) {
+        diffArgs.push('--min-diff-stmts', String(minDiffStmts));
+      }
+    }
+  } else {
+    diffArgs.push('--self-only');
+  }
+  return diffArgs;
+}
+
 export function parseGpuVisualDiffSummary(output) {
   const text = String(output || '');
   const lines = text.split('\n');
@@ -712,6 +773,15 @@ export async function runVerifyGpu(required, opts = {}) {
   // including when a tool or the GPU itself is unavailable.
   const preUiFp = computeWorkingTreeUiGpuFingerprint(cwd);
   if (required && preUiFp) removeUiGpuVerificationStamp(preUiFp, cwd);
+  let allowDesktopDiff = [];
+  try {
+    allowDesktopDiff = parseGpuDiffAllowList(env.AMDL_GPU_DIFF_ALLOW || '');
+  } catch (err) {
+    if (preUiFp) removeUiGpuVerificationStamp(preUiFp, cwd);
+    logError(`FAIL verify-gpu: ${err.message}`);
+    return 1;
+  }
+
   const canRun = checkLocalGpuEnv();
   if (!canRun.ok) {
     if (!required && preUiFp) removeUiGpuVerificationStamp(preUiFp, cwd);
@@ -800,7 +870,7 @@ export async function runVerifyGpu(required, opts = {}) {
     logError(motion.output.trim());
     return 1;
   }
-  log(`  ok gpu-motion (5 transitions${gpuRenderer ? ` on ${gpuRenderer}` : ''}, ${(motion.ms / 1000).toFixed(2)}s)`);
+  log(`  ok gpu-motion (8 transitions on ${gpuRenderer}, ${(motion.ms / 1000).toFixed(2)}s)`);
 
   const outDir = mkdtempSync(path.join(os.tmpdir(), 'amdl-gpu-banding-'));
   const r = await runCmd('gpu-banding', 'bash', [
@@ -824,20 +894,33 @@ export async function runVerifyGpu(required, opts = {}) {
   let diffComplete = false;
   let diffParsed = null;
   if (diffScript && existsSync(diffScript)) {
-    const diffArgs = [diffScript, '--scenes', 'desktop'];
-    if (baseRef) {
-      diffArgs.push('--base', baseRef);
-    } else {
-      diffArgs.push('--self-only');
-    }
+    const minCovEnv = env.AMDL_GPU_DIFF_MIN_COV;
+    const minDiffCoverage = minCovEnv !== undefined && minCovEnv !== ''
+      ? Number(minCovEnv)
+      : DEFAULT_GPU_DIFF_MIN_COVERAGE;
+    const diffArgs = buildGpuVisualDiffArgs(diffScript, {
+      baseRef,
+      minDiffCoverage,
+      minDiffStmts: DEFAULT_GPU_DIFF_MIN_STMTS,
+      strictDesktop: true,
+      allowDesktopDiff,
+    });
     const gd = await runCmd('gpu-visual-diff', process.execPath, diffArgs, { capture: true });
+    diffParsed = parseGpuVisualDiffSummary(gd.output);
     if (gd.code !== 0) {
       invalidatePriorPass();
       logError(`FAIL gpu-visual-diff (${(gd.ms / 1000).toFixed(2)}s):`);
       if (gd.output.trim()) logError(gd.output.trim());
+      if (diffParsed.changed.length > 0 && baseRef) {
+        logError(
+          `Hint: verify-gpu blocks unexpected desktop visual drift against ${baseRef} (${diffParsed.changed.length} changed scene(s)).\n` +
+          `  - Inspect report.html or run \`SCENES=<id> SCALE=2 make gpu-diff\` to check for unintended desktop regressions.\n` +
+          `  - For intentional, scoped desktop UI changes only, re-run with:\n` +
+          `      AMDL_GPU_DIFF_ALLOW=<scene-id-or-tag,...> make verify-gpu`,
+        );
+      }
       return 1;
     }
-    diffParsed = parseGpuVisualDiffSummary(gd.output);
     const counts = diffParsed.counts;
     if (!counts || counts.total === 0 || counts.fail !== 0 ||
         counts.total !== counts.pass + counts.new + counts.ignored + counts.changed) {

@@ -159,6 +159,8 @@ type Status struct {
 // Client wraps an in-process *amcore.Manager together with an optional
 // decrypt-only remote wrapper (*amwrapper.Client).
 type Client struct {
+	cloudMu        sync.Mutex
+	cloudClients   map[string]cloudSession
 	mgr            *amcore.Manager
 	credProtection *credstore.Status
 
@@ -190,7 +192,6 @@ type Client struct {
 	remoteStatusSeq    atomic.Uint64
 	remoteProbeAt      time.Time
 	oldRemotes         []*amwrapper.Client
-	maxRemoteParallel  int
 	httpClient         *http.Client
 
 	// Test seams (nil in production, where calls go to c.mgr / time.Now).
@@ -464,7 +465,6 @@ type OpenOptions struct {
 	HTTPClient           *http.Client
 	AMPClient            *ampapi.Client
 	Wrapper              config.WrapperConfig
-	MaxRemoteParallel    int
 	StorageCodec         amcore.StorageCodec
 	CredentialProtection *credstore.Status
 }
@@ -555,8 +555,7 @@ func Open(stateDir string, opts OpenOptions) (*Client, error) {
 		migrateLegacyHiroAccounts(opts.MigrateFrom, stateDir)
 	}
 	c := &Client{
-		maxRemoteParallel: opts.MaxRemoteParallel,
-		httpClient:        opts.HTTPClient,
+		httpClient: opts.HTTPClient,
 	}
 	if opts.CredentialProtection != nil {
 		cp := *opts.CredentialProtection
@@ -593,6 +592,8 @@ func NewFromManager(mgr *amcore.Manager) *Client {
 }
 
 // ConfigureRemote applies cfg at runtime without restarting the backend.
+// Changing only MaxRequestsPerSecond updates the active remote client's rate
+// limiter in place without discarding caches or interrupting playback.
 // Previously active remote clients are retired cleanly on Close so in-flight
 // track requests are never aborted mid-flight.
 func (c *Client) ConfigureRemote(cfg config.WrapperConfig) error {
@@ -600,21 +601,33 @@ func (c *Client) ConfigureRemote(cfg config.WrapperConfig) error {
 		return nil
 	}
 	norm := config.NormalizeWrapperConfig(cfg)
+	c.remoteMu.Lock()
+	if c.remote != nil && norm.Address != "" && norm.Enabled &&
+		c.remoteCfg.Enabled == norm.Enabled &&
+		c.remoteCfg.Address == norm.Address &&
+		c.remoteCfg.Token == norm.Token &&
+		c.remoteCfg.TimeoutSeconds == norm.TimeoutSeconds &&
+		c.remoteCfg.MaxRequestsPerSecond != norm.MaxRequestsPerSecond {
+		c.remoteCfg = norm
+		rc := c.remote
+		c.remoteMu.Unlock()
+		rc.SetRateLimit(float64(norm.MaxRequestsPerSecond))
+		return nil
+	}
+	c.remoteMu.Unlock()
+
 	var nextRemote *amwrapper.Client
 	if norm.Address != "" && norm.Enabled {
 		var ks amwrapper.KeyStore
 		if c.mgr != nil {
 			ks = c.mgr.KeyStore()
 		}
-		dataLimit := config.MaxParallelWrapperRequests
-		if c.maxRemoteParallel > 0 {
-			dataLimit = c.maxRemoteParallel
-		}
 		rc, err := amwrapper.NewClient(amwrapper.Config{
 			Address:   norm.Address,
 			Token:     norm.Token,
 			Timeout:   norm.Timeout(),
-			DataLimit: dataLimit,
+			DataLimit: config.MaxParallelWrapperRequests,
+			RateLimit: float64(norm.MaxRequestsPerSecond),
 			KeyStore:  ks,
 		})
 		if err != nil {
@@ -750,6 +763,37 @@ func (c *Client) activeRemoteCaps() (*amwrapper.Client, amwrapper.Capabilities, 
 		return nil, amwrapper.Capabilities{}, nil, false
 	}
 	return c.remote, c.remoteCaps.Clone(), append([]string(nil), c.remoteRegions...), true
+}
+
+// syncRemoteCapsFromClient mirrors any runtime lazy demotion recorded inside
+// amwrapper.Client (e.g. a deprecated relay answering 404/405 on an inferred
+// baseline /webplayback or /license route) into AMDL's cached capability
+// snapshot and notifies playback listeners when capabilities narrow.
+func (c *Client) syncRemoteCapsFromClient(rc *amwrapper.Client) {
+	if c == nil || rc == nil {
+		return
+	}
+	liveCaps := rc.Capabilities()
+	c.remoteMu.Lock()
+	if c.remote != rc || !c.remoteReady {
+		c.remoteMu.Unlock()
+		return
+	}
+	if capabilitiesEqual(c.remoteCaps, liveCaps) {
+		c.remoteMu.Unlock()
+		return
+	}
+	c.remoteCaps = liveCaps.Clone()
+	if c.remoteHasStatus {
+		if liveCaps.Key || liveCaps.WebPlayback || liveCaps.License || liveCaps.MVFairPlayKey || liveCaps.Classic || len(liveCaps.KeyFormats) > 0 {
+			cp := liveCaps.Clone()
+			c.remoteLastStatus.Capabilities = &cp
+		} else {
+			c.remoteLastStatus.Capabilities = nil
+		}
+	}
+	c.remoteMu.Unlock()
+	c.playbackChanged()
 }
 
 func classicReplyToDispatch(reply *amwrapper.ClassicReply, accountID string) *amcore.ClassicDispatch {
@@ -2247,10 +2291,6 @@ func mapError(err error) error {
 	switch {
 	case errors.Is(err, amwrapper.ErrUnauthorized):
 		return fmt.Errorf("%w: %v", ErrUnauthorized, err)
-	case errors.Is(err, amwrapper.ErrTokenUnsupported):
-		return fmt.Errorf("%w: %v", ErrTokenUnsupported, err)
-	case errors.Is(err, amwrapper.ErrNoToken):
-		return fmt.Errorf("%w: %v", ErrNoToken, err)
 	case errors.Is(err, amwrapper.ErrWrapperResponse):
 		return fmt.Errorf("%w: %v", ErrWrapperResponse, err)
 	case isSessionExpiredError(err):

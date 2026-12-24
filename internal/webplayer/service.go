@@ -131,7 +131,7 @@ func (s *Service) Lyrics(ctx context.Context, req playerrpc.LyricsRequest) ([]ly
 		}
 	}
 	var fallback func(context.Context, string) (string, error)
-	if s.cfg.Pool != nil {
+	if s.cfg.Pool != nil && ampapi.IsCatalogID(songID) {
 		fallback = func(callCtx context.Context, id string) (string, error) {
 			owner, _, err := s.selectAccount(callCtx, req.Account, req.Storefront)
 			if err != nil || owner == nil {
@@ -200,8 +200,11 @@ func classifyOnlineError(err error) error {
 	if errors.As(err, &re) {
 		return re
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) {
 		return err
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &ResolveError{Category: "timeout", Status: http.StatusGatewayTimeout, Err: err}
 	}
 	if errors.Is(err, playback.ErrNoEnhancedHLS) {
 		return &ResolveError{Category: "quality", Status: http.StatusNotAcceptable, Err: err}

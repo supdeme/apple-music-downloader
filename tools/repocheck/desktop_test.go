@@ -874,3 +874,445 @@ func good() {
 		t.Fatalf("findUnbalancedWrappedRows = %v, want [4 5]", hits)
 	}
 }
+
+// bareScrollViewRatchet caps legitimate full-bleed, custom-padded, or
+// focus-fill-only raw ui.ScrollView() call sites outside scroll.go. Any new
+// scrollable form/dialog/popover container must use dialogScroll (which adds
+// 3 DIP negative margin + padding bleed so outward focus rings are never
+// clipped) or scrollArea/scrollPane.
+var bareScrollViewRatchet = map[string]int{
+	"page.go":                 1, // album-mobile full-bleed phone scroll
+	"player_lyrics.go":        1, // fractional-scroll edge-faded lyrics viewport
+	"player_spatial.go":       1, // cinema floating head-model list (focus uses background fill, no outward ring)
+	"player_video_deck.go":    1, // cinema floating stream list (focus uses background fill, no outward ring)
+	"settings.go":             1, // settings-nav sidebar with explicit inner Padding(4, 10, 12, 10)
+	"setup.go":                1, // setup-scroll full-bleed page scroll with outer padding
+	"setup_upgrade_review.go": 1, // read-only hairline-divided file list (no focusable controls)
+	"update_notes_dialog.go":  1, // read-only release notes body with inner Padding(14, padX, 18, padX)
+	"video_detail.go":         1, // video-detail-scroll full-bleed page scroll
+}
+
+func findBareScrollViews(fset *token.FileSet, f *ast.File) []int {
+	var hits []int
+	ast.Inspect(f, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "ScrollView" {
+			return true
+		}
+		if id, ok := sel.X.(*ast.Ident); ok && id.Name == "ui" {
+			hits = append(hits, fset.Position(call.Pos()).Line)
+		}
+		return true
+	})
+	sort.Ints(hits)
+	return hits
+}
+
+// TestDesktopScrollViewPrimitiveGate prevents recurring clipped focus-ring
+// regressions caused by calling bare ui.ScrollView() inside dialogs, sheets,
+// or form popovers without outward clip bleed.
+func TestDesktopScrollViewPrimitiveGate(t *testing.T) {
+	t.Parallel()
+	only := repocheckOnlyFiles()
+	uiDir := filepath.Join("..", "..", "apps", "desktop", "internal", "ui")
+	entries, err := os.ReadDir(uiDir)
+	if err != nil {
+		t.Fatalf("read %s: %v", uiDir, err)
+	}
+
+	fset := token.NewFileSet()
+	counts := map[string]int{}
+	linesByFile := map[string][]int{}
+
+	for _, ent := range entries {
+		name := ent.Name()
+		if ent.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		if name == "scroll.go" {
+			continue
+		}
+		if len(only) > 0 && !only[name] {
+			continue
+		}
+		path := filepath.Join(uiDir, name)
+		f, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		if hits := findBareScrollViews(fset, f); len(hits) > 0 {
+			counts[name] = len(hits)
+			linesByFile[name] = hits
+		}
+	}
+
+	for name, actual := range counts {
+		allowed := bareScrollViewRatchet[name]
+		if actual > allowed {
+			t.Errorf(
+				"%s has %d bare ui.ScrollView() call(s) (lines %v, ratchet max %d): "+
+					"bare ui.ScrollView() clips 3 DIP outward focus rings on edge controls; "+
+					"use dialogScroll(key, ...) in scroll.go for dialog/form/popover scroll areas, "+
+					"or scrollArea/scrollPane for full pages (only full-bleed/read-only exceptions belong in bareScrollViewRatchet)",
+				name, actual, linesByFile[name], allowed,
+			)
+		}
+	}
+
+	if len(only) == 0 {
+		for name, allowed := range bareScrollViewRatchet {
+			actual := counts[name]
+			if actual < allowed {
+				t.Errorf(
+					"bareScrollViewRatchet[%q] = %d, but only %d site(s) remain — tighten the ratchet in tools/repocheck/desktop_test.go",
+					name, allowed, actual,
+				)
+			}
+		}
+	}
+}
+
+func TestDesktopScrollViewPrimitiveGateDetector(t *testing.T) {
+	t.Parallel()
+	const sample = `package ui
+
+func bad() {
+	ui.ScrollView().Key("cloud-body").Style(style.Width(style.Fill))
+	sc := ui.ScrollView().Style(style.MaxHeight(300))
+	_ = sc
+}
+
+func good() {
+	dialogScroll("cloud-body", style.Width(style.Fill))
+}
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "sample.go", sample, 0)
+	if err != nil {
+		t.Fatalf("parse sample: %v", err)
+	}
+	hits := findBareScrollViews(fset, f)
+	if len(hits) != 2 || hits[0] != 4 || hits[1] != 5 {
+		t.Fatalf("findBareScrollViews = %v, want [4 5]", hits)
+	}
+}
+
+// transitionRemountRatchet caps the few legitimate outer ui.DynamicOn calls
+// that wrap an inner ui.DynamicOn/ui.Show owning a transition (e.g. a suffix
+// fade scoped strictly to one base stat key, or a dialog session pointer).
+// Wrapping a transition-bearing subtree inside a boolean/mode ui.DynamicOn
+// (such as PR #499's toggleMemo wrapping renderVal's restFadeTransition) tears
+// down and remounts the inner subtree whenever the outer key flips, silently
+// dropping enter/exit fades and desynchronizing sibling animations.
+var transitionRemountRatchet = map[string]int{
+	"page.go":        1, // pageBand: valKeyMemo -> suffixMemo statSuffixTransition (scoped to one base value)
+	"settings_mv.go": 1, // drmKeyPoolGroup: empty vs populated DRM.Err revealMotion
+	"sync_guide.go":  1, // syncGuideDialog: dialog instance pointer -> hasStaleAnchor revealMotion
+}
+
+var desktopTransitionHelpers = map[string]bool{
+	"restFadeTransition":   true,
+	"statSuffixTransition": true,
+	"revealMotion":         true,
+	"settingsReveal":       true,
+	"fadePresence":         true,
+	"fadeMotion":           true,
+	"playerTitleFade":      true,
+	"barMotion":            true,
+	"qualityTag":           true,
+}
+
+func isDesktopTransitionCall(call *ast.CallExpr) bool {
+	switch fn := call.Fun.(type) {
+	case *ast.SelectorExpr:
+		if fn.Sel.Name == "Animate" {
+			if id, ok := fn.X.(*ast.Ident); ok && id.Name == "ui" {
+				if len(call.Args) == 1 {
+					if argID, ok := call.Args[0].(*ast.Ident); ok && argID.Name == "nil" {
+						return false
+					}
+				}
+				return true
+			}
+			return false
+		}
+		return desktopTransitionHelpers[fn.Sel.Name]
+	case *ast.Ident:
+		return desktopTransitionHelpers[fn.Name]
+	}
+	return false
+}
+
+func isUIDynamicCall(call *ast.CallExpr) (string, bool) {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return "", false
+	}
+	if id, ok := sel.X.(*ast.Ident); ok && id.Name == "ui" && (sel.Sel.Name == "DynamicOn" || sel.Sel.Name == "Show") {
+		return sel.Sel.Name, true
+	}
+	return "", false
+}
+
+func findTransitionRemounts(fset *token.FileSet, f *ast.File) []int {
+	var hits []int
+	seenLines := map[int]bool{}
+
+	for _, decl := range f.Decls {
+		fd, ok := decl.(*ast.FuncDecl)
+		if !ok || fd.Body == nil {
+			continue
+		}
+
+		// Collect local closure variables (e.g. renderVal := func(...) { ... })
+		// so outer ui.DynamicOn wrappers cannot evade detection by factoring
+		// the inner transitioned ui.DynamicOn/ui.Show into a local helper.
+		closures := map[string]*ast.FuncLit{}
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			as, ok := n.(*ast.AssignStmt)
+			if !ok {
+				return true
+			}
+			for i, lhs := range as.Lhs {
+				if i >= len(as.Rhs) {
+					continue
+				}
+				id, ok1 := lhs.(*ast.Ident)
+				fl, ok2 := as.Rhs[i].(*ast.FuncLit)
+				if ok1 && ok2 {
+					closures[id.Name] = fl
+				}
+			}
+			return true
+		})
+
+		var subtreeHasTransition func(node ast.Node, seen map[string]bool) bool
+		subtreeHasTransition = func(node ast.Node, seen map[string]bool) bool {
+			found := false
+			ast.Inspect(node, func(n ast.Node) bool {
+				if found {
+					return false
+				}
+				switch v := n.(type) {
+				case *ast.CallExpr:
+					if isDesktopTransitionCall(v) {
+						found = true
+						return false
+					}
+				case *ast.Ident:
+					if fl, exists := closures[v.Name]; exists && !seen[v.Name] {
+						seen[v.Name] = true
+						if subtreeHasTransition(fl.Body, seen) {
+							found = true
+							return false
+						}
+					}
+				}
+				return true
+			})
+			return found
+		}
+
+		var bodyHasNestedTransitionedDynamic func(node ast.Node, seen map[string]bool) bool
+		bodyHasNestedTransitionedDynamic = func(node ast.Node, seen map[string]bool) bool {
+			found := false
+			ast.Inspect(node, func(n ast.Node) bool {
+				if found {
+					return false
+				}
+				switch v := n.(type) {
+				case *ast.CallExpr:
+					if _, ok := isUIDynamicCall(v); ok && len(v.Args) >= 2 {
+						for _, arg := range v.Args[1:] {
+							if subtreeHasTransition(arg, map[string]bool{}) {
+								found = true
+								return false
+							}
+						}
+					}
+				case *ast.Ident:
+					if fl, exists := closures[v.Name]; exists && !seen[v.Name] {
+						seen[v.Name] = true
+						if bodyHasNestedTransitionedDynamic(fl.Body, seen) {
+							found = true
+							return false
+						}
+					}
+				}
+				return true
+			})
+			return found
+		}
+
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			kind, ok := isUIDynamicCall(call)
+			if !ok || kind != "DynamicOn" || len(call.Args) < 2 {
+				return true
+			}
+			for _, arg := range call.Args[1:] {
+				if bodyHasNestedTransitionedDynamic(arg, map[string]bool{}) {
+					line := fset.Position(call.Pos()).Line
+					if !seenLines[line] {
+						seenLines[line] = true
+						hits = append(hits, line)
+					}
+					break
+				}
+			}
+			return true
+		})
+	}
+
+	sort.Ints(hits)
+	return hits
+}
+
+// TestDesktopTransitionRemountGuard prevents recurring animation desync and
+// dropped-fade regressions caused by wrapping a transitioned ui.DynamicOn or
+// ui.Show subtree inside an outer ui.DynamicOn whose key flips independently
+// (e.g. PR #499 wrapping pageBand's restFadeTransition slot inside toggleMemo).
+func TestDesktopTransitionRemountGuard(t *testing.T) {
+	t.Parallel()
+	only := repocheckOnlyFiles()
+	uiDir := filepath.Join("..", "..", "apps", "desktop", "internal", "ui")
+	entries, err := os.ReadDir(uiDir)
+	if err != nil {
+		t.Fatalf("read %s: %v", uiDir, err)
+	}
+
+	fset := token.NewFileSet()
+	counts := map[string]int{}
+	linesByFile := map[string][]int{}
+
+	for _, ent := range entries {
+		name := ent.Name()
+		if ent.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		if len(only) > 0 && !only[name] {
+			continue
+		}
+		path := filepath.Join(uiDir, name)
+		f, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		if hits := findTransitionRemounts(fset, f); len(hits) > 0 {
+			counts[name] = len(hits)
+			linesByFile[name] = hits
+		}
+	}
+
+	for name, actual := range counts {
+		allowed := transitionRemountRatchet[name]
+		if actual > allowed {
+			t.Errorf(
+				"%s has %d outer ui.DynamicOn call(s) wrapping transitioned ui.DynamicOn/ui.Show subtrees (lines %v, ratchet max %d): "+
+					"flipping the outer key tears down and remounts inner transitions, causing instant snaps and sibling desync; "+
+					"keep the transitioned value container stably mounted and mount optional interactive chrome as a sibling overlay or reactive style/handler",
+				name, actual, linesByFile[name], allowed,
+			)
+		}
+	}
+
+	if len(only) == 0 {
+		for name, allowed := range transitionRemountRatchet {
+			actual := counts[name]
+			if actual < allowed {
+				t.Errorf(
+					"transitionRemountRatchet[%q] = %d, but only %d site(s) remain — tighten the ratchet in tools/repocheck/desktop_test.go",
+					name, allowed, actual,
+				)
+			}
+		}
+	}
+}
+
+func TestDesktopTransitionRemountGuardDetector(t *testing.T) {
+	t.Parallel()
+	const sample = `package ui
+
+func badClosureRemount(a *App) {
+	renderVal := func() {
+		ui.DynamicOn(valKey, func(k string) {
+			row := ui.Row().Key(k)
+			a.restFadeTransition(row)
+		})
+	}
+	ui.DynamicOn(toggle, func(on bool) {
+		if !on {
+			renderVal()
+			return
+		}
+		ui.ButtonBase().Children(renderVal)
+	})
+}
+
+func badDirectClosureArg(a *App) {
+	renderVal := func(bool) {
+		ui.DynamicOn(valKey, func(k string) {
+			row := ui.Row().Key(k)
+			a.restFadeTransition(row)
+		})
+	}
+	ui.DynamicOn(toggle, renderVal)
+}
+
+func badChildrenClosureRef(a *App) {
+	renderVal := func() {
+		ui.DynamicOn(valKey, func(k string) {
+			row := ui.Row().Key(k)
+			a.restFadeTransition(row)
+		})
+	}
+	ui.DynamicOn(toggle, func(bool) {
+		ui.ButtonBase().Children(renderVal)
+	})
+}
+
+func badShowFirstBranch(a *App) {
+	ui.DynamicOn(saving, func(bool) {
+		ui.Show(hasErr, func() {
+			ui.Text("err").Style(a.revealMotion())
+		}, func() {
+			ui.Text("ok")
+		})
+	})
+}
+
+func goodStableSiblingOverlay(a *App) {
+	ui.Box().Children(func() {
+		ui.DynamicOn(valKey, func(k string) {
+			row := ui.Row().Key(k)
+			a.restFadeTransition(row)
+		})
+		ui.Show(toggle, func() {
+			ui.ButtonBase().Key("overlay")
+		})
+	})
+}
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "sample.go", sample, 0)
+	if err != nil {
+		t.Fatalf("parse sample: %v", err)
+	}
+	hits := findTransitionRemounts(fset, f)
+	want := []int{10, 26, 36, 42}
+	if len(hits) != len(want) {
+		t.Fatalf("findTransitionRemounts = %v, want %v", hits, want)
+	}
+	for i := range want {
+		if hits[i] != want[i] {
+			t.Fatalf("findTransitionRemounts = %v, want %v", hits, want)
+		}
+	}
+}
