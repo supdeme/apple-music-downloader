@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/recognize"
+
 	"amdl/internal/cloudupload"
 	"amdl/internal/config"
 	"amdl/internal/db"
@@ -140,6 +142,7 @@ type Server struct {
 	probeCatalogProxy  func(ctx context.Context, proxyURL *url.URL) NetworkTestResult
 	probeMediaCDNIP    func(ctx context.Context, ip string) NetworkTestResult
 	probeRemoteWrapper func(ctx context.Context, cfg config.WrapperConfig) NetworkTestResult
+	recognizeFn        func(ctx context.Context, sigs []recognize.EncodedSignature) (recognize.Match, error)
 	mediaCDNOpt        *mediaCDNOptimizer
 	mediaCDNAuto       *mediaCDNAuto
 	// storageProbeSem serializes POST /system/storage-probe runs while honoring
@@ -155,6 +158,41 @@ type Server struct {
 	// streams is cancelled by EndStreams; every SSE loop also watches it.
 	streams    context.Context
 	endStreams context.CancelFunc
+	// pendingUnlimitedInit tracks a newly added remote wrapper whose
+	// max_requests_per_second was left at the legacy default (5) so the first
+	// ready /status reporting tier="unlimited" can initialize it to 0 once.
+	wrapperRateInitMu    sync.Mutex
+	pendingUnlimitedInit *wrapperEndpointKey
+}
+
+type wrapperEndpointKey struct {
+	address string
+	token   string
+}
+
+func (s *Server) setPendingUnlimitedRateInit(address, token string) {
+	s.wrapperRateInitMu.Lock()
+	s.pendingUnlimitedInit = &wrapperEndpointKey{address: address, token: token}
+	s.wrapperRateInitMu.Unlock()
+}
+
+func (s *Server) clearPendingUnlimitedRateInit() {
+	s.wrapperRateInitMu.Lock()
+	s.pendingUnlimitedInit = nil
+	s.wrapperRateInitMu.Unlock()
+}
+
+func (s *Server) consumePendingUnlimitedRateInit(address, token string) bool {
+	s.wrapperRateInitMu.Lock()
+	defer s.wrapperRateInitMu.Unlock()
+	if s.pendingUnlimitedInit == nil {
+		return false
+	}
+	match := s.pendingUnlimitedInit.address == address && s.pendingUnlimitedInit.token == token
+	if match {
+		s.pendingUnlimitedInit = nil
+	}
+	return match
 }
 
 // New returns a Server for deps, or an error naming the first required
@@ -327,6 +365,7 @@ func (s *Server) routes() []route {
 		{http.MethodPost, "/api/v1/quality", h(s.queryQuality)},
 		{http.MethodPost, "/api/v1/lookup", h(s.lookupLink)},
 		{http.MethodGet, "/api/v1/search", h(s.search)},
+		{http.MethodPost, "/api/v1/recognize", h(s.recognizeSignatures)},
 		{http.MethodGet, "/api/v1/artists/{artist_id}/albums", h(s.artistAlbums)},
 		{http.MethodGet, "/api/v1/albums/{album_id}", h(s.getAlbum)},
 		{http.MethodGet, "/api/v1/playlists/{playlist_id}", h(s.getPlaylist)},

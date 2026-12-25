@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/SyngUp/amcore-hiro-go/wrapper"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/i18n"
 	"github.com/egoist/mygo/transfer"
@@ -59,6 +60,9 @@ func (a *App) ApplySettings(s mode.Settings) {
 		}
 		if s.ReleaseDateFull != prev.ReleaseDateFull {
 			saveBrowserReleaseDateFull(s.ReleaseDateFull)
+		}
+		if s.RecognizeAutoPlay != prev.RecognizeAutoPlay {
+			saveBrowserRecognizeAutoPlay(s.RecognizeAutoPlay)
 		}
 	}
 	// Browser standalone also has a data directory, but restores player
@@ -161,6 +165,47 @@ func (a *App) OpenURL(url string) {
 	if err := mygo.Shell.OpenExternal(url); err != nil {
 		a.log.Warn("open url", "url", url, "error", err)
 	}
+}
+
+// RedeemWrapperTicket exchanges a one-time connect ticket at
+// POST <server>/connect/redeem off the UI thread after user confirmation.
+func (a *App) RedeemWrapperTicket(server, ticket string, done func(appui.WrapperRedeemResult)) {
+	go func() {
+		res, err := wrapper.RedeemConnectTicket(context.Background(), server, ticket, nil)
+		tier := strings.TrimSpace(res.Tier)
+		var serverMaxRPS float64
+		if res.Limits != nil {
+			if tier == "" {
+				tier = strings.TrimSpace(res.Limits.Tier)
+			}
+			serverMaxRPS = res.Limits.MaxRequestsPerSecond
+		}
+		out := appui.WrapperRedeemResult{
+			Address:      res.Address,
+			Token:        res.Token,
+			Name:         res.Name,
+			Tier:         tier,
+			ServerMaxRPS: serverMaxRPS,
+		}
+		if err != nil {
+			var re *wrapper.ReplyError
+			if errors.As(err, &re) {
+				out.HTTPStatus = re.HTTPStatus
+				if strings.TrimSpace(re.Msg) != "" {
+					out.Err = re.Msg
+				} else {
+					out.Err = err.Error()
+				}
+			} else {
+				out.Err = err.Error()
+			}
+		}
+		a.post(func() {
+			if done != nil {
+				done(out)
+			}
+		})
+	}()
 }
 
 // ChooseFile shows the system's file chooser off the UI thread.

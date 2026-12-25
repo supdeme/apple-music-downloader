@@ -219,8 +219,7 @@ export function AppleLibrary({ filters, status, reloadStatus, syncing }) {
           <span>${syncing ? 'Syncing…' : last && last.finished_at ? html`Synced <${RelTime} value=${last.finished_at} />${last.ok ? '' : ' · failed'}` : 'Not synced yet'}</span>
         </span>
         <span class="library-check-actions">
-          ${accounts.length > 0 && html`<${Button} variant="secondary" size="sm" icon="music" onClick=${() => setCloudModal({ kind: 'tracks' })}>Uploaded</${Button}>
-          <${Button} variant="secondary" size="sm" icon="upload" onClick=${() => setCloudModal({ kind: 'upload' })}>Upload to cloud</${Button}>`}
+          ${accounts.length > 0 && html`<${Button} variant="secondary" size="sm" icon="upload" onClick=${() => setCloudModal({ kind: 'upload' })}>Upload to cloud</${Button}>`}
           ${canBulk
             ? html`<${Button} variant="secondary" size="sm" icon="download" onClick=${() => setBulkOpen(true)}>${appleBulkButtonLabel(kind, filters.q)}</${Button}>`
             : null}
@@ -278,9 +277,13 @@ export function AppleLibrary({ filters, status, reloadStatus, syncing }) {
   </div>`;
 }
 
-/** The item's record id when amdl keeps one: an album's (catalog or library l.*), catalog playlist's or music video's. */
+/** The item's record id when amdl keeps one: an album's (catalog or library l.*), playlist's (catalog or library p.*) or music video's. */
 const recordOf = (it, kind, ids) => {
-  const id = it.catalog_id || (kind === 'albums' && it.id && it.id.startsWith('l.') ? it.id : '');
+  const id =
+    it.catalog_id ||
+    ((kind === 'albums' && it.id && it.id.startsWith('l.')) || (kind === 'playlists' && it.id && it.id.startsWith('p.'))
+      ? it.id
+      : '');
   return id && (kind === 'albums' || kind === 'playlists' || kind === 'music-videos') && ids.has(id) ? id : '';
 };
 
@@ -295,7 +298,7 @@ function AppleRow({ it, kind, ids, sent, add, open, onOpen, onTransfer }) {
   ]
     .filter(Boolean)
     .join(' · ');
-  const libraryOnly = kind === 'playlists' && !it.catalog_id;
+  const libraryOnly = kind === 'playlists' && !it.catalog_id && !it.url;
   let action = null;
   if (rec) action = html`<a class="btn btn-ghost btn-sm apple-mark" href=${recordHash(kind, rec)}><${Icon} name="circle-check" /><span>In Library</span></a>`;
   else if (kind === 'artists' && it.catalog_id) action = html`<a class="btn btn-secondary btn-sm" href=${buildHash('new', { artist: it.catalog_id })}><${Icon} name="chevron-right" /><span>Albums</span></a>`;

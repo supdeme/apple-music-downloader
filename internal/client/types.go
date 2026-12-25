@@ -175,6 +175,17 @@ type RemoteCapabilities struct {
 	Classic         bool     `json:"classic,omitempty"`
 }
 
+// RemoteLimits describes server-declared concurrency and rate ceilings
+// advertised by a remote decryption backend's /status endpoint.
+type RemoteLimits struct {
+	MaxConcurrency        int     `json:"max_concurrency,omitempty"`
+	MaxRequestsPerSecond  float64 `json:"max_requests_per_second,omitempty"`
+	MaxRequestsPerMinute  int     `json:"max_requests_per_minute,omitempty"`
+	EdgeRequestsPerSecond float64 `json:"edge_requests_per_second,omitempty"`
+	Tier                  string  `json:"tier,omitempty"`
+	EffectiveRPS          float64 `json:"effective_requests_per_second,omitempty"`
+}
+
 // RemoteWrapperStatus describes the optional remote decryption backend
 // (SyngUp/wrapper lite, multi-region Hiro Manager relay, or native-lite).
 type RemoteWrapperStatus struct {
@@ -187,6 +198,7 @@ type RemoteWrapperStatus struct {
 	Degraded     int                 `json:"degraded,omitempty"`
 	CompactKey   bool                `json:"compact_key,omitempty"`
 	Capabilities *RemoteCapabilities `json:"capabilities,omitempty"`
+	Limits       *RemoteLimits       `json:"limits,omitempty"`
 	Error        string              `json:"error,omitempty"`
 }
 
@@ -401,13 +413,15 @@ type LibrarySyncAccount struct {
 
 // Hooks is the HooksResponse schema.
 type Hooks struct {
-	Enabled bool        `json:"enabled"`
-	Entries []HookEntry `json:"entries"`
+	ActiveRuns []domain.ActiveRun `json:"active_runs,omitempty"`
+	Enabled    bool               `json:"enabled"`
+	Entries    []HookEntry        `json:"entries"`
 }
 
 // HookEntry is the HookEntry schema. Method, Origin, HeaderNames and
 // MaxAttempts are a webhook's; a command hook has none.
 type HookEntry struct {
+	Protocol        string   `json:"protocol,omitempty"`
 	Name            string   `json:"name"`
 	Enabled         bool     `json:"enabled"`
 	Type            string   `json:"type"`

@@ -3258,6 +3258,35 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/v1/recognize:
+    post:
+      tags: [Search]
+      summary: Recognize a track from client-generated Shazam acoustic signatures
+      operationId: recognizeSignatures
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecognizeRequest'
+      responses:
+        '200':
+          description: Recognition outcome with optional Apple Music catalog enrichment.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecognizeResponse'
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '429':
+          description: rate_limited
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '502':
+          description: upstream_error
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
   /api/v1/search:
     get:
       tags: [Search]
@@ -3572,10 +3601,10 @@ paths:
         - name: playlist_id
           in: path
           required: true
-          description: The playlist's Apple Music catalog id, the id of a playlist search hit ("pl." and Apple's letters, digits and dashes).
+          description: The playlist's Apple Music catalog id ("pl." and Apple's letters, digits and dashes) or personal library playlist id ("p."…).
           schema:
             type: string
-            pattern: '^pl\.[A-Za-z0-9._-]{1,200}$'
+            pattern: '^(?:pl|p)\.[A-Za-z0-9._-]{1,200}$'
         - $ref: '#/components/parameters/BrowseStorefront'
       responses:
         '200':
@@ -5853,6 +5882,21 @@ components:
           type: boolean
         classic:
           type: boolean
+    RemoteLimits:
+      type: object
+      properties:
+        max_concurrency:
+          type: integer
+        max_requests_per_second:
+          type: number
+        max_requests_per_minute:
+          type: integer
+        edge_requests_per_second:
+          type: number
+        tier:
+          type: string
+        effective_requests_per_second:
+          type: number
     RemoteWrapperStatus:
       type: object
       required: [configured, active, ready, regions]
@@ -5877,6 +5921,8 @@ components:
           type: boolean
         capabilities:
           $ref: '#/components/schemas/RemoteCapabilities'
+        limits:
+          $ref: '#/components/schemas/RemoteLimits'
         error:
           type: string
     ManagedWrapper:
@@ -6311,11 +6357,29 @@ components:
           description: The entries in hooks.yaml, in their configured file order.
           items:
             $ref: '#/components/schemas/HookEntry'
+        active_runs:
+          type: array
+          description: Live jsonl_v1 commands in start order. Progress is never persisted.
+          items:
+            type: object
+            required: [hook, job_id, started_at, current, total, message, updated_at]
+            properties:
+              hook: {type: string}
+              job_id: {type: string}
+              started_at: {type: string, format: date-time}
+              updated_at: {type: string, format: date-time}
+              current: {type: integer, minimum: 0}
+              total: {type: integer, minimum: 0}
+              message: {type: string}
     HookEntry:
       type: object
       additionalProperties: false
       required: [name, enabled, type, events, job_types]
       properties:
+        protocol:
+          type: string
+          enum: [jsonl_v1]
+          description: Exec stdout protocol. Absent when stdout is ignored.
         name:
           type: string
         enabled:
@@ -10794,7 +10858,7 @@ components:
         total: {type: integer, minimum: 0}
     StateDomain:
       type: string
-      enum: [accounts, config, wrapper, library_sync, hooks, rules, stats, logs, system, upgrades, themes, drm, cloud_library]
+      enum: [downloads, library, accounts, config, wrapper, library_sync, hooks, rules, stats, logs, system, upgrades, themes, drm, cloud_library]
       description: >-
         Control-plane state domain invalidated by a state_invalidated beacon on
         GET /downloads/events.
@@ -10962,6 +11026,8 @@ components:
         - load_balanced
         - hook_started
         - hook_succeeded
+        - hook_notice
+        - hook_file_updated
         - hook_failed
     Event:
       type: object
@@ -12042,3 +12108,50 @@ components:
             $ref: '#/components/schemas/DRMCredential'
         capabilities:
           $ref: '#/components/schemas/DRMCapabilities'
+    RecognizeSignature:
+      type: object
+      required: [uri]
+      properties:
+        uri: {type: string}
+        sample_ms: {type: integer}
+        start_sec: {type: number}
+    RecognizeRequest:
+      type: object
+      required: [signatures]
+      properties:
+        storefront: {type: string}
+        signatures:
+          type: array
+          minItems: 1
+          maxItems: 5
+          items:
+            $ref: '#/components/schemas/RecognizeSignature'
+    RecognizeMatch:
+      type: object
+      required: [matched]
+      properties:
+        matched: {type: boolean}
+        shazam_key: {type: string}
+        title: {type: string}
+        artist: {type: string}
+        album: {type: string}
+        isrc: {type: string}
+        apple_music_id: {type: string}
+        cover_url: {type: string}
+        offset_sec: {type: number}
+        window_start_sec: {type: number}
+        retry_ms: {type: integer}
+    RecognizeResponse:
+      type: object
+      required: [matched, match]
+      properties:
+        matched: {type: boolean}
+        storefront: {type: string}
+        match:
+          $ref: '#/components/schemas/RecognizeMatch'
+        song:
+          $ref: '#/components/schemas/SearchSong'
+        editions:
+          type: array
+          items:
+            $ref: '#/components/schemas/SearchSong'

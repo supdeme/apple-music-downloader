@@ -163,6 +163,8 @@ func (a *App) backdrop() {
 			_ = a.sig.revOmni.Get()
 			_ = a.sig.revSearch.Get()
 			_ = a.sig.revArtist.Get()
+		case ScreenRecognize:
+			_ = a.sig.revRecognize.Get()
 		case ScreenQueue:
 			_ = a.sig.revJobStatus.Get()
 			_ = a.sig.revNowHandoff.Get()
@@ -357,7 +359,7 @@ func (a *App) heroCoverBackdropShadows(host ui.Rect, forGrow bool) [2]widgets.Ba
 // height would cut across.
 func (a *App) screenBackdrop(k *Tokens, s Screen) widgets.Backdrop {
 	b := paletteBackdrop(k, a.screenPalette(s), s == ScreenHome)
-	if s == ScreenQueue || (s == ScreenAlbum && a.isPhone()) {
+	if s == ScreenQueue || s == ScreenRecognize || (s == ScreenAlbum && a.isPhone()) {
 		b.Height = backdropReach
 	}
 	return b
@@ -373,6 +375,11 @@ func (a *App) screenPalette(s Screen) Palette {
 		return a.pagePalette()
 	case ScreenHome:
 		return a.homePalette()
+	case ScreenRecognize:
+		r := &a.Store.Recognize
+		if r.Result != nil && r.Result.Matched && r.Result.Song != nil && r.Err == "" {
+			return hitPalette(*r.Result.Song)
+		}
 	case ScreenQueue:
 		if j := a.heroJob(); j != nil {
 			// A compact queue hero shows the still cover.
@@ -2243,10 +2250,7 @@ func (a *App) deleteDialog() {
 		if j == nil {
 			return
 		}
-		panel.Key("delete").Style(
-			style.Width(440), style.Padding(padCard), style.Gap(12), style.Radius(radiusCard),
-			style.Background(adaptiveInk.Raise), style.BorderWidth(1), style.BorderColor(adaptiveInk.Line2),
-		)
+		panel.Key("delete").Style(a.dialogWidth(440))
 		ui.Text(locales.QueueDeleteTitle(clip(j.Name(), 48))).Style(style.FontSize(15), style.FontWeight(650), style.MaxLines(2), style.Ellipsis("…"))
 		ui.Text(locales.QueueDeleteBody()).Style(style.FontSize(12.5), style.TextColor(adaptiveInk.Muted), style.LineHeight(1.5))
 		ui.Row().Style(style.Gap(8), style.Wrap(true), style.Justify(style.End), style.Padding(6, 0, 0, 0)).Children(func() {

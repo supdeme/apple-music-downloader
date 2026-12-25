@@ -197,6 +197,7 @@ type Store struct {
 	DRM           DRMState
 	Cloud         *CloudLibrary
 	CloudActivity CloudActivity
+	Recognize     RecognizeState
 	// accountOps counts the account changes waiting for their answer.
 	accountOps int
 	// A poll started before a completed account change cannot publish its
@@ -256,8 +257,9 @@ type Store struct {
 	summaryCache        Summary
 	queueRowsCache      [TabFailed + 1]queueRowsCacheEntry
 
-	dirty        DirtyDelta
-	postObserver func(func())
+	dirty                DirtyDelta
+	postObserver         func(func())
+	pendingDirectSubmits []directSubmitRequest
 }
 
 // Notice is a short message about an action's outcome.
@@ -316,6 +318,7 @@ func (s *Store) reset() {
 	s.Records.reset()
 	s.Queue.reset()
 	s.Library.reset()
+	s.pendingDirectSubmits = nil
 	s.connGen++
 	s.dirty = DirtyDelta{Domains: DirtyAll, AllJobs: true, Reset: true}
 }
@@ -390,8 +393,10 @@ func (s *Store) ConnGen() uint64 { return s.connGen }
 // backend. A nil c only disconnects.
 func (s *Store) Connect(c *client.Client) {
 	var pendingText string
+	var pendingDirect []directSubmitRequest
 	if s.client == nil && c != nil {
 		pendingText = s.Omni.Text
+		pendingDirect = s.pendingDirectSubmits
 	}
 	if s.cancel != nil {
 		s.cancel()
@@ -410,6 +415,9 @@ func (s *Store) Connect(c *client.Client) {
 	s.LoadThemes()
 	if pendingText != "" {
 		s.SetOmniText(pendingText)
+	}
+	for _, req := range pendingDirect {
+		s.submitDirect(req.urls, req.then)
 	}
 	go func() {
 		batcher := newSSEBatcher[decodedFeedMsg](sseCoalesceInterval, func(batch []decodedFeedMsg) {

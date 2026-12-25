@@ -52,17 +52,12 @@ func (a *App) appleSyncBar(compact func() bool) {
 	ui.Show(a.cloudAvailable, func() {
 		ui.DynamicOn(a.isPhone, func(phone bool) {
 			upLabel := locales.CloudOpen()
-			histLabel := locales.CloudUploadedButton()
 			if phone {
-				button(buttonPlain, "", icNote).Key("cloud-uploaded-open").Label(histLabel).Tooltip(histLabel).
-					Style(style.Width(38), style.Height(38), style.Padding(0)).
-					OnClick(func() { a.openCloudTracks() })
 				button(buttonPlain, "", icUpload).Key("cloud-upload-open").Label(upLabel).Tooltip(upLabel).
 					Style(style.Width(38), style.Height(38), style.Padding(0)).
 					OnClick(func() { a.openCloudUpload() })
 				return
 			}
-			button(buttonPlain, histLabel, icNote).Key("cloud-uploaded-open").OnClick(func() { a.openCloudTracks() })
 			button(buttonPlain, upLabel, icUpload).Key("cloud-upload-open").OnClick(func() { a.openCloudUpload() })
 		})
 	})
@@ -1329,12 +1324,6 @@ func (a *App) appleGridFor(acct, kind string, curFilter func() string, filterCac
 	})
 }
 
-// appleLibraryOnly reports whether it is a playlist with no catalog link,
-// whose tracks are added one by one.
-func appleLibraryOnly(kind string, it domain.AppleLibraryItem) bool {
-	return kind == "playlists" && it.CatalogID == ""
-}
-
 func (a *App) appleItemReader(id string) func() domain.AppleLibraryItem {
 	index := appleItemIndex(a.Store.Library.Apple.Items, id)
 	if index < 0 {
@@ -1479,6 +1468,9 @@ func appleItemTargetID(kind string, it domain.AppleLibraryItem) string {
 	if kind == "albums" && ampapi.IsLibraryAlbumID(it.ID) && it.TrackCount > 0 {
 		return it.ID
 	}
+	if kind == "playlists" && ampapi.IsLibraryPlaylistID(it.ID) {
+		return it.ID
+	}
 	return ""
 }
 
@@ -1510,9 +1502,8 @@ func (a *App) appleLibraryAccount() string {
 }
 
 // openApplePlaylist opens a playlist of the Apple library on its page, its
-// songs read from the library copy: a playlist the catalog has downloads
-// whole through its catalog link as its hit's, one only the library has
-// (appleLibraryOnly) song by song.
+// songs read from the library copy: both catalog-paired (pl.*) and library-only
+// (p.*) playlists download whole through their hit link.
 func (a *App) openApplePlaylist(it domain.AppleLibraryItem) {
 	a.openAlbumFrom(a.applePage("playlists", it))
 }
@@ -1628,7 +1619,7 @@ func (a *App) appleControl(kind string, curItem func() domain.AppleLibraryItem, 
 		switch {
 		case targetID != "" && l.Kept[targetID]:
 			return appleControlKey{mode: "kept", name: it.Name, catalogID: targetID}
-		case appleLibraryOnly(kind, it), it.URL == "":
+		case it.URL == "":
 			return appleControlKey{mode: "none"}
 		}
 		st, sent := l.Added[it.URL]

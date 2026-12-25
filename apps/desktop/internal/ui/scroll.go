@@ -168,8 +168,9 @@ func (a *App) wallpaperScrimSurface(el ui.Element) {
 }
 
 // dialogBase wraps ui.DialogBase so every modal scrim, panel shadow, and
-// translucent dialog card composites in float before dithering and stays
-// clamped inside narrow/mobile viewports and safe areas.
+// dialog surface shares one canonical shell (opaque adaptiveInk.Dialog over
+// wallpaper themes so sharp page content never bleeds through, float32-dithered
+// scrim & shadow, and clamped viewport/safe-area margins on narrow screens).
 func (a *App) dialogBase(open *ui.Signal[bool], fn func(back, panel ui.Element)) {
 	ui.DialogBase(open, func(back, panel ui.Element) {
 		back.Style(
@@ -187,7 +188,16 @@ func (a *App) dialogBase(open *ui.Signal[bool], fn func(back, panel ui.Element))
 				return s.Padding(pad+sa.Top, pad+sa.Right, pad+sa.Bottom+bottomExtra, pad+sa.Left)
 			}),
 		)
-		panel.Style(s.MaxWidth(s.Percent(100)), s.MaxHeight(s.Percent(92)))
+		panel.Style(
+			s.MaxWidth(s.Percent(100)),
+			s.MaxHeight(s.Percent(92)),
+			s.Padding(padCard),
+			s.Gap(12),
+			s.Radius(radiusCard),
+			s.Background(adaptiveInk.Dialog),
+			s.BorderWidth(1),
+			s.BorderColor(adaptiveInk.Line2),
+		)
 		a.wallpaperScrimSurface(back)
 		widgets.BindSoftShadowFor(back, panel, func() widgets.SoftShadow {
 			return widgets.SoftShadow{
@@ -199,6 +209,17 @@ func (a *App) dialogBase(open *ui.Signal[bool], fn func(back, panel ui.Element))
 			}
 		})
 		fn(back, panel)
+	})
+}
+
+// dialogWidth sizes a modal panel to desktop DIPs on desktop/tablet viewports
+// and full available width inside dialogBase's margins on phone viewports.
+func (a *App) dialogWidth(desktop float32) s.Attr {
+	return s.Dynamic(func() s.Attr {
+		if a.isPhone() {
+			return s.Width(s.Fill)
+		}
+		return s.Width(desktop)
 	})
 }
 
@@ -257,9 +278,9 @@ func (a *App) scrollPane(key string, gutter float32, children func(scrollViewpor
 		a.watchScroll(key, st)
 		// The album and activity lists already sit inside one glass panel.
 		cards := key != "album" && key != "activity"
-		// Settings has no radial backdrop on non-wallpaper themes, so solid
+		// Settings and Recognize have no radial backdrop on non-wallpaper themes, so solid
 		// edge scrims avoid a full-viewport edgeFade FBO on every scroll frame.
-		solid := key == "settings"
+		solid := key == "settings" || key == "recognize"
 		effectEdges := a.scrollEffect(sc, st, cards, solid)
 		edges := effectEdges
 		if cards {

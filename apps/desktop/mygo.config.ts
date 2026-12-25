@@ -59,6 +59,7 @@ export function buildConfig(
   const macosSigningIdentity = env.MACOS_SIGNING_IDENTITY?.trim() || "";
   const macosNotaryProfile = env.MACOS_NOTARY_PROFILE?.trim() || "";
   const macosNotaryKeychain = env.NOTARY_KEYCHAIN?.trim() || "";
+  const macosShareExtension = env.MACOS_SHARE_EXTENSION?.trim() || "";
   const macosConfig = {
     icon: "AppIcon.icon",
     dmgBackground: "dmg-background.png",
@@ -67,12 +68,21 @@ export function buildConfig(
       // it headtrack.Tracker.Start refuses to start (and TCC would SIGABRT).
       NSMotionUsageDescription:
         "AMDL uses headphone motion sensors for Spatial Audio head tracking.",
+      // Required by macOS TCC for AudioQueueNewInput microphone capture.
+      NSMicrophoneUsageDescription:
+        "AMDL uses the microphone to recognize songs playing nearby.",
+      // Required by macOS 14.2+ TCC for Core Audio Process Tap system audio capture.
+      NSAudioCaptureUsageDescription:
+        "AMDL captures system audio to recognize songs playing on your Mac.",
     },
     ...(macosEntitlements ? { entitlements: macosEntitlements } : {}),
     ...(macosProvisioningProfile
       ? { provisioningProfile: macosProvisioningProfile }
       : {}),
     ...(macosSigningIdentity ? { signingIdentity: macosSigningIdentity } : {}),
+    ...(macosShareExtension
+      ? { extensions: [{ path: macosShareExtension }] }
+      : {}),
     ...(macosNotaryProfile
       ? {
           notarize: {
@@ -90,6 +100,7 @@ export function buildConfig(
     slug: "amdl-desktop",
     // macOS keys the app's permissions and window state on it: keep it.
     identifier: "me.lyjw.amdl",
+    urlSchemes: ["amdl"],
     version,
     icon: "icon.png",
     out: "build",

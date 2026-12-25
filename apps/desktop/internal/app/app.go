@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/i18n"
@@ -166,6 +167,13 @@ type App struct {
 	iconDark   bool
 	// stopSafeArea detaches browser safe-area/visualViewport listeners on quit.
 	stopSafeArea func()
+	// stopBrowserDeepLinks detaches browser hashchange listeners on quit.
+	stopBrowserDeepLinks func()
+	// deepLinkMu guards cold-start deep links arriving via OnOpenURL before
+	// ready() finishes building the window and view.
+	deepLinkMu       sync.Mutex
+	readyDone        bool
+	pendingDeepLinks []string
 }
 
 // Run runs the app until it quits.
@@ -235,6 +243,22 @@ func Run(opts Options) error {
 	if opts.Headless {
 		return a.runHeadless()
 	}
+	if shouldUseSingleInstance(opts) {
+		if !mygo.App.RequestSingleInstanceLock() {
+			return nil
+		}
+		mygo.App.OnSecondInstance(func([]string, string) {
+			a.post(func() { a.ShowWindow() })
+		})
+	}
+	if shouldRegisterURLScheme(opts) && !mygo.App.IsURLSchemeRegistered(customURLScheme) {
+		if err := mygo.App.RegisterURLScheme(customURLScheme); err != nil {
+			a.log.Debug("register url scheme skipped", "scheme", customURLScheme, "error", err)
+		}
+	}
+	if runtime.GOOS != "js" && opts.Shots == "" && opts.Preview == "" && !opts.Headless {
+		mygo.App.OnOpenURL(a.handleOpenURL)
+	}
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { a.quit() })
 	mygo.App.WhenReady(a.ready)
 	return mygo.App.Run()
@@ -271,21 +295,27 @@ func (a *App) initView() error {
 	}
 	// Shots capture each screen as it settles, not on its way in.
 	a.view = &appui.App{
-		Store:           a.store,
-		Art:             art,
-		Settings:        a.settings,
-		Dirs:            dirs,
-		Act:             a,
-		PickImageFile:   a.pickImageFile,
-		PickDRMFile:     a.pickDRMFile,
-		PickAudioFiles:  a.pickAudioFiles,
-		PickAudioFolder: a.pickAudioFolder,
-		ScanAudioPaths:  a.scanAudioPaths,
-		Theme:           a.opts.Theme,
-		Demo:            a.demo != nil,
-		BrowserConsole:  a.opts.BrowserConsole,
-		PageMotion:      a.opts.Shots == "",
-		EdgeFades:       true,
+		Store:                 a.store,
+		Art:                   art,
+		Settings:              a.settings,
+		Dirs:                  dirs,
+		Act:                   a,
+		PickImageFile:         a.pickImageFile,
+		PickDRMFile:           a.pickDRMFile,
+		PickAudioFiles:        a.pickAudioFiles,
+		PickAudioFolder:       a.pickAudioFolder,
+		ScanAudioPaths:        a.scanAudioPaths,
+		PickRecognizeFile:     a.pickRecognizeFile,
+		ReadRecognizePath:     a.readRecognizePath,
+		DecodeRecognizeAudio:  a.decodeRecognizeAudio,
+		StartAudioCapture:     a.startAudioCapture,
+		CanCaptureSystemAudio: a.canCaptureSystemAudio,
+		SystemAudioIsTabOnly:  a.systemAudioIsTabOnly(),
+		Theme:                 a.opts.Theme,
+		Demo:                  a.demo != nil,
+		BrowserConsole:        a.opts.BrowserConsole,
+		PageMotion:            a.opts.Shots == "",
+		EdgeFades:             true,
 	}
 	if a.opts.BrowserConsole {
 		a.view.SwitchToClassicConsole = switchToClassicConsole
@@ -581,6 +611,8 @@ func (a *App) ready() {
 	if a.opts.Shots != "" {
 		go func() { _ = a.captureScreens(a.opts.Shots) }()
 	}
+	a.stopBrowserDeepLinks = a.watchBrowserDeepLinks()
+	a.drainPendingDeepLink()
 }
 
 // load reads the app's directories and settings, with the command line's
@@ -1061,6 +1093,10 @@ func (a *App) quit() {
 	if a.stopSafeArea != nil {
 		a.stopSafeArea()
 		a.stopSafeArea = nil
+	}
+	if a.stopBrowserDeepLinks != nil {
+		a.stopBrowserDeepLinks()
+		a.stopBrowserDeepLinks = nil
 	}
 	if a.notch != nil {
 		a.notch.close()
