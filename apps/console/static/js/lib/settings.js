@@ -1,3 +1,5 @@
+import { localTokenState } from './user-token.js';
+
 // The Settings page model: one field per runtime config key
 // (GET /api/v1/config, the RuntimeConfig schema), the PUT body builder and the
 // mapping of API errors onto fields. Pure: no DOM, so node --test covers it.
@@ -11,6 +13,33 @@
 // The help of a key that applies when the server starts again (x-applies:
 // restart in openapi.yaml); the page's save bar offers the restart.
 const RESTART = 'Applies after a restart.';
+
+const CATALOG_LANGUAGE_ALIASES = {
+  'zh-cn': 'zh-Hans_CN',
+  'zh_cn': 'zh-Hans_CN',
+  'zh-hans': 'zh-Hans_CN',
+  'zh-hans-cn': 'zh-Hans_CN',
+  'zh-hans_cn': 'zh-Hans_CN',
+  'zh_hans_cn': 'zh-Hans_CN',
+  'zh-tw': 'zh-Hant_TW',
+  'zh_tw': 'zh-Hant_TW',
+  'zh-hant': 'zh-Hant_TW',
+  'zh-hant-tw': 'zh-Hant_TW',
+  'zh-hant_tw': 'zh-Hant_TW',
+  'zh_hant_tw': 'zh-Hant_TW',
+  'en-us': 'en-US',
+  'en_us': 'en-US',
+  'ja-jp': 'ja-JP',
+  'ja_jp': 'ja-JP',
+};
+
+/** Normalizes common catalog.language aliases (e.g. zh-CN, zh-Hans-CN) onto preset values. */
+export function normalizeCatalogLanguage(raw) {
+  if (typeof raw !== 'string') return '';
+  const s = raw.trim();
+  if (!s) return '';
+  return CATALOG_LANGUAGE_ALIASES[s.toLowerCase()] || s;
+}
 
 /**
  * Normalizes a cover size input (single positive pixel integer such as "5000",
@@ -95,6 +124,7 @@ export const FIELDS = [
     customPlaceholder: 'A language tag, as ko-KR',
     pattern: '^[A-Za-z]{2,3}([-_][A-Za-z0-9]+)*$',
     patternHint: 'Write a language tag, for example ko-KR.',
+    normalize: normalizeCatalogLanguage,
   },
   {
     key: 'wrapper.enabled',
@@ -228,6 +258,47 @@ export const FIELDS = [
       { value: 'none', label: 'Keep as-is', hint: 'Keeps raw decrypted packets; damaged frames may click.' },
       { value: 'end_only', label: 'End tag only', hint: 'Patches missing terminators while keeping original samples.' },
       { value: 'conceal', label: 'Click concealment (lossy)', hint: 'Smooths damaged tail samples to remove clicks.' },
+    ],
+  },
+  {
+    key: 'download.alac_repair_remote_enabled',
+    section: 'quality',
+    group: 'integrity',
+    type: 'switch',
+    label: 'Remote lossless repair',
+    help: 'Verifies and restores damaged ALAC samples via an external v2 endpoint.',
+    defaultValue: false,
+  },
+  {
+    key: 'download.alac_repair_remote_url',
+    section: 'quality',
+    group: 'integrity',
+    type: 'text',
+    label: 'Repair service URL',
+    help: 'HTTP/HTTPS endpoint implementing the v2 challenge-response protocol.',
+    placeholder: 'https://repair.amdl.dev',
+    probeTarget: 'alac_repair_remote',
+    defaultValue: 'https://repair.amdl.dev',
+  },
+  {
+    key: 'download.alac_repair_remote_token',
+    section: 'quality',
+    group: 'integrity',
+    type: 'token',
+    label: 'Access token',
+    help: 'Optional. Leave blank if the server does not require authentication.',
+    defaultValue: '',
+  },
+  {
+    key: 'download.alac_repair_remote_mark',
+    section: 'quality',
+    group: 'integrity',
+    type: 'select',
+    label: 'After repair',
+    defaultValue: 'repaired',
+    options: [
+      { value: 'repaired', label: 'Mark as repaired', hint: 'Clears AlacBroken, writes AlacRepaired, and shows a repaired badge.' },
+      { value: 'clear', label: 'Clear completely', hint: 'Removes AlacBroken and clears the database damage record completely.' },
     ],
   },
   {
@@ -707,6 +778,7 @@ export const NOT_EDITED = {
   'download.artist_separator': 'migrated to Processing rules; the legacy key is read-only',
   'wrapper.timeout_seconds': 'remote decryption backend HTTP timeout in seconds (set in config.yaml)',
   'catalog.token_cache_ttl_hours': 'internal developer token cache TTL (set in config.yaml)',
+  'download.alac_repair_remote_timeout_seconds': 'remote ALAC repair HTTP timeout in seconds (set in config.yaml)',
   'download.flac_compression_level': 'FLAC encoder effort level 0-8 (defaults to 5; set in config.yaml or API)',
   'download.progress_event_interval_ms': 'internal SSE progress throttling interval (set in config.yaml)',
   'logging.access_log': 'server ops HTTP access log toggle (set in config.yaml)',
@@ -755,6 +827,10 @@ const REQUIRES = {
   'wrapper.enabled': (v) => String(v('wrapper.address') || '').trim() !== '',
   'wrapper.max_requests_per_second': (v) => String(v('wrapper.address') || '').trim() !== '' && v('wrapper.enabled') !== false,
   'download.alac_escape_repair': (v) => v('download.check_integrity') === true,
+  'download.alac_repair_remote_enabled': (v) => v('download.check_integrity') === true,
+  'download.alac_repair_remote_url': (v) => v('download.check_integrity') === true && v('download.alac_repair_remote_enabled') === true,
+  'download.alac_repair_remote_token': (v) => v('download.check_integrity') === true && v('download.alac_repair_remote_enabled') === true,
+  'download.alac_repair_remote_mark': (v) => v('download.check_integrity') === true && v('download.alac_repair_remote_enabled') === true,
   'library_sync.interval_minutes': (v) => v('library_sync.enabled') === true,
   'download.alac_max_sample_rate': (v) => has(v('download.quality_priority'), 'alac'),
   'download.alac_max_bit_depth': (v) => has(v('download.quality_priority'), 'alac'),
@@ -794,17 +870,6 @@ const MUSIC_VIDEO_KEYS = new Set([
   'download.music_video_path_format',
 ]);
 
-function isUsableLocalAccount(a) {
-  return Boolean(
-    a &&
-      a.state !== 'missing' &&
-      !a.locked &&
-      !a.needs_login &&
-      !a.device_limit_reached &&
-      a.enabled !== false,
-  );
-}
-
 function remoteSupportsDRMType(caps, kind) {
   if (!caps || !caps.license || !Array.isArray(caps.license_drm_types)) return false;
   const k = String(kind || '').trim().toLowerCase();
@@ -820,17 +885,14 @@ function remoteHasLicense(caps) {
   return remoteSupportsDRMType(caps, 'widevine') || remoteSupportsDRMType(caps, 'playready');
 }
 
-/** True once wrapper/account state has loaded and no usable local Apple account is signed in. */
 export function localAccountMissing(st) {
-  const accounts = st && st.accounts && st.accounts.data && st.accounts.data.accounts;
-  if (Array.isArray(accounts)) return !accounts.some(isUsableLocalAccount);
-  const wrapper = st && st.wrapper && st.wrapper.data;
-  if (!wrapper) return false;
-  return !wrapper.logged_in || Boolean(wrapper.remote && wrapper.remote.active);
+  const token = localTokenState(st);
+  return token.known && !token.present;
 }
 
 /** Active, ready remote decryption backend capabilities, or null when unavailable/legacy. */
 export function remoteCapabilities(st) {
+  if (st?.wrapper?.error?.status > 0) return null;
   const remote = st && st.wrapper && st.wrapper.data && st.wrapper.data.remote;
   if (!remote || !remote.active || !remote.ready || !remote.capabilities) return null;
   return remote.capabilities;
@@ -864,6 +926,20 @@ export function supportsDRMPool(st) {
   return Boolean(caps && caps.web_playback && remoteHasLicense(caps));
 }
 
+/** Whether remote lossless ALAC repair is active in a nested RuntimeConfig or flat map. */
+export function alacRepairRemoteActive(cfg) {
+  if (!cfg || typeof cfg !== 'object') return false;
+  if (cfg.download && typeof cfg.download === 'object') {
+    const dl = cfg.download;
+    return Boolean(dl.check_integrity && dl.alac_repair_remote_enabled && String(dl.alac_repair_remote_url || '').trim());
+  }
+  return Boolean(
+    cfg['download.check_integrity'] &&
+      cfg['download.alac_repair_remote_enabled'] &&
+      String(cfg['download.alac_repair_remote_url'] || '').trim(),
+  );
+}
+
 /** Whether the field of `key` takes no input under the values `valueOf` gives (the draft over the base). */
 export const fieldDisabled = (key, valueOf, opts = {}) => {
   const noLocal = Boolean(opts && opts.noLocalAccount);
@@ -876,9 +952,21 @@ export const fieldDisabled = (key, valueOf, opts = {}) => {
 };
 export const sectionFields = (id) => FIELDS.filter((f) => f.section === id);
 
+/** Matches `v` against a field's options, applying `field.normalize` when present. */
+export function matchOption(field, v) {
+  if (!field || !Array.isArray(field.options)) return null;
+  const direct = field.options.find((o) => o.value === v);
+  if (direct) return direct;
+  if (typeof field.normalize === 'function' && typeof v === 'string' && v !== '') {
+    const norm = field.normalize(v);
+    if (norm) return field.options.find((o) => o.value === norm) || null;
+  }
+  return null;
+}
+
 /** A value as the page words it: On/Off, an option's label, a list of labels, a number with its unit. */
 export function valueLabel(field, v) {
-  const label = (x) => (field.options.find((o) => o.value === x) || { label: String(x) }).label;
+  const label = (x) => (matchOption(field, x) || { label: String(x) }).label;
   switch (field.type) {
     case 'switch':
       return v ? 'On' : 'Off';

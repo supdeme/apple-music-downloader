@@ -17,10 +17,19 @@ import (
 )
 
 func (a *App) playerSettings() {
+	c := ui.Current()
 	p := a.Player
-	ui.Effect(func() {
-		if a.set.pageSig.Get() == "playback" && p.Inspect != nil {
-			p.Inspect("inspect")
+	triggerInspect := func() {
+		if p.Inspect != nil {
+			c.Post(func() { p.Inspect("inspect") })
+		}
+	}
+	if ui.Untrack(a.set.pageSig.Get) == "playback" {
+		triggerInspect()
+	}
+	ui.Watch(a.set.pageSig.Get, func(page, prev string) {
+		if page == "playback" && prev != "playback" {
+			triggerInspect()
 		}
 	})
 	ui.Column().Style(s.Gap(14), a.revealMotion()).Children(func() {
@@ -195,10 +204,11 @@ func (a *App) playerOutputSettings() {
 }
 
 func (a *App) playerLyricsSettings() {
+	a.set.ensureSignals()
+	draft := a.set.lyricSizeDraft
+	dirty := a.set.lyricSizeDirty
+	invalid := a.set.lyricSizeInvalid
 	settingsGroup("playback-lyrics", func() {
-		draft := ui.NewSignal("")
-		dirty := ui.NewSignal(false)
-		errSig := ui.NewSignal("")
 		saved := func() string {
 			if a.Player != nil && a.Player.lyricSizeRev != nil {
 				_ = a.Player.lyricSizeRev.Get()
@@ -236,22 +246,22 @@ func (a *App) playerLyricsSettings() {
 					clearDraft: func() {
 						dirty.Set(false)
 						draft.Set("")
-						errSig.Set("")
+						invalid.Set(false)
 					},
 					parse: mode.ParseLyricSize,
 					onInvalid: func() {
-						errSig.Set(locales.PlayerLyricSizeHint())
+						invalid.Set(true)
 					},
 					apply: func(v string) {
 						dirty.Set(false)
 						draft.Set("")
-						errSig.Set("")
+						invalid.Set(false)
 						a.changePlayback(func(next *mode.Settings) { next.LyricSize = mode.NormalizeLyricSize(v) })
 					},
 				})
 			})
-			ui.Show(func() bool { return errSig.Get() != "" }, func() {
-				ui.Text(errSig.Get).Style(s.Padding(0, 0, 10, 0), s.FontSize(12), s.TextColor(adaptiveInk.Bad), s.LineHeight(1.45), a.revealMotion())
+			ui.Show(invalid.Get, func() {
+				ui.Text(locales.PlayerLyricSizeHint).Style(s.Padding(0, 0, 10, 0), s.FontSize(12), s.TextColor(adaptiveInk.Bad), s.LineHeight(1.45), a.revealMotion())
 			})
 		})
 	})

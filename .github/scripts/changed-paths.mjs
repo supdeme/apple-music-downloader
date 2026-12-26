@@ -6,7 +6,8 @@
 // runs: a job is skipped only when the paths show it cannot be affected.
 //
 //   gh api ... --jq '.files[].filename' | node .github/scripts/changed-paths.mjs
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, realpathSync } from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isUiGpuStampFile } from './gpu-visual-gate.mjs';
 import { windowsTests } from './windows-tests.mjs';
@@ -55,7 +56,7 @@ export const rules = {
     any: [
       /^apps\/console\//,
       /^internal\/api\/openapi\.yaml$/,
-      /^internal\/(buildinfo|client|config|demo|domain|drm|fontpack|hookpreset|mvstream|outputrule|pathformat|playerrpc|progress|themes)\//,
+      /^internal\/(buildinfo|client|config|demo|domain|drm|fontpack|hookpreset|mvstream|outputrule|pathformat|playerrpc|progress|sysproc|themes)\//,
       /^go\.(mod|sum)$/,
       /^\.github\/workflows\/(ci|main)\.yml$/,
       /^\.github\/scripts\/changed-paths\./,
@@ -99,7 +100,17 @@ export function classify(files, event, { forceFull = false } = {}) {
   return result;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+function isMainModule(metaUrl) {
+  if (!process.argv[1]) return false;
+  const normalize = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  try {
+    return normalize(realpathSync(process.argv[1])) === normalize(realpathSync(fileURLToPath(metaUrl)));
+  } catch {
+    return normalize(path.resolve(process.argv[1])) === normalize(fileURLToPath(metaUrl));
+  }
+}
+
+if (isMainModule(import.meta.url)) {
   let input = '';
   for await (const chunk of process.stdin) input += chunk;
   const forceFull = process.env.FORCE_FULL === 'true';

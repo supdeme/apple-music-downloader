@@ -3,9 +3,11 @@
 
 import { count, bytes } from './format.js';
 import { frame, plural } from './domain-frame.js';
+import { alacRepairRemoteActive } from './settings.js';
 
 export const TOOL_FASTSTART = 'faststart-m4a-v1';
 export const TOOL_FLAC = 'alac-to-flac-v1';
+export const TOOL_ALAC_REPAIR = 'alac-remote-repair-v1';
 
 export const SCOPES = [
   { value: 'db', label: 'Library database' },
@@ -47,6 +49,20 @@ export const TOOL_META = {
       { role: 'info', title: 'Safe background run', body: 'Atmos and AAC stay .m4a; existing .flac files are never overwritten.' },
     ],
   },
+  [TOOL_ALAC_REPAIR]: {
+    id: TOOL_ALAC_REPAIR,
+    title: 'ALAC lossless repair',
+    shortTitle: 'ALAC repair',
+    icon: 'zap',
+    overview: 'Scan database records or a folder to restore damaged ALAC frames losslessly via the configured v2 service.',
+    steps: 3,
+    facts: [
+      { role: 'success', title: 'Zero-trust local verification', body: 'Verifies challenge proof SHA-256, surviving high bits, and post-patch decode before touching disk.' },
+      { role: 'info', title: 'Only damaged samples change', body: 'Rewrites only corrupted escape-frame tail bits and clears AlacBroken with zero mdat shift.' },
+      { role: 'info', title: 'Database or folder scope', body: 'Repair damaged tracks recorded in amdl.db or scan any folder of .m4a files containing an ISRC tag.' },
+      { role: 'info', title: 'Atomic & cancellable', body: 'Writes to a temp file beside each track, preserves mtime, and skips unmatched tracks safely.' },
+    ],
+  },
 };
 
 export function toolMeta(id) {
@@ -84,7 +100,7 @@ export function findTool(upgradesData, id) {
 export function orderedTools(upgradesData) {
   const list = upgradesData && Array.isArray(upgradesData.tools) ? upgradesData.tools : [];
   const byId = new Map(list.filter((t) => t && t.id).map((t) => [t.id, t]));
-  const order = [TOOL_FASTSTART, TOOL_FLAC];
+  const order = [TOOL_FASTSTART, TOOL_FLAC, TOOL_ALAC_REPAIR];
   const out = [];
   for (const id of order) {
     if (byId.has(id)) {
@@ -94,6 +110,18 @@ export function orderedTools(upgradesData) {
   }
   for (const t of byId.values()) out.push(t);
   return out;
+}
+
+/** Tools shown in Settings -> Migrations and counted in its status card. */
+export function visibleTools(upgradesData, { remoteRepairActive = false, initialTool = '' } = {}) {
+  return orderedTools(upgradesData).filter(
+    (t) =>
+      t.id !== TOOL_ALAC_REPAIR ||
+      remoteRepairActive ||
+      isToolActive(t) ||
+      t.state === 'failed' ||
+      initialTool === TOOL_ALAC_REPAIR,
+  );
 }
 
 /** Progress fraction 0..1 when a tool is scanning or running. */
@@ -131,7 +159,8 @@ export function toolRowSummary(tool) {
   if (tool.state === 'done' && tool.last_run) {
     const r = tool.last_run;
     const parts = [];
-    if (r.migrated > 0) parts.push(`${plural(r.migrated, 'track', 'tracks')} converted`);
+    const doneVerb = tool.id === TOOL_ALAC_REPAIR ? 'repaired' : 'converted';
+    if (r.migrated > 0) parts.push(`${plural(r.migrated, 'track', 'tracks')} ${doneVerb}`);
     if (r.synced > 0) parts.push(`${plural(r.synced, 'DB path', 'DB paths')} synced`);
     if (r.failed > 0) parts.push(`${count(r.failed)} failed`);
     return parts.length ? parts.join(' · ') : 'All scanned tracks are up to date.';
@@ -216,7 +245,7 @@ export function migrationStartAction(toolId, probe, scanning) {
   const actionable = probe.actionable || 0;
   const syncCount = probe.db_path_sync || 0;
   if (actionable > 0) {
-    const verb = toolId === TOOL_FLAC ? 'Convert' : 'Migrate';
+    const verb = toolId === TOOL_FLAC ? 'Convert' : toolId === TOOL_ALAC_REPAIR ? 'Repair' : 'Migrate';
     return { label: `${verb} ${plural(actionable, 'track', 'tracks')}`, disabled: false, mode: 'run' };
   }
   if (syncCount > 0) {
@@ -243,7 +272,11 @@ export function migrationDomainView(s, ctx = {}) {
   const e = s.upgrades;
   const v = frame('migrations', e, ctx);
   if (v.state !== 'ok') return v;
-  const tools = orderedTools(e.data);
+  const remoteRepairActive =
+    typeof ctx.remoteRepairActive === 'boolean'
+      ? ctx.remoteRepairActive
+      : alacRepairRemoteActive(s.config && s.config.data && s.config.data.config);
+  const tools = visibleTools(e.data, { remoteRepairActive, initialTool: ctx.initialTool || '' });
   const active = tools.find(isToolActive);
   if (active) {
     const p = active.progress;
@@ -280,19 +313,20 @@ export function migrationDomainView(s, ctx = {}) {
   if (pending > 0) {
     return {
       ...v,
-      tag: { icon: 'layers', role: 'neutral', label: `${count(tools.length)} tools` },
+      tag: { icon: 'layers', role: 'neutral', label: plural(tools.length, 'tool', 'tools') },
       figure: { value: count(pending), unit: pending === 1 ? 'track ready' : 'tracks ready' },
       viz: null,
       note: { text: 'Optional lossless library upgrades' },
       summary: { text: `${plural(pending, 'track', 'tracks')} ready` },
     };
   }
+  const noteText = tools.map((t) => toolMeta(t.id).shortTitle).join(' · ');
   return {
     ...v,
     tag: { icon: 'circle-check', role: 'success', label: 'Ready' },
     figure: { value: count(tools.length), unit: tools.length === 1 ? 'tool' : 'tools' },
     viz: null,
-    note: { text: 'Faststart M4A · ALAC to FLAC' },
+    note: noteText ? { text: noteText } : null,
     summary: { text: `${plural(tools.length, 'tool', 'tools')} ready` },
   };
 }

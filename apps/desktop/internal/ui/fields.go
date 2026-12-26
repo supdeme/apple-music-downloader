@@ -258,6 +258,23 @@ var configFields = []configField{
 			{value: "end_only", labelFn: locales.FieldOptALACEscapeEndOnly},
 			{value: "conceal", labelFn: locales.FieldOptALACEscapeConceal},
 		}},
+	{key: "download.alac_repair_remote_url", section: "quality", group: "Integrity", kind: fieldText,
+		labelFn: locales.FieldALACRepairRemoteURLLabel, helpFn: locales.FieldALACRepairRemoteURLHelp,
+		placeholder: "https://repair.amdl.dev", probeTarget: "alac_repair_remote"},
+	{key: "download.alac_repair_remote_token", section: "quality", group: "Integrity", kind: fieldToken,
+		labelFn: locales.FieldALACRepairRemoteTokenLabel, helpFn: locales.FieldALACRepairRemoteTokenHelp},
+	{key: "download.alac_repair_remote_mark", section: "quality", group: "Integrity", kind: fieldSelect,
+		labelFn: locales.FieldALACRepairMarkLabel,
+		helpValFn: func(v any) string {
+			if valueText(v) == "clear" {
+				return locales.FieldALACRepairMarkHelpClear()
+			}
+			return locales.FieldALACRepairMarkHelpRepaired()
+		},
+		options: []option{
+			{value: "repaired", labelFn: locales.FieldOptALACRepairMarkRepaired},
+			{value: "clear", labelFn: locales.FieldOptALACRepairMarkClear},
+		}},
 	{key: disabledTagsConfigKey, section: "quality", group: "Integrity", kind: fieldALACBroken,
 		labelFn: locales.FieldALACBrokenLabel},
 	{key: "download.replaygain", section: "quality", group: "Loudness", kind: fieldSelect, labelFn: locales.FieldReplayGainLabel,
@@ -361,7 +378,7 @@ var configFields = []configField{
 	{key: "download.save_album_cover", section: "lyrics_artwork", group: "CoverFiles", kind: fieldSwitch, labelFn: locales.FieldSaveAlbumCoverLabel},
 	{key: "download.save_artist_cover", section: "lyrics_artwork", group: "CoverFiles", kind: fieldSwitch, labelFn: locales.FieldSaveArtistCoverLabel},
 	{key: "download.save_playlist_cover", section: "lyrics_artwork", group: "CoverFiles", kind: fieldSwitch, labelFn: locales.FieldSavePlaylistCoverLabel},
-	{key: "catalog.motion_artwork_enabled", section: "appearance", group: "Appearance", kind: fieldSwitch, labelFn: locales.FieldMotionArtworkLabel},
+	{key: "catalog.motion_artwork_enabled", section: "lyrics_artwork", group: "Motion", kind: fieldSwitch, labelFn: locales.FieldMotionArtworkLabel},
 	{key: "download.motion_cover_files", section: "lyrics_artwork", group: "Motion", kind: fieldSet, labelFn: locales.FieldMotionCoverFilesLabel,
 		options: []option{
 			{value: "square", labelFn: locales.FieldOptMotionSquare},

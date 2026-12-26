@@ -69,6 +69,7 @@ func newServer(t *testing.T, deps Deps) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(server.EndStreams)
 	return server
 }
 
@@ -138,6 +139,7 @@ func assertGolden(t *testing.T, name string, body []byte) {
 	if err != nil {
 		t.Fatalf("%v (run go test -update to create it)", err)
 	}
+	want = bytes.ReplaceAll(want, []byte("\r\n"), []byte("\n"))
 	if !bytes.Equal(got, want) {
 		t.Errorf("%s differs from %s (go test -update rewrites it):\n got: %s\nwant: %s", name, path, got, want)
 	}

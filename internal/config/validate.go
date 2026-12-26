@@ -103,13 +103,20 @@ func normalizeMusicVideoOptions(d *DownloadConfig) {
 // purpose.
 var formatSpecPattern = regexp.MustCompile(`\{([A-Za-z]+):([^}]*)\}`)
 
+func isAbsolutePathFormat(format string) bool {
+	if filepath.IsAbs(format) || strings.HasPrefix(format, "/") || strings.HasPrefix(format, `\`) {
+		return true
+	}
+	return len(format) >= 2 && format[1] == ':' && ((format[0] >= 'A' && format[0] <= 'Z') || (format[0] >= 'a' && format[0] <= 'z'))
+}
+
 // validatePathFormat checks one *_path_format template beyond non-emptiness.
 // Each segment is sanitized independently at expansion time, so an absolute
 // template or a ".." segment can never escape download.downloads_dir — they
 // collapse to "_" folders instead of failing, which is why they are rejected
 // here instead.
 func validatePathFormat(key, format string) error {
-	if filepath.IsAbs(format) {
+	if isAbsolutePathFormat(format) {
 		return fmt.Errorf("%s must be a relative path inside download.downloads_dir, not an absolute path", key)
 	}
 	for _, segment := range strings.Split(format, "/") {
@@ -274,6 +281,12 @@ func (c Config) Validate() error {
 	if c.Catalog.MaxParallelRequests > maxGlobalPoolLimit {
 		return fmt.Errorf("catalog.max_parallel_requests must be at most %d", maxGlobalPoolLimit)
 	}
+	if strings.TrimSpace(c.Download.DownloadsDir) == "" {
+		return fmt.Errorf("download.downloads_dir cannot be empty")
+	}
+	if strings.TrimSpace(c.Download.TempDir) == "" {
+		return fmt.Errorf("download.temp_dir cannot be empty")
+	}
 	for _, format := range []struct {
 		key   string
 		value string
@@ -326,6 +339,17 @@ func (c Config) Validate() error {
 	case ALACEscapeRepairNone, ALACEscapeRepairEndOnly, ALACEscapeRepairConceal:
 	default:
 		return fmt.Errorf("download.alac_escape_repair must be %s, %s, or %s", ALACEscapeRepairNone, ALACEscapeRepairEndOnly, ALACEscapeRepairConceal)
+	}
+	if err := ValidateALACRepairRemoteURL(c.Download.ALACRepairRemoteURL); err != nil {
+		return err
+	}
+	if c.Download.ALACRepairRemoteTimeoutSeconds < 5 || c.Download.ALACRepairRemoteTimeoutSeconds > 300 {
+		return fmt.Errorf("download.alac_repair_remote_timeout_seconds must be between 5 and 300")
+	}
+	switch c.Download.ALACRepairRemoteMark {
+	case "", ALACRepairRemoteMarkRepaired, ALACRepairRemoteMarkClear:
+	default:
+		return fmt.Errorf("download.alac_repair_remote_mark must be %s or %s", ALACRepairRemoteMarkRepaired, ALACRepairRemoteMarkClear)
 	}
 	switch c.Download.ReplayGain {
 	case ReplayGainOff, ReplayGainTrack, ReplayGainAlbum:
@@ -609,6 +633,9 @@ func RedactProxyURL(raw string) string {
 		return raw
 	}
 	if u.User == nil {
+		if (u.Opaque != "" && strings.Contains(u.Opaque, "@")) || (!strings.Contains(raw, "://") && strings.Contains(raw, "@")) {
+			return "..."
+		}
 		return raw
 	}
 	if _, hasPass := u.User.Password(); !hasPass {
@@ -658,7 +685,12 @@ func RedactWrapperAddress(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	u, err := url.Parse(raw)
+	hasScheme := strings.Contains(raw, "://")
+	parseTarget := raw
+	if !hasScheme {
+		parseTarget = "http://" + raw
+	}
+	u, err := url.Parse(parseTarget)
 	if err != nil {
 		if strings.Contains(raw, "@") {
 			return "..."
@@ -666,11 +698,18 @@ func RedactWrapperAddress(raw string) string {
 		return raw
 	}
 	if u.User == nil {
+		if u.Opaque != "" && strings.Contains(u.Opaque, "@") {
+			return "..."
+		}
 		return strings.TrimRight(raw, "/")
 	}
 	cp := *u
 	cp.User = nil
-	return strings.TrimRight(cp.String(), "/")
+	redacted := strings.TrimRight(cp.String(), "/")
+	if !hasScheme {
+		redacted = strings.TrimPrefix(redacted, "http://")
+	}
+	return redacted
 }
 
 func validateWrapperConfig(w WrapperConfig) error {
@@ -702,6 +741,107 @@ func validateWrapperConfig(w WrapperConfig) error {
 		n, err := strconv.Atoi(port)
 		if err != nil || n < 1 || n > 65535 {
 			return fmt.Errorf("wrapper.address has invalid port %q", port)
+		}
+	}
+	return nil
+}
+
+// IsPublicGlobalIP reports whether addr is a publicly routable global unicast
+// IP address (rejecting loopback, private RFC1918/ULA, link-local / cloud
+// metadata 169.254.0.0/16, CGNAT 100.64.0.0/10, multicast, and unspecified).
+func IsPublicGlobalIP(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() ||
+		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return false
+	}
+	if addr.Is4() {
+		// Reject 0.0.0.0/8, RFC 6598 CGNAT (100.64.0.0/10), RFC 5737
+		// documentation blocks (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24),
+		// RFC 2544 benchmark (198.18.0.0/15), and RFC 1112 reserved (240.0.0.0/4).
+		b := addr.As4()
+		if b[0] == 0 || b[0] >= 240 {
+			return false
+		}
+		if b[0] == 100 && b[1] >= 64 && b[1] <= 127 {
+			return false
+		}
+		if b[0] == 192 && b[1] == 0 && b[2] == 2 {
+			return false
+		}
+		if b[0] == 198 && (b[1] == 18 || b[1] == 19 || (b[1] == 51 && b[2] == 100)) {
+			return false
+		}
+		if b[0] == 203 && b[1] == 0 && b[2] == 113 {
+			return false
+		}
+	} else if addr.Is6() {
+		// Reject NAT64 well-known prefix (64:ff9b::/96) and documentation (2001:db8::/32).
+		b := addr.As16()
+		if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b &&
+			b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+			b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 {
+			return false
+		}
+		if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8 {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateALACRepairRemoteURL validates download.alac_repair_remote_url:
+// empty is allowed (disabled); otherwise it must be a valid http:// or https://
+// base URL without embedded credentials, query strings, fragments, malformed
+// host labels, or zoned IP literals. Localhost, private LAN, Tailscale, and
+// Fake-IP targets are permitted because this is a single-user configured
+// endpoint protected by zero-trust local verification gates.
+func ValidateALACRepairRemoteURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.ContainsFunc(trimmed, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
+		return fmt.Errorf("download.alac_repair_remote_url must be a valid http:// or https:// URL without spaces")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("download.alac_repair_remote_url is not a valid URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Opaque != "" || u.Host == "" || u.Hostname() == "" {
+		return fmt.Errorf("download.alac_repair_remote_url must be an http:// or https:// URL such as https://repair.example.com or http://127.0.0.1:8080")
+	}
+	if u.User != nil {
+		return fmt.Errorf("download.alac_repair_remote_url must not contain embedded credentials; use download.alac_repair_remote_token instead")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("download.alac_repair_remote_url must not contain query parameters or fragments")
+	}
+	if strings.Contains(u.Host, `\`) || strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("download.alac_repair_remote_url has invalid host or port")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return fmt.Errorf("download.alac_repair_remote_url has invalid port %q", port)
+		}
+	}
+	rawHost := strings.ToLower(u.Hostname())
+	if strings.Contains(rawHost, "%") || strings.HasPrefix(rawHost, ".") || strings.Contains(rawHost, "..") {
+		return fmt.Errorf("download.alac_repair_remote_url has invalid host %q", u.Hostname())
+	}
+	host := strings.TrimSuffix(rawHost, ".")
+	if host == "" {
+		return fmt.Errorf("download.alac_repair_remote_url has invalid host %q", u.Hostname())
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if !addr.IsValid() || addr.Zone() != "" || rawHost != host {
+			return fmt.Errorf("download.alac_repair_remote_url has invalid IP address %q", u.Hostname())
 		}
 	}
 	return nil

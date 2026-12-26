@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -30,8 +29,10 @@ const (
 	standaloneCoverGraceTimeout = 2 * time.Second
 	// standaloneCoverBackgroundTimeout bounds detached standalone cover writes
 	// after an audio run completes and detaches them so a wedged upstream
-	// cannot hold a background goroutine indefinitely.
-	standaloneCoverBackgroundTimeout = 30 * time.Second
+	// cannot hold a background goroutine indefinitely. Aligned with
+	// DefaultCoverMaxTotalBudget so slow-but-steady 5000x5000 PNG downloads can
+	// finish cleanly in the background.
+	standaloneCoverBackgroundTimeout = applemusic.DefaultCoverMaxTotalBudget
 )
 
 var errStandaloneCoverTimeout = errors.New("standalone cover background timeout")
@@ -677,6 +678,9 @@ func (d *Downloader) slotRuns(job domain.Job, plan jobs.Plan, items []domain.Job
 			pathRules: d.activeRules,
 			fixedPath: slot.FixedPath, extra: slot.Slot != domain.SlotMain, mainPath: slot.MainPath, replace: slot.Replace,
 		}
+		if target.replace && target.fixedPath != "" {
+			target.fixedPathInfo = snapshotSupersededFile(target.fixedPath)
+		}
 		if i < len(resolved.Placements) {
 			placement := resolved.Placements[i]
 			target.collectionIndex = placement.Number
@@ -711,7 +715,40 @@ func (r *trackRun) slotCodecs() ([]string, error) {
 	if len(r.slot.QualityPriority) > 0 {
 		cfg.QualityPriority = r.slot.QualityPriority
 	}
-	return configuredCodecs(cfg)
+	codecs, err := configuredCodecs(cfg)
+	if err != nil || len(r.slot.ExcludedCodecs) == 0 {
+		return codecs, err
+	}
+	filtered := make([]string, 0, len(codecs))
+	for _, c := range codecs {
+		if slotCodecConflictsAny(c, r.slot.ExcludedCodecs) {
+			continue
+		}
+		filtered = append(filtered, c)
+	}
+	if len(filtered) == 0 {
+		return nil, nonRetryableError{err: fmt.Errorf("%w: all candidate codecs already exist in secondary quality slots", db.ErrQualityPresent)}
+	}
+	return filtered, nil
+}
+
+func slotCodecConflictsAny(candidate string, excluded []string) bool {
+	if candNorm, err := configuredCodec(candidate); err == nil {
+		candidate = candNorm
+	}
+	for _, ex := range excluded {
+		norm := ex
+		if exNorm, err := configuredCodec(ex); err == nil {
+			norm = exNorm
+		}
+		if candidate == norm {
+			return true
+		}
+		if (candidate == "alac" && norm == "flac") || (candidate == "flac" && norm == "alac") {
+			return true
+		}
+	}
+	return false
 }
 
 // slotUnavailableError is a slot that cannot be fulfilled without counting as
@@ -770,9 +807,7 @@ func (r *trackRun) reportSlot(ctx context.Context, err error) {
 			return nil
 		})
 		if committed && r.replaceOldPath != "" && filepath.Clean(r.replaceOldPath) != filepath.Clean(out.Path) {
-			_ = os.Remove(r.replaceOldPath)
-			removeStagedFileParts(r.replaceOldPath)
-			r.replaceOldPath = ""
+			r.cleanupSupersededOutput(ctx, out.Path)
 		}
 		r.discardCheckpoint()
 	case err == nil:

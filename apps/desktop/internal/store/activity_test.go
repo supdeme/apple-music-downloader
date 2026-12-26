@@ -22,6 +22,7 @@ func TestCodecAttemptsReportOnlyFallbackOrTerminalOutcome(t *testing.T) {
 		})},
 		{Type: domain.EventItemCompleted, ItemID: item.ID},
 		{Type: domain.EventOperationExhausted, ItemID: "other", Phase: "alac", Payload: json.RawMessage(`{"operation":"download","codec":"alac"}`)},
+		{Type: domain.EventOperationExhausted, ItemID: "other", Phase: "cover", Payload: json.RawMessage(`{"operation":"cover","error":"cdnhttp: cover 5000x5000 timed out"}`)},
 		{Type: domain.EventCodecFailed, ItemID: "other", Phase: "alac"},
 		{Type: domain.EventItemFailed, ItemID: "other"},
 		{Type: domain.EventOperationExhausted, Phase: "resolve_tracks"},
@@ -117,6 +118,82 @@ func TestDescribeALACRepairedEmitsWarningWithTrackAndTimestamps(t *testing.T) {
 		Phase:   "alac",
 		Payload: untouchedPayload,
 	})
+
+	// Verified remote lossless repair must render as ActivityDone (calm positive)
+	// with timestamps and duration rather than a damage warning.
+	remotePayload, err := json.Marshal(map[string]any{
+		"index":                 1,
+		"sample_rate":           44100,
+		"remote_repaired":       true,
+		"damaged_escape_frames": 4,
+		"frame_indices":         []int{997, 1252, 1253, 1879},
+		"samples_per_frame":     4096,
+		"duration_ms":           2400,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteText, remoteKind, remoteOK := describe(&Job{}, domain.Event{
+		ItemID:  "item-4",
+		Type:    domain.EventALACRepaired,
+		Phase:   "alac",
+		Payload: remotePayload,
+	})
+	if !remoteOK || remoteKind != ActivityDone {
+		t.Fatalf("remote repaired describe = (%v, %v, %q), want (true, ActivityDone)", remoteOK, remoteKind, remoteText)
+	}
+	if !strings.Contains(remoteText, "4") || !strings.Contains(remoteText, "2.4s") {
+		t.Errorf("remote repaired activity text = %q, want frame count and duration", remoteText)
+	}
+
+	// Remote repair attempt, failure, and no-match lifecycle stages must render
+	// with clear distinct ActivityKind levels and preserve failure reasons.
+	attemptPayload, _ := json.Marshal(map[string]any{
+		"index":                 62,
+		"remote_stage":          "attempting",
+		"damaged_escape_frames": 2,
+	})
+	attemptText, attemptKind, attemptOK := describe(&Job{}, domain.Event{
+		ItemID:  "item-62",
+		Type:    domain.EventALACRepaired,
+		Phase:   "alac",
+		Payload: attemptPayload,
+	})
+	if !attemptOK || attemptKind != ActivityInfo || !strings.Contains(attemptText, "62") {
+		t.Fatalf("attempt describe = (%v, %v, %q), want (true, ActivityInfo, track 62)", attemptOK, attemptKind, attemptText)
+	}
+
+	failedPayload, _ := json.Marshal(map[string]any{
+		"index":        62,
+		"remote_stage": "failed",
+		"error":        "alacrepair: remote HTTP 503: reference service temporarily unavailable",
+		"duration_ms":  1519,
+	})
+	failedText, failedKind, failedOK := describe(&Job{}, domain.Event{
+		ItemID:  "item-62",
+		Type:    domain.EventALACRepaired,
+		Phase:   "alac",
+		Payload: failedPayload,
+	})
+	if !failedOK || failedKind != ActivityFailed || !strings.Contains(failedText, "503") || !strings.Contains(failedText, "reference service") || strings.Contains(failedText, "Apple") || !strings.Contains(failedText, "1.5s") {
+		t.Fatalf("failed describe = (%v, %v, %q), want (true, ActivityFailed, 503 + reference service + 1.5s without Apple misattribution)", failedOK, failedKind, failedText)
+	}
+
+	noMatchPayload, _ := json.Marshal(map[string]any{
+		"index":        7,
+		"remote_stage": "no_match",
+		"status":       "not_found",
+		"duration_ms":  640,
+	})
+	noMatchText, noMatchKind, noMatchOK := describe(&Job{}, domain.Event{
+		ItemID:  "item-7",
+		Type:    domain.EventALACRepaired,
+		Phase:   "alac",
+		Payload: noMatchPayload,
+	})
+	if !noMatchOK || noMatchKind != ActivityWarn || !strings.Contains(noMatchText, "7") || !strings.Contains(noMatchText, "0.6s") {
+		t.Fatalf("no_match describe = (%v, %v, %q), want (true, ActivityWarn, track 7 + 0.6s)", noMatchOK, noMatchKind, noMatchText)
+	}
 	if !untouchedOK || untouchedKind != ActivityWarn {
 		t.Fatalf("untouched describe = (%v, %v), want (true, ActivityWarn)", untouchedOK, untouchedKind)
 	}

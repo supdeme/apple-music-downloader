@@ -27,6 +27,7 @@ import (
 	"amdl/internal/api"
 	"amdl/internal/applelibrary"
 	"amdl/internal/applemusic"
+	"amdl/internal/browsernet"
 	"amdl/internal/browserturn"
 	"amdl/internal/buildinfo"
 	"amdl/internal/cloudupload"
@@ -316,7 +317,8 @@ func Run(ctx context.Context, opts Options) (err error) {
 		applemusic.WithProxy(proxyFn),
 		applemusic.WithPlaybackHints(hints),
 	)
-	nativeHTTP := applemusic.NewProxyHTTPClient(max(cfg.Catalog.MaxParallelRequests, 16), proxyFn)
+	maxNative := max(cfg.Catalog.MaxParallelRequests, 16)
+	nativeHTTP := drm.NewGuardedProxyHTTPClient(maxNative, proxyFn, browsernet.ControlTransport(maxNative))
 	sharedAMP := ampapi.NewClient(ampapi.Config{
 		HTTPClient:             nativeHTTP,
 		Logger:                 logSystem.Logger.With("component", "ampapi"),
@@ -490,6 +492,16 @@ func Run(ctx context.Context, opts Options) (err error) {
 				return catalog.FetchCover(ctx, []string{song.ArtworkURL}, "jpg", cfgNow.Download.EffectiveEmbedCoverSize())
 			},
 		},
+		&upgrade.ALACRepairTool{
+			Store:  store,
+			Config: cfgStore.Get,
+			Logger: logSystem.Logger.With("component", "upgrade"),
+			OnRepaired: func(ref domain.ResourceRef) {
+				if ev, err := store.AddRecordChange(context.Background(), ref.Kind, ref.ID); err == nil {
+					hub.Publish(ev)
+				}
+			},
+		},
 	)
 	defer upgradeManager.Close()
 	upgradeManager.SetOnTransition(func() {
@@ -527,6 +539,7 @@ func Run(ctx context.Context, opts Options) (err error) {
 			Format:     fontpack.FormatWOFF2,
 			ManagedDir: managedFontsDir,
 			ProxyURL:   proxyFn,
+			UserAgent:  buildinfo.UserAgent(),
 			Logger:     logSystem.Logger.With("component", "http"),
 		})
 		defer fontMgr.Close()

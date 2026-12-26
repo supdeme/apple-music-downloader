@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -258,8 +259,9 @@ func TestFetchCoverHedgesOntoAlternateEdgeWhenPrimarySlow(t *testing.T) {
 	}
 
 	at := cdnhttp.NewEdgeTransport(cdnhttp.EdgeTransportOptions{
-		DialContext:  baseDial,
-		LookupIPAddr: lookup,
+		BaseTransport: &http.Transport{},
+		DialContext:   baseDial,
+		LookupIPAddr:  lookup,
 	})
 	client := newTestCatalogClient(config.CatalogConfig{}, nil)
 	client.artworkEdge = at
@@ -302,7 +304,9 @@ func TestFetchCoverBodyStallTimesOut(t *testing.T) {
 	defer stalledSrv.Close()
 
 	client := newTestCatalogClient(config.CatalogConfig{}, nil)
-	client.artworkEdge = cdnhttp.NewEdgeTransport(cdnhttp.EdgeTransportOptions{})
+	client.artworkEdge = cdnhttp.NewEdgeTransport(cdnhttp.EdgeTransportOptions{
+		BaseTransport: &http.Transport{},
+	})
 	client.coverPolicy = coverFetchPolicy{
 		TotalBudget:    250 * time.Millisecond,
 		AttemptTimeout: 120 * time.Millisecond,
@@ -406,8 +410,9 @@ func TestFetchCoverFast503DeprioritizesAndRetriesAlternateEdge(t *testing.T) {
 	}
 
 	at := cdnhttp.NewEdgeTransport(cdnhttp.EdgeTransportOptions{
-		DialContext:  baseDial,
-		LookupIPAddr: lookup,
+		BaseTransport: &http.Transport{},
+		DialContext:   baseDial,
+		LookupIPAddr:  lookup,
 	})
 	client := newTestCatalogClient(config.CatalogConfig{}, nil)
 	client.artworkEdge = at
@@ -492,8 +497,9 @@ func TestFetchCoverStagedHedgingAndRedactedDiagnostics(t *testing.T) {
 	}
 	client := newTestCatalogClient(config.CatalogConfig{}, logSys.Logger)
 	client.artworkEdge = cdnhttp.NewCoverEdgeTransport(cdnhttp.EdgeTransportOptions{
-		DialContext:  baseDial,
-		LookupIPAddr: lookup,
+		BaseTransport: &http.Transport{},
+		DialContext:   baseDial,
+		LookupIPAddr:  lookup,
 	}, cdnhttp.CoverIPPoolOptions{})
 	client.coverPolicy = coverFetchPolicy{
 		TotalBudget:       2 * time.Second,
@@ -572,8 +578,9 @@ func TestFetchCoverSerialFallbackPastMultipleRefusedEdges(t *testing.T) {
 
 	client := newTestCatalogClient(config.CatalogConfig{}, nil)
 	client.artworkEdge = cdnhttp.NewCoverEdgeTransport(cdnhttp.EdgeTransportOptions{
-		DialContext:  baseDial,
-		LookupIPAddr: lookup,
+		BaseTransport: &http.Transport{},
+		DialContext:   baseDial,
+		LookupIPAddr:  lookup,
 	}, cdnhttp.CoverIPPoolOptions{})
 
 	data, err := client.FetchCover(t.Context(), []string{"http://cdn.refused.test/img/{w}x{h}bb.jpg"}, "jpg", "5000x5000")
@@ -673,6 +680,7 @@ func TestFetchCoverIsolatedFromCatalogRequestGate(t *testing.T) {
 	var firstDial atomic.Bool
 	hedgeClient := newTestCatalogClient(config.CatalogConfig{MaxParallelRequests: 2}, nil, withRequestGate(client.RequestGate()))
 	hedgeClient.artworkEdge = cdnhttp.NewEdgeTransport(cdnhttp.EdgeTransportOptions{
+		BaseTransport: &http.Transport{},
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, _, _ := net.SplitHostPort(addr)
 			if host == fastIP {
@@ -705,5 +713,43 @@ func TestFetchCoverIsolatedFromCatalogRequestGate(t *testing.T) {
 	}
 	if !hedged.Load() {
 		t.Fatal("expected cover hedge to fire even while Catalog RequestGate is saturated")
+	}
+}
+
+func TestFetchCoverExtendsBudgetOnActiveBodyProgress(t *testing.T) {
+	t.Parallel()
+	const totalBytes = 640 << 10
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(totalBytes))
+		w.Header().Set("Content-Type", "image/png")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		chunk := make([]byte, 64<<10)
+		for sent := 0; sent < totalBytes; sent += len(chunk) {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+				if _, err := w.Write(chunk); err != nil {
+					return
+				}
+				w.(http.Flusher).Flush()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	client := newTestCatalogClient(config.CatalogConfig{}, nil)
+	client.artworkEdge = nil
+	client.http = srv.Client()
+	client.coverPolicy = coverFetchPolicy{
+		TotalBudget:    250 * time.Millisecond,
+		MaxTotalBudget: 1500 * time.Millisecond,
+		AttemptTimeout: 200 * time.Millisecond,
+		StallTimeout:   180 * time.Millisecond,
+	}
+	data, err := client.FetchCover(t.Context(), []string{srv.URL + "/{w}x{h}bb.png"}, "png", "5000x5000")
+	if err != nil || len(data) != totalBytes {
+		t.Fatalf("FetchCover() = (%d bytes, %v), want (%d, nil)", len(data), err, totalBytes)
 	}
 }

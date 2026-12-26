@@ -3,6 +3,9 @@ package store
 import (
 	"cmp"
 	"context"
+	"errors"
+	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -32,7 +35,8 @@ type AlbumPage struct {
 
 	// Run is what a finished record lacks while no run of it is in the
 	// store, read once from the backend (WatchRun).
-	Run PageRun
+	Run    PageRun
+	runGen uint64
 
 	gen    int
 	cancel context.CancelFunc
@@ -255,9 +259,9 @@ func (s *Store) albumMoved(ref domain.ResourceRef) {
 	s.readAlbum(true)
 }
 
-// RetryAlbum reads the album again after an error.
+// RetryAlbum reads the album again after an error or interrupted load.
 func (s *Store) RetryAlbum() {
-	if p := &s.Search.Album; p.Status == SearchFailed && p.ID != "" {
+	if p := &s.Search.Album; (p.Status == SearchFailed || p.Status == SearchIdle) && p.ID != "" {
 		p.stopRead()
 		s.readAlbum(false)
 	}
@@ -265,6 +269,9 @@ func (s *Store) RetryAlbum() {
 
 func (s *Store) readAlbum(background bool) {
 	p := &s.Search.Album
+	if p.key == "" {
+		p.key = s.albumCacheKey(p.Hit, p.Storefront, p.From)
+	}
 	if !background {
 		p.Status, p.Err = SearchLoading, ""
 		s.markDirty(DirtyAlbum)
@@ -277,10 +284,10 @@ func (s *Store) readAlbum(background bool) {
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
 	p.cancel = cancel
-	read, gen, id, storefront := s.pageRead(p), p.gen, p.ID, p.Storefront
+	read, epoch, gen, id, storefront := s.pageRead(p), s.dbEpoch, p.gen, p.ID, p.Storefront
 	go func() {
 		a, err := read(ctx, id, storefront)
-		s.postIf(ctx, func() { s.applyAlbum(gen, id, a, err) })
+		s.postEpoch(ctx, epoch, func() { s.applyAlbum(gen, id, a, err) })
 	}()
 }
 
@@ -292,12 +299,16 @@ func (s *Store) ReadPlaybackPage(h client.SearchHit, from PageSource, done func(
 		return nil
 	}
 	p := &AlbumPage{ID: h.ID, Hit: h, Storefront: s.PlaybackStorefront(h.URL, from.Account), From: from}
-	read := s.pageRead(p)
+	read, epoch := s.pageRead(p), s.dbEpoch
 	ctx, cancel := context.WithCancel(s.ctx)
 	go func() {
 		album, err := read(ctx, p.ID, p.Storefront)
 		s.postIf(ctx, func() {
 			defer cancel()
+			if s.dbEpoch != epoch {
+				album.Resource = nil
+				p.Hit.Resource = nil
+			}
 			if err == nil {
 				p.Album, p.Status = album, SearchReady
 			}
@@ -416,10 +427,10 @@ func (s *Store) JobItems(id string) []domain.JobItem {
 	p := &s.Search.Album
 	if !p.read[id] && s.client != nil {
 		p.read[id] = true
-		c, ctx := s.client, s.ctx
+		c, ctx, epoch := s.client, s.ctx, s.dbEpoch
 		go func() {
 			d, err := c.Download(ctx, id)
-			s.postIf(ctx, func() {
+			s.postEpoch(ctx, epoch, func() {
 				// The marks leave the tracks unmarked rather than show an error.
 				if err == nil {
 					s.Search.Album.items[id] = d.Items
@@ -511,6 +522,20 @@ func (s *Store) TrackMarkWith(t client.AlbumTrack, albumMark MarkState, item *do
 // runWait bounds the reads of a record's size and last run.
 const runWait = 15 * time.Second
 
+// invalidateAlbumRun forces the next WatchRun to re-read persisted record
+// files (ALACDamage, CodecFallback, Size, Storefront) while keeping the
+// currently displayed figures visible until fresh data arrives, and fences
+// out any older in-flight WatchRun read.
+func (s *Store) invalidateAlbumRun() {
+	p := &s.Search.Album
+	if p.ID == "" || p.Run.Key == "" {
+		return
+	}
+	p.runGen++
+	p.Run.Key = ""
+	s.markDirty(DirtyAlbum)
+}
+
 // WatchRun reads the size and the time of the page's record while want: a
 // finished record with no run in the store. It asks once for each state of
 // the record, and keeps the figures it has until the new ones come.
@@ -527,12 +552,15 @@ func (s *Store) WatchRun(want bool) {
 	if j := s.Detail(); j != nil {
 		key += ":" + j.ID + ":" + string(j.Status)
 	}
+	if p.runGen > 0 {
+		key += ":r" + strconv.FormatUint(p.runGen, 10)
+	}
 	if p.Run.Key == key {
 		return
 	}
 	p.Run.Key, p.Run.OK = key, false
 	s.markDirty(DirtyAlbum)
-	c, ctx := s.client, s.ctx
+	c, ctx, epoch := s.client, s.ctx, s.dbEpoch
 	go func() {
 		ctx2, cancel := context.WithTimeout(ctx, runWait)
 		defer cancel()
@@ -546,10 +574,120 @@ func (s *Store) WatchRun(want bool) {
 				}
 			}
 		}
-		s.postIf(ctx, func() {
+		s.postEpoch(ctx, epoch, func() {
 			if q := &s.Search.Album; q.Run.Key == key && err == nil {
 				q.Run = PageRun{Key: key, Size: files.Size, Took: took, Storefront: files.Storefront, ALACDamage: files.ALACDamage, CodecFallback: files.CodecFallback, OK: true}
 				s.markDirty(DirtyAlbum)
+			}
+		})
+	}()
+}
+
+// refreshDetailForRecord reloads the currently viewed terminal job detail when
+// it belongs to (kind, id), so in-place repairs update cached JobItem.ALACDamage
+// immediately without requiring the user to leave and reopen the album page.
+func (s *Store) refreshDetailForRecord(kind domain.ResourceKind, id string) {
+	if s.client == nil || kind == "" || id == "" {
+		return
+	}
+	j := s.Detail()
+	if j == nil || !j.Status.IsTerminal() || j.ResourceKind != kind || j.ResourceID != id {
+		return
+	}
+	jobID, c, ctx, epoch := j.ID, s.client, s.ctx, s.dbEpoch
+	go func() {
+		ctx2, cancel := context.WithTimeout(ctx, runWait)
+		defer cancel()
+		d, err := c.Download(ctx2, jobID)
+		if err != nil {
+			return
+		}
+		s.postEpoch(ctx, epoch, func() {
+			if cur := s.byID[jobID]; cur != nil && cur.Status.IsTerminal() {
+				s.applyDetail(jobID, d)
+				if jobID == s.DetailID && s.followers[jobID] == nil {
+					s.follow(cur, true)
+				}
+			}
+		})
+	}()
+}
+
+// ALACRepairNotice displays a transient toast notice for on-demand ALAC repair.
+func (s *Store) ALACRepairNotice(text string, failed bool) { s.setNotice(text, failed) }
+
+// ALACRepairNoticeKind displays a transient toast notice with explicit semantic kind.
+func (s *Store) ALACRepairNoticeKind(text string, kind NoticeKind) { s.setNoticeKind(text, kind) }
+
+const optimisticALACRepairActivityID = math.MaxInt64
+
+func (s *Store) setOptimisticALACRepairActivity(kind domain.ResourceKind, id string, show bool) {
+	j := s.Detail()
+	if j == nil || j.ResourceKind != kind || j.ResourceID != id {
+		return
+	}
+	removed := false
+	for i := 0; i < len(j.Activity); i++ {
+		if j.Activity[i].id == optimisticALACRepairActivityID {
+			j.Activity = slices.Delete(j.Activity, i, i+1)
+			removed = true
+			i--
+		}
+	}
+	if show {
+		j.logActivity(Activity{
+			At:   s.now(),
+			Text: locales.AlacRepairStarting(),
+			Kind: ActivityInfo,
+			id:   optimisticALACRepairActivityID,
+		})
+		s.markDirty(DirtyActivity)
+		return
+	}
+	if removed {
+		s.markDirty(DirtyActivity)
+	}
+}
+
+// RepairRecordALAC requests remote v2 lossless repair for damaged ALAC tracks
+// of the given album/playlist (or one track when songID is non-empty), then
+// forces a fresh RecordFiles read and terminal job detail reload so the album
+// page and its Activity Log update in place.
+func (s *Store) RepairRecordALAC(kind domain.ResourceKind, id, songID string, done func(client.RecordALACRepairResult, error)) {
+	if s.client == nil || kind == "" || id == "" {
+		if done != nil {
+			done(client.RecordALACRepairResult{}, nil)
+		}
+		return
+	}
+	s.setOptimisticALACRepairActivity(kind, id, true)
+	c, ctx, epoch := s.client, s.ctx, s.dbEpoch
+	go func() {
+		ctx2, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		defer cancel()
+		res, err := c.RepairRecordALAC(ctx2, kind, id, songID)
+		s.postIf(ctx, func() {
+			s.setOptimisticALACRepairActivity(kind, id, false)
+			if s.dbEpoch != epoch {
+				if done != nil {
+					if err == nil {
+						err = errors.New(locales.StoreNotConnected())
+					}
+					done(client.RecordALACRepairResult{}, err)
+				}
+				return
+			}
+			if err == nil {
+				if p := &s.Search.Album; p.ID == id && p.Kind() == kind {
+					p.runGen++
+					p.Run.Key = ""
+					s.markDirty(DirtyAlbum)
+					s.WatchRun(true)
+				}
+			}
+			s.refreshDetailForRecord(kind, id)
+			if done != nil {
+				done(res, err)
 			}
 		})
 	}()

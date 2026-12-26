@@ -1204,13 +1204,13 @@ paths:
               properties:
                 target:
                   type: string
-                  enum: [catalog_proxy, media_cdn_ip, remote_wrapper]
+                  enum: [catalog_proxy, media_cdn_ip, remote_wrapper, alac_repair_remote]
                 value:
                   type: string
-                  description: Candidate proxy URL, CDN IP address, or remote wrapper base URL.
+                  description: Candidate proxy URL, CDN IP address, remote wrapper base URL, or remote v2 ALAC repair HTTP/HTTPS base URL.
                 token:
                   type: string
-                  description: Optional Bearer token for remote_wrapper probes ("..." reuses the saved token).
+                  description: Optional Bearer token for remote_wrapper or alac_repair_remote probes ("..." reuses the saved token).
       responses:
         '200':
           description: Probe outcome (connectivity failures still answer 200 with succeeded false).
@@ -1397,10 +1397,33 @@ paths:
 
         Only webhook entries are written here. A command (exec) entry is edited in
         hooks.yaml itself: a write to one answers 409 hook_read_only, and a body
-        with a type other than webhook answers 400.
+        with a type other than webhook answers 400. Sending `If-None-Match: *`
+        enforces atomic create-only semantics and answers 409 hook_exists when a
+        webhook with this name already exists. Sending `If-Match: "<revision>"`
+        enforces optimistic concurrency against the stored webhook revision and
+        answers 409 hook_conflict when modified concurrently (or 404
+        hook_not_found if deleted).
       operationId: updateHook
       parameters:
         - $ref: '#/components/parameters/HookName'
+        - name: If-None-Match
+          in: header
+          required: false
+          description: >-
+            When set to `*`, fails atomically with 409 hook_exists if a webhook
+            entry with this name already exists instead of upserting it.
+          schema:
+            type: string
+            enum: ['*']
+        - name: If-Match
+          in: header
+          required: false
+          description: >-
+            Expected webhook revision (quoted or unquoted SHA-256 hex from
+            HookEntry.revision). Fails atomically with 409 hook_conflict if the
+            stored entry changed concurrently, or 404 hook_not_found if deleted.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -1416,8 +1439,18 @@ paths:
                 $ref: '#/components/schemas/HookEntry'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/HookNotFound'
         '409':
-          $ref: '#/components/responses/HookReadOnly'
+          description: >-
+            hook_read_only (the entry is a command hook in hooks.yaml),
+            hook_exists (If-None-Match: * was sent and a webhook with this name
+            already exists), or hook_conflict (If-Match did not match the stored
+            webhook revision).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '413':
           $ref: '#/components/responses/JSONBodyTooLarge'
         '422':
@@ -3287,6 +3320,36 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/ErrorResponse'}
+  /api/v1/search/suggestions:
+    get:
+      tags: [Search]
+      operationId: searchSuggestions
+      summary: Complete a catalog search term
+      parameters:
+        - name: term
+          in: query
+          required: true
+          description: Up to 200 characters after trimming and collapsing whitespace.
+          schema: {type: string, minLength: 1, maxLength: 200}
+        - $ref: '#/components/parameters/BrowseStorefront'
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 10, default: 6}
+      responses:
+        '200':
+          description: Suggested terms in catalog order.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchSuggestions'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        default:
+          description: Upstream catalog error or timeout.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/v1/search:
     get:
       tags: [Search]
@@ -3900,6 +3963,10 @@ paths:
                 properties:
                   reset: {type: integer}
                   skipped_active: {type: integer}
+                  skipped_conflict:
+                    type: integer
+                    minimum: 0
+                    description: Records skipped because the requested main codec conflicts with an existing secondary quality slot.
         '400':
           $ref: '#/components/responses/InvalidScope'
         '500':
@@ -4011,6 +4078,27 @@ paths:
         '500':
           $ref: '#/components/responses/StoreError'
   /api/v1/library/pending/{pending_id}:
+    get:
+      tags: [Library]
+      summary: Get a pending add's resolution status and resulting job IDs
+      description: |
+        Returns the deterministic resolution status for a pending add
+        (resolving, queued_for_picker, job_created, completed, failed or
+        removed), its resolved library resource(s), and any resulting job_ids.
+      operationId: getLibraryPending
+      parameters:
+        - $ref: '#/components/parameters/PendingID'
+      responses:
+        '200':
+          description: Current or settled resolution status of the pending add.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PendingAddStatus'
+        '404':
+          $ref: '#/components/responses/ResourceNotFound'
+        '500':
+          $ref: '#/components/responses/StoreError'
     delete:
       tags: [Library]
       summary: Drop a pending add
@@ -4152,6 +4240,76 @@ paths:
           $ref: '#/components/responses/ResourceNotFound'
         '409':
           $ref: '#/components/responses/RunActive'
+        '500':
+          $ref: '#/components/responses/StoreError'
+  /api/v1/library/{kind}/{id}/repair-alac:
+    post:
+      tags: [Library]
+      summary: Repair damaged ALAC tracks in a library record via remote v2 service
+      description: |
+        Repairs damaged ALAC .m4a tracks belonging to the given album or playlist
+        record (or one track when song_id is set) against the configured remote
+        v2 challenge-response endpoint, verifies all four local integrity gates,
+        clears embedded AlacBroken tags and persisted alac_damage records on
+        success, and broadcasts resource_updated.
+      operationId: repairLibraryRecordALAC
+      parameters:
+        - $ref: '#/components/parameters/RecordKind'
+        - $ref: '#/components/parameters/RecordID'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                song_id:
+                  type: string
+                  description: Optional Apple Music song ID to limit repair to a single track.
+      responses:
+        '200':
+          description: Per-track remote ALAC repair outcome summary.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [repaired, skipped, failed, items]
+                properties:
+                  repaired: {type: integer}
+                  skipped: {type: integer}
+                  failed: {type: integer}
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [song_id, status]
+                      properties:
+                        song_id: {type: string}
+                        status: {type: string}
+                        reason: {type: string}
+                        repaired_frames: {type: integer}
+                        error: {type: string}
+        '400':
+          description: invalid_json or invalid_request; malformed request body or record kind.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ResourceNotFound'
+        '409':
+          description: feature_unavailable (remote repair disabled or endpoint unset) or run_active (record has an active run).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: invalid_config; configured remote repair endpoint failed URL validation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '500':
           $ref: '#/components/responses/StoreError'
   /api/v1/library/{kind}/{id}/pause:
@@ -5589,7 +5747,7 @@ components:
         method_not_allowed (with an Allow header); 409 job_active,
         job_not_retryable, job_not_cancellable, job_not_queued,
         duplicate_active, already_logged_in, login_pending,
-        account_limit_reached, hook_read_only,
+        account_limit_reached, hook_read_only, hook_exists, hook_conflict,
         apple_library_sync_running, run_active (the record has a queued or
         running run; pause it first), main_not_done (another quality needs the
         track's first quality done), quality_present (the first quality is that
@@ -5635,6 +5793,8 @@ components:
         - account_limit_reached
         - device_limit_reached
         - hook_read_only
+        - hook_exists
+        - hook_conflict
         - apple_library_sync_running
         - run_active
         - main_not_done
@@ -6332,6 +6492,38 @@ components:
                 type: string
                 format: date-time
                 description: The latest failure inside the window; absent when there was none.
+              failure_summary:
+                type: object
+                additionalProperties: false
+                required: [category, failed]
+                description: Redacted structured summary of the latest failure in the window (absent when failed is 0). Never exposes raw exec stderr or credentials.
+                properties:
+                  category:
+                    type: string
+                    enum:
+                      - unknown
+                      - queue_saturated
+                      - timeout
+                      - cancelled
+                      - http_status
+                      - subsonic_error
+                      - exit_error
+                      - signal_terminated
+                      - http_transport
+                      - template_error
+                      - protocol_error
+                      - start_failed
+                      - execution_failed
+                  exit_code:
+                    type: integer
+                  status_code:
+                    type: integer
+                  failed:
+                    type: integer
+                    minimum: 1
+                  last_failed_at:
+                    type: string
+                    format: date-time
       example:
         generated_at: '2026-10-28T13:00:00Z'
         days: 2
@@ -6371,6 +6563,18 @@ components:
               current: {type: integer, minimum: 0}
               total: {type: integer, minimum: 0}
               message: {type: string}
+        warnings:
+          type: array
+          description: Non-blocking readiness warnings for enabled exec hooks (e.g. missing or non-executable binary); never includes command lines, arguments, or file paths.
+          items:
+            type: object
+            additionalProperties: false
+            required: [hook, code]
+            properties:
+              hook: {type: string}
+              code:
+                type: string
+                enum: [executable_not_found, executable_is_directory, executable_not_executable]
     HookEntry:
       type: object
       additionalProperties: false
@@ -6436,6 +6640,9 @@ components:
           type: integer
           minimum: 1
           description: Webhook entries only, always present on them; total attempts per job event including the first.
+        revision:
+          type: string
+          description: Webhook entries only; opaque SHA-256 hex digest of the stored entry (including secret-bearing fields without disclosing them), used with If-Match for optimistic concurrency.
     WebhookWrite:
       type: object
       additionalProperties: false
@@ -7316,6 +7523,7 @@ components:
       properties:
         ids:
           type: array
+          description: Ordered list containing every configured rule id exactly once.
           items:
             type: string
     RuleShowWhen:
@@ -7646,7 +7854,7 @@ components:
         include_pending:
           type: boolean
           default: true
-          description: Also drop pending adds waiting for catalog resolution.
+          description: Drop pending adds waiting for catalog resolution (default true; pass false to keep them).
     ClearQueueResponse:
       type: object
       required: [cancelled_runs, paused_records, removed_records, removed_pending, skipped_running]
@@ -8189,6 +8397,44 @@ components:
                 zero padding only; conceal runs opt-in bilateral VAR(16)/AR24
                 single-sample click concealment (lossy smoothing) while keeping
                 persisted source-damage warnings.
+            alac_repair_remote_enabled:
+              type: boolean
+              default: false
+              description: >-
+                Opt-in remote bit-exact lossless repair of damaged ALAC escape
+                frames using a user-configured v2 challenge-response endpoint.
+                When enabled and alac_repair_remote_url is configured,
+                alac_escape_repair acts as the local fallback strategy.
+            alac_repair_remote_url:
+              type: string
+              default: https://repair.amdl.dev
+              description: >-
+                HTTP or HTTPS base URL of a v2 challenge-response ALAC repair
+                service (default "https://repair.amdl.dev"). Supports public,
+                localhost, and private network endpoints; empty disables remote
+                repair even when alac_repair_remote_enabled is true.
+            alac_repair_remote_token:
+              type: string
+              description: >-
+                Optional Bearer token sent to the configured remote v2 ALAC
+                repair service.
+            alac_repair_remote_timeout_seconds:
+              type: integer
+              minimum: 5
+              maximum: 300
+              default: 30
+              description: >-
+                Per-request timeout in seconds for external v2 ALAC repair
+                requests (5..300, default 30).
+            alac_repair_remote_mark:
+              type: string
+              enum: [repaired, clear]
+              default: repaired
+              description: >-
+                Controls post-repair status and tagging after a verified remote
+                lossless ALAC repair: "repaired" (default) clears AlacBroken,
+                writes AlacRepaired, and marks remote_repaired=true in SQLite;
+                "clear" removes both the tag and database damage record entirely.
             replaygain:
               type: string
               enum: [off, track, album]
@@ -8969,6 +9215,10 @@ components:
         job:
           $ref: '#/components/schemas/Job'
           description: The queued run, when status is accepted and a run was queued.
+        pending_id:
+          type: integer
+          format: int64
+          description: When status is pending, the id of the pending_adds row created for this link (trackable via GET /library/pending/{pending_id}).
         existing_job_id:
           type: string
           description: When status is duplicate_active, points to the job with the same content that is already in progress (absent when the store's uniqueness check caught a concurrent submit).
@@ -9266,6 +9516,16 @@ components:
               description: >-
                 The record holding the link's album, playlist or song (for a song,
                 its album record with song_state); absent when amdl has none.
+    SearchSuggestions:
+      type: object
+      required: [term, storefront, suggestions]
+      properties:
+        term: {type: string}
+        storefront: {type: string}
+        suggestions:
+          type: array
+          maxItems: 10
+          items: {type: string}
     SearchResponse:
       type: object
       required: [term, storefront]
@@ -9430,6 +9690,9 @@ components:
               description: Primary Apple Music catalog artist id, when included by the catalog.
             artist_credits:
               $ref: '#/components/schemas/ArtistCredits'
+            lyric_snippet:
+              type: string
+              description: Plain text of the matched lyric fragment, when supplied by Apple Music.
             album_name: {type: string}
             album_id:
               type: string
@@ -10136,6 +10399,40 @@ components:
           description: >-
             The storefront the add is read in and the pin of the records it
             becomes; "" reads it in the default account's.
+    PendingStatus:
+      type: string
+      enum: [resolving, queued_for_picker, job_created, completed, failed, removed]
+      description: >-
+        Deterministic lifecycle status of a pending add: resolving (waiting for
+        catalog read or retry), queued_for_picker (record stored/widened, waiting
+        for the scheduler to queue a run), job_created (one or more concrete
+        download jobs exist in job_ids), completed (resolved with no job needed),
+        failed (resolution gave up or record paused), or removed (dropped before
+        producing a job).
+    PendingAddStatus:
+      type: object
+      required: [pending_id, status, updated_at]
+      properties:
+        pending_id: {type: integer, format: int64}
+        kind:
+          type: string
+          enum: [song, artist, album, playlist]
+        catalog_id: {type: string}
+        status:
+          $ref: '#/components/schemas/PendingStatus'
+        resource:
+          $ref: '#/components/schemas/ResourceRef'
+        resources:
+          type: array
+          items:
+            $ref: '#/components/schemas/ResourceRef'
+        job_ids:
+          type: array
+          items: {type: string}
+          description: Deduplicated download job IDs created or matched for this pending add.
+        already_downloaded: {type: boolean}
+        error: {type: string}
+        updated_at: {type: string, format: date-time}
     CheckRun:
       type: object
       required: [id, trigger, scope, started_at, checked, missing]
@@ -11128,6 +11425,16 @@ components:
         packager:
           type: string
           description: Source moov/udta/swre packager software identifier when present.
+        remote_repaired:
+          type: boolean
+          description: True when upstream escape-frame tail damage was verified via v2 proof_sha256 and restored losslessly (retained when download.alac_repair_remote_mark is "repaired").
+        repaired_at:
+          type: string
+          format: date-time
+          description: UTC RFC 3339 timestamp when remote lossless repair succeeded.
+        repaired_via:
+          type: string
+          description: Normalized host of the remote v2 repair endpoint that verified and restored the track (for example "repair.amdl.dev"), when known.
     CodecFallback:
       type: object
       required: [requested_codec, actual_codec, is_downgrade]
@@ -11274,7 +11581,10 @@ components:
         scope:
           type: string
           enum: [db, dir]
-          description: Files to scan or migrate ("db" for tracks recorded in amdl.db, "dir" for all matching audio files under downloads_dir).
+          description: Files to scan or migrate ("db" for tracks recorded in amdl.db, "dir" for all matching audio files under dir or downloads_dir).
+        dir:
+          type: string
+          description: Optional directory path to scan when scope is "dir" (defaults to download.downloads_dir when empty).
         preserve_mtime:
           type: boolean
           description: Preserve original file modification times after atomic replacement so media servers keep Recently Added ordering.

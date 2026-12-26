@@ -97,6 +97,9 @@ func (r replayGainTags) flacTags() []flacTag {
 }
 
 func formatReplayGainDB(gainDB float64) string {
+	if math.IsNaN(gainDB) || math.IsInf(gainDB, 0) {
+		return ""
+	}
 	// Avoid "-0.00 dB" from negative floating-point zero or sub-half-cent rounding.
 	if math.Abs(gainDB) < 0.005 {
 		gainDB = 0
@@ -635,7 +638,15 @@ func computeAlbumReplayGain(tracks []trackLoudness) (albumGainDB, albumPeak floa
 		return 0, 0, false
 	}
 	if len(tracks) == 1 {
-		return tracks[0].trackGainDB(), tracks[0].Peak, true
+		t := tracks[0]
+		if t.LUFS <= bs1770AbsGateLUFS || math.IsNaN(t.LUFS) || math.IsInf(t.LUFS, 0) {
+			return 0, 0, false
+		}
+		peak := t.Peak
+		if math.IsNaN(peak) || math.IsInf(peak, 0) || peak < 0 {
+			peak = 0
+		}
+		return t.trackGainDB(), peak, true
 	}
 
 	allHist := true
@@ -1140,6 +1151,11 @@ func analyzeFLACReaderLoudness(ctx context.Context, r io.Reader) (trackLoudness,
 // lossless stereo (FLAC / ALAC), or container ludt / existing ReplayGain tags
 // for lossy stereo M4A. Multichannel Dolby tracks return ok=false.
 func analyzeExistingOutputLoudness(ctx context.Context, path string, durationMS int) (trackLoudness, bool, error) {
+	unlock, err := processOutputLocks.acquireContext(ctx, path)
+	if err != nil {
+		return trackLoudness{}, false, err
+	}
+	defer unlock()
 	if isFLACFilePath(path) {
 		return analyzeFLACFileLoudness(ctx, path)
 	}
@@ -1446,13 +1462,6 @@ func (d *Downloader) finalizeAlbumReplayGain(ctx context.Context, job domain.Job
 		fastPatcher, hasFastPatcher := backend.(interface {
 			patchReplayGainFast(context.Context, string, replayGainTags, bool, bool) error
 		})
-		if hasFastPatcher {
-			paths := make([]string, len(measured))
-			for i, mt := range measured {
-				paths[i] = mt.absPath
-			}
-			removeStagedFilePartsBatch(paths)
-		}
 		for _, mt := range measured {
 			if ctx.Err() != nil {
 				span.End("err", ctx.Err().Error())
@@ -1468,7 +1477,10 @@ func (d *Downloader) finalizeAlbumReplayGain(ctx context.Context, job domain.Job
 			}
 			var patchErr error
 			if hasFastPatcher {
-				patchErr = fastPatcher.patchReplayGainFast(ctx, mt.absPath, rg, mt.knownFaststart, true)
+				// Per-file lock inside patchReplayGainFast serializes both
+				// orphan .part sweeping and in-place metadata edits without
+				// risking multi-track lock-order deadlocks.
+				patchErr = fastPatcher.patchReplayGainFast(ctx, mt.absPath, rg, mt.knownFaststart, false)
 			} else {
 				patchErr = backend.patchReplayGain(ctx, mt.absPath, rg)
 			}
@@ -1550,13 +1562,6 @@ func (d *Downloader) finalizeOneOffAlbumReplayGain(ctx context.Context) {
 	fastPatcher, hasFastPatcher := backend.(interface {
 		patchReplayGainFast(context.Context, string, replayGainTags, bool, bool) error
 	})
-	if hasFastPatcher {
-		paths := make([]string, len(measured))
-		for i, mt := range measured {
-			paths[i] = mt.absPath
-		}
-		removeStagedFilePartsBatch(paths)
-	}
 	for _, mt := range measured {
 		if ctx.Err() != nil {
 			return
@@ -1571,7 +1576,7 @@ func (d *Downloader) finalizeOneOffAlbumReplayGain(ctx context.Context) {
 		}
 		var patchErr error
 		if hasFastPatcher {
-			patchErr = fastPatcher.patchReplayGainFast(ctx, mt.absPath, rg, mt.knownFaststart, true)
+			patchErr = fastPatcher.patchReplayGainFast(ctx, mt.absPath, rg, mt.knownFaststart, false)
 		} else {
 			patchErr = backend.patchReplayGain(ctx, mt.absPath, rg)
 		}

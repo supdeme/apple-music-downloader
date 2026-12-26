@@ -47,6 +47,26 @@ type decodedJobEvent struct {
 	job  *domain.Job
 }
 
+type sseBatchKind uint8
+
+const (
+	sseBatchFeed sseBatchKind = iota
+	sseBatchJob
+)
+
+// sseBatchItem is one queued entry in the store-wide SSE coalescing batcher.
+// Feed messages and per-job events share a single 33ms timer so N concurrent
+// active downloads coalesce into at most one UI-thread commit per window while
+// preserving each stream's cancellation context and database epoch fence.
+type sseBatchItem struct {
+	kind  sseBatchKind
+	ctx   context.Context
+	epoch uint64
+	jobID string
+	feed  decodedFeedMsg
+	event decodedJobEvent
+}
+
 // sseBatcher coalesces decoded SSE items off the UI thread with trailing-edge
 // delivery (~30 Hz cap during bursts). Deferring delivery by one coalesce
 // window lets rapid back-to-back stage transitions (such as a brief wait
@@ -126,9 +146,10 @@ type Store struct {
 	// after runs a function once a pause is over (SetAfter).
 	after func(time.Duration, func())
 
-	client *client.Client
-	ctx    context.Context
-	cancel context.CancelFunc
+	client         *client.Client
+	lastClientBase string
+	ctx            context.Context
+	cancel         context.CancelFunc
 	// AutoRestart restarts the backend as soon as a saved key waits for a
 	// restart: set while the app runs the backend itself.
 	AutoRestart bool
@@ -199,7 +220,9 @@ type Store struct {
 	CloudActivity CloudActivity
 	Recognize     RecognizeState
 	// accountOps counts the account changes waiting for their answer.
-	accountOps int
+	accountOps          int
+	librarySyncEnabling bool
+	librarySyncSeq      uint64
 	// A poll started before a completed account change cannot publish its
 	// snapshot, even if the mutation has already left accountOps.
 	accountsVersion uint64
@@ -211,9 +234,15 @@ type Store struct {
 	accountsInvSeq  uint64
 	everLive        bool
 
-	nextSeq   int
-	connGen   uint64
-	followers map[string]context.CancelFunc
+	nextSeq             int
+	connGen             uint64
+	dbEpoch             uint64
+	snapshotSeq         uint64
+	completeSnapshotSeq uint64
+	completeSnapCursor  int64
+	feedCursor          int64
+	followers           map[string]context.CancelFunc
+	sseBatch            *sseBatcher[sseBatchItem]
 	// histories names the jobs whose follower read their events from the
 	// first one, for the activity log.
 	histories map[string]bool
@@ -260,13 +289,80 @@ type Store struct {
 	dirty                DirtyDelta
 	postObserver         func(func())
 	pendingDirectSubmits []directSubmitRequest
+	// A non-nil set tracks accepted jobs while a feed snapshot can still
+	// replace the list. It belongs to this connection attempt only.
+	submittedBeforeSnap map[string]struct{}
+	// deletedJobs tombstones job IDs removed via download_deleted or absent
+	// from a complete non-truncated snapshot (bounded FIFO) along with the
+	// monotonic deleteSeq at which each was removed, so delayed HTTP
+	// submit/reset/move/read/detail responses started before deletion cannot
+	// resurrect a deleted job. Cleared on reset and confirmed DB CursorReset.
+	deleteSeq    uint64
+	deletedJobs  map[string]uint64
+	deletedOrder []string
 }
+
+const maxDeletedJobs = 2048
+
+func (s *Store) markJobDeleted(id string) {
+	if id == "" {
+		return
+	}
+	s.deleteSeq++
+	if s.deletedJobs == nil {
+		s.deletedJobs = make(map[string]uint64)
+	}
+	if _, ok := s.deletedJobs[id]; ok {
+		s.deletedJobs[id] = s.deleteSeq
+		return
+	}
+	s.deletedJobs[id] = s.deleteSeq
+	s.deletedOrder = append(s.deletedOrder, id)
+	for len(s.deletedOrder) > maxDeletedJobs {
+		oldest := s.deletedOrder[0]
+		s.deletedOrder = s.deletedOrder[1:]
+		delete(s.deletedJobs, oldest)
+	}
+}
+
+func (s *Store) isJobDeleted(id string) bool {
+	if id == "" || len(s.deletedJobs) == 0 {
+		return false
+	}
+	_, ok := s.deletedJobs[id]
+	return ok
+}
+
+func (s *Store) isJobDeletedSince(id string, sinceSeq uint64) bool {
+	if id == "" || len(s.deletedJobs) == 0 {
+		return false
+	}
+	seq, ok := s.deletedJobs[id]
+	return ok && seq > sinceSeq
+}
+
+func (s *Store) clearDeletedJobs() {
+	s.deletedJobs = nil
+	s.deletedOrder = nil
+}
+
+// NoticeKind classifies a transient toast's visual semantics.
+type NoticeKind uint8
+
+const (
+	NoticeOK NoticeKind = iota
+	NoticeError
+	NoticePending
+	NoticeWarn
+)
 
 // Notice is a short message about an action's outcome.
 type Notice struct {
-	Text  string
-	Error bool
-	At    time.Time
+	Text    string
+	Error   bool
+	Kind    NoticeKind
+	ErrKind ErrorKind
+	At      time.Time
 }
 
 // New returns an empty store. post runs a function on the UI thread and
@@ -278,9 +374,16 @@ func New(post func(func()), notifier Notifier) *Store {
 }
 
 func (s *Store) reset() {
-	s.Conn, s.ConnChanged, s.LastLive, s.Loaded, s.snapshotIn = client.ConnState{Phase: client.Connecting}, s.now(), time.Time{}, false, false
+	// Detach without calling stop() synchronously under the UI lock: an
+	// in-flight flush() holds batcher.mu while calling post(), which would
+	// ABBA-deadlock against synchronous UI dispatchers. Cancelling s.ctx in
+	// Connect/Close already drops any in-flight batch and triggers async
+	// cleanup via context.AfterFunc / FollowFeed's defer batcher.stop().
+	s.sseBatch = nil
+	s.Conn, s.ConnChanged, s.LastLive, s.Loaded, s.snapshotIn, s.feedCursor = client.ConnState{Phase: client.Connecting}, s.now(), time.Time{}, false, false, 0
 	s.Jobs, s.byID, s.Counts, s.move = nil, map[string]*Job{}, domain.JobStatusCounts{}, nil
 	s.Selection, s.DetailID = map[string]bool{}, ""
+	s.clearDeletedJobs()
 	s.followers, s.histories, s.notified, s.tracksRead = map[string]context.CancelFunc{}, map[string]bool{}, map[string]domain.JobStatus{}, map[string]bool{}
 	s.tracksSem = make(chan struct{}, tracksConcurrency)
 	s.jobsVer++
@@ -305,6 +408,8 @@ func (s *Store) reset() {
 	s.Omni.reset()
 	s.Search.reset()
 	s.Server, s.Config, s.Login, s.accountOps = Server{}, Config{}, Login{}, 0
+	s.librarySyncEnabling = false
+	s.librarySyncSeq++
 	s.HookTests, s.hookWrites = nil, nil
 	s.ruleWrites, s.rulesStaleWrites = nil, false
 	s.AccountSubs = map[string]AccountSubState{}
@@ -318,8 +423,14 @@ func (s *Store) reset() {
 	s.Records.reset()
 	s.Queue.reset()
 	s.Library.reset()
+	s.resetRecognizeView()
 	s.pendingDirectSubmits = nil
+	s.submittedBeforeSnap = nil
 	s.connGen++
+	s.dbEpoch++
+	s.snapshotSeq = 0
+	s.completeSnapshotSeq = 0
+	s.completeSnapCursor = 0
 	s.dirty = DirtyDelta{Domains: DirtyAll, AllJobs: true, Reset: true}
 }
 
@@ -389,29 +500,47 @@ func (s *Store) Client() *client.Client { return s.client }
 // its backend connection via Connect or Close.
 func (s *Store) ConnGen() uint64 { return s.connGen }
 
+// DBEpoch returns a monotonic counter incremented on reset, Connect, and
+// confirmed backend database replacement (CursorReset).
+func (s *Store) DBEpoch() uint64 { return s.dbEpoch }
+
 // Connect starts following c, dropping everything known about the previous
 // backend. A nil c only disconnects.
 func (s *Store) Connect(c *client.Client) {
 	var pendingText string
 	var pendingDirect []directSubmitRequest
-	if s.client == nil && c != nil {
+	if s.client == nil {
 		pendingText = s.Omni.Text
 		pendingDirect = s.pendingDirectSubmits
+	} else {
+		s.lastClientBase = s.client.Base()
 	}
+	switchedBackend := c != nil && s.lastClientBase != "" && c.Base() != s.lastClientBase
 	if s.cancel != nil {
 		s.cancel()
 	}
 	s.reset()
+	if switchedBackend {
+		s.Recognize.History = nil
+	}
 	s.client = c
 	if c == nil {
 		s.ctx, s.cancel = nil, nil
+		if pendingText != "" {
+			s.SetOmniText(pendingText)
+		}
+		s.pendingDirectSubmits = pendingDirect
 		return
 	}
+	s.lastClientBase = c.Base()
 	if runtime.GOOS == "js" && c.StreamYield == nil {
 		c.StreamYield = browserturn.Yield
 	}
+	s.submittedBeforeSnap = make(map[string]struct{})
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	ctx := s.ctx
+	batcher := s.newSharedSSEBatcher(ctx)
+	s.sseBatch = batcher
 	s.LoadThemes()
 	if pendingText != "" {
 		s.SetOmniText(pendingText)
@@ -420,27 +549,32 @@ func (s *Store) Connect(c *client.Client) {
 		s.submitDirect(req.urls, req.then)
 	}
 	go func() {
-		batcher := newSSEBatcher[decodedFeedMsg](sseCoalesceInterval, func(batch []decodedFeedMsg) {
-			s.postIf(ctx, func() {
-				s.beginNotifyBatch()
-				defer s.endNotifyBatch()
-				for _, dm := range batch {
-					s.applyDecodedMessage(dm)
-				}
-			})
-		})
 		defer batcher.stop()
+		var pendingCursorReset bool
 		c.FollowFeed(ctx, client.FeedHandlers{
+			CursorReset: func() {
+				pendingCursorReset = true
+			},
 			Snapshot: func(l client.DownloadList) {
 				batcher.flush()
-				s.postIf(ctx, func() { s.ApplySnapshot(l) })
+				// Only reset feedCursor and per-job cursors unconditionally
+				// when FollowFeed explicitly confirmed a backend cursor rollback
+				// (database replacement). Same-DB snapshots never roll back
+				// feedCursor or newer per-job state.
+				allowReset := pendingCursorReset
+				pendingCursorReset = false
+				s.postIf(ctx, func() { _ = s.applySnapshot(l, allowReset, true) })
 			},
 			Message: func(m domain.DownloadFeedMessage) {
 				dm := decodedFeedMsg{msg: m}
 				if m.Type == "resource_updated" {
 					dm.rec, dm.hasRec = decodeFeedResource(m)
 				}
-				batcher.push(dm)
+				batcher.push(sseBatchItem{
+					kind: sseBatchFeed,
+					ctx:  ctx,
+					feed: dm,
+				})
 			},
 			State: func(st client.ConnState) {
 				batcher.flush()
@@ -450,8 +584,98 @@ func (s *Store) Connect(c *client.Client) {
 	}()
 }
 
+func (s *Store) newSharedSSEBatcher(connCtx context.Context) *sseBatcher[sseBatchItem] {
+	b := newSSEBatcher[sseBatchItem](sseCoalesceInterval, func(batch []sseBatchItem) {
+		s.postIf(connCtx, func() {
+			s.applySSEBatch(batch)
+		})
+	})
+	if connCtx != nil {
+		context.AfterFunc(connCtx, b.stop)
+	}
+	return b
+}
+
+func (s *Store) applySSEBatch(batch []sseBatchItem) {
+	if len(batch) == 0 {
+		return
+	}
+	s.beginNotifyBatch()
+	defer s.endNotifyBatch()
+
+	// Feed messages act as strict ordering barriers so per-job events never
+	// cross feed upserts, deletes, or resource updates. Within each contiguous
+	// segment of job events, group events by (jobID, ctx, epoch) in first-seen
+	// order so applyDecodedEvents runs finishRecomputeBatch once per job per
+	// 33ms coalesce window while honoring cancellation and dbEpoch fences.
+	type jobBatchKey struct {
+		jobID string
+		ctx   context.Context
+		epoch uint64
+	}
+	type jobGroup struct {
+		key    jobBatchKey
+		events []decodedJobEvent
+	}
+	var groups []jobGroup
+	var groupIdx map[jobBatchKey]int
+
+	flushJobGroups := func() {
+		for i := range groups {
+			g := &groups[i]
+			if g.key.ctx.Err() != nil || s.dbEpoch != g.key.epoch {
+				continue
+			}
+			s.applyDecodedEvents(g.key.jobID, g.events)
+		}
+		clear(groups)
+		groups = groups[:0]
+		if groupIdx != nil {
+			clear(groupIdx)
+		}
+	}
+
+	for i := range batch {
+		it := &batch[i]
+		if it.ctx.Err() != nil {
+			continue
+		}
+		if it.kind == sseBatchFeed {
+			if len(groups) > 0 {
+				flushJobGroups()
+			}
+			s.applyDecodedMessage(it.feed)
+			continue
+		}
+		if s.dbEpoch != it.epoch {
+			continue
+		}
+		key := jobBatchKey{jobID: it.jobID, ctx: it.ctx, epoch: it.epoch}
+		if len(groups) > 0 && groups[len(groups)-1].key == key {
+			groups[len(groups)-1].events = append(groups[len(groups)-1].events, it.event)
+			continue
+		}
+		if groupIdx == nil {
+			groupIdx = make(map[jobBatchKey]int, 8)
+		}
+		if idx, ok := groupIdx[key]; ok {
+			groups[idx].events = append(groups[idx].events, it.event)
+			continue
+		}
+		groupIdx[key] = len(groups)
+		groups = append(groups, jobGroup{key: key, events: []decodedJobEvent{it.event}})
+	}
+	if len(groups) > 0 {
+		flushJobGroups()
+	}
+}
+
 // Close stops all background work.
-func (s *Store) Close() { s.Connect(nil) }
+func (s *Store) Close() {
+	s.pendingDirectSubmits = nil
+	s.Omni.Text = ""
+	s.Connect(nil)
+}
 
 func (s *Store) runObserved(fn func()) {
 	if s.postObserver != nil {
@@ -466,6 +690,17 @@ func (s *Store) runObserved(fn func()) {
 func (s *Store) postIf(ctx context.Context, fn func()) {
 	s.post(func() {
 		if ctx.Err() == nil {
+			s.runObserved(fn)
+		}
+	})
+}
+
+// postEpoch posts fn unless ctx has ended or the backend database epoch has
+// advanced (via reset/Connect or confirmed DB CursorReset), preventing delayed
+// responses from a replaced database from mutating the new database's state.
+func (s *Store) postEpoch(ctx context.Context, epoch uint64, fn func()) {
+	s.post(func() {
+		if ctx.Err() == nil && s.dbEpoch == epoch {
 			s.runObserved(fn)
 		}
 	})
@@ -502,6 +737,14 @@ func (s *Store) setConn(st client.ConnState) {
 	}
 	s.Conn = st
 	s.markDirty(DirtyConn)
+	switch {
+	case st.Phase == client.Live:
+		s.submittedBeforeSnap = nil
+	case st.Phase == client.Offline:
+		s.submittedBeforeSnap = make(map[string]struct{})
+	case st.Phase == client.Connecting && (prev != client.Connecting || st.Err != nil || s.submittedBeforeSnap == nil):
+		s.submittedBeforeSnap = make(map[string]struct{})
+	}
 	if prev != client.Live && st.Phase == client.Live {
 		if s.everLive {
 			s.invalidateControlPlane()
@@ -570,26 +813,31 @@ func (s *Store) follow(j *Job, history bool) {
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
 	s.followers[j.ID], s.histories[j.ID] = cancel, history
-	id, c := j.ID, s.client
+	batcher := s.sseBatch
+	if batcher == nil {
+		batcher = s.newSharedSSEBatcher(s.ctx)
+		s.sseBatch = batcher
+	}
+	id, c, epoch, startedSnapSeq := j.ID, s.client, s.dbEpoch, s.snapshotSeq
 	go func() {
-		batcher := newSSEBatcher[decodedJobEvent](sseCoalesceInterval, func(batch []decodedJobEvent) {
-			s.postIf(ctx, func() {
-				s.applyDecodedEvents(id, batch)
-			})
-		})
 		err := c.FollowJob(ctx, id, client.JobHandlers{
 			FromStart: history,
 			Detail: func(d client.DownloadDetail) {
 				batcher.flush()
-				s.postIf(ctx, func() { s.applyDetail(id, d) })
+				s.postEpoch(ctx, epoch, func() { s.applyDetailFrom(id, d, startedSnapSeq) })
 			},
 			Event: func(e domain.Event) {
-				batcher.push(decodeJobEvent(id, e))
+				batcher.push(sseBatchItem{
+					kind:  sseBatchJob,
+					ctx:   ctx,
+					epoch: epoch,
+					jobID: id,
+					event: decodeJobEvent(id, e),
+				})
 			},
 		})
 		batcher.flush()
-		batcher.stop()
-		s.postIf(ctx, func() {
+		s.postEpoch(ctx, epoch, func() {
 			delete(s.followers, id)
 			delete(s.histories, id)
 			if errors.Is(err, client.ErrJobGone) {
@@ -643,19 +891,19 @@ func (s *Store) Retry(id string) {
 		s.DownloadRecord(domain.ResourceRef{Kind: j.ResourceKind, ID: j.ResourceID}, j.Name())
 		return
 	}
-	c, ctx := s.client, s.ctx
+	c, ctx, epoch, delSeq := s.client, s.ctx, s.dbEpoch, s.deleteSeq
 	if c == nil {
 		return
 	}
 	go func() {
 		a, err := c.Retry(ctx, id)
-		s.postIf(ctx, func() {
+		s.postEpoch(ctx, epoch, func() {
 			switch {
 			case err != nil:
 				s.setNotice(err.Error(), true)
 			case a.Job != nil:
-				s.upsert(*a.Job)
-				if s.DetailID == id {
+				_, accepted := s.acceptJobSince(*a.Job, delSeq)
+				if accepted && s.DetailID == id {
 					s.OpenDetail(a.Job.ID)
 				}
 				s.setNotice(locales.StoreQueuedAgain(), false)
@@ -667,15 +915,15 @@ func (s *Store) Retry(id string) {
 }
 
 func (s *Store) act(id, okText string, call func(*client.Client, context.Context, string) error) {
-	c, ctx := s.client, s.ctx
+	c, ctx, epoch := s.client, s.ctx, s.dbEpoch
 	if c == nil {
 		return
 	}
 	go func() {
 		err := call(c, ctx, id)
-		s.postIf(ctx, func() {
+		s.postEpoch(ctx, epoch, func() {
 			if err != nil {
-				s.setNotice(err.Error(), true)
+				s.setNotice(Reason(err), true)
 			} else {
 				s.setNotice(okText, false)
 			}
@@ -683,7 +931,25 @@ func (s *Store) act(id, okText string, call func(*client.Client, context.Context
 	}()
 }
 
+// ShowNotice displays a toast message to the user.
+func (s *Store) ShowNotice(text string, isErr bool) {
+	s.setNotice(text, isErr)
+}
+
 func (s *Store) setNotice(text string, isErr bool) {
-	s.Notice = Notice{Text: text, Error: isErr, At: s.now()}
+	kind := NoticeOK
+	if isErr {
+		kind = NoticeError
+	}
+	s.setNoticeKind(text, kind)
+}
+
+func (s *Store) setNoticeKind(text string, kind NoticeKind) {
+	s.Notice = Notice{Text: text, Error: kind == NoticeError, Kind: kind, At: s.now()}
+	s.markDirty(DirtyNotice)
+}
+
+func (s *Store) setNoticeErr(text string, errKind ErrorKind) {
+	s.Notice = Notice{Text: text, Error: true, Kind: NoticeError, ErrKind: errKind, At: s.now()}
 	s.markDirty(DirtyNotice)
 }

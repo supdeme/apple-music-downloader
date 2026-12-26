@@ -2,6 +2,8 @@ package hooks
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -192,6 +194,7 @@ type Listing struct {
 	ActiveRuns []domain.ActiveRun `json:"active_runs,omitempty"`
 	Enabled    bool               `json:"enabled"`
 	Entries    []ListedEntry      `json:"entries"`
+	Warnings   []ExecWarning      `json:"warnings,omitempty"`
 }
 
 // ListedEntry is one entry of Listing. A webhook's address shows only as
@@ -213,6 +216,7 @@ type ListedEntry struct {
 	Origin          string   `json:"origin,omitempty"`
 	HeaderNames     []string `json:"header_names,omitempty"`
 	MaxAttempts     int      `json:"max_attempts,omitempty"`
+	Revision        string   `json:"revision,omitempty"`
 }
 
 // List returns configured entries in file order. Nil-safe for deployments
@@ -268,7 +272,35 @@ func listedEntry(entry Entry) ListedEntry {
 		out.HeaderNames = append(out.HeaderNames, name)
 	}
 	sort.Strings(out.HeaderNames)
+	out.Revision = EntryRevision(entry)
 	return out
+}
+
+// EntryRevision computes a deterministic SHA-256 hex digest over every stored
+// field of a webhook Entry (including URL, Headers, Body, and Secret). It never
+// discloses credentials while letting clients enforce atomic optimistic
+// concurrency via HTTP If-Match.
+func EntryRevision(entry Entry) string {
+	if entry.Type != typeWebhook {
+		return ""
+	}
+	cp := entry
+	cp.Events = slices.Clone(entry.Events)
+	cp.JobTypes = slices.Clone(entry.JobTypes)
+	if cp.Method == "" {
+		cp.Method = http.MethodPost
+	}
+	if cp.MaxAttempts < 1 {
+		cp.MaxAttempts = 1
+	}
+	enabled := entry.IsEnabled()
+	cp.Enabled = &enabled
+	raw, err := json.Marshal(cp)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 // WouldDispatch reports whether any enabled hook entry could match event for
@@ -577,7 +609,7 @@ func (d *Dispatcher) executeBatch(batch *debounceBatch) {
 			return
 		}
 		d.mu.Unlock()
-		d.logger.Warn("debounced hook dropped: hook queue saturated", "hook", batch.entry.Name, "hook_event", batch.sourceEvent, "coalesced_count", batch.coalescedCount)
+		d.logger.Error("debounced hook dropped: hook queue saturated", "hook", SanitizeHookName(batch.entry.Name), "hook_event", batch.sourceEvent, "coalesced_count", batch.coalescedCount)
 		d.wg.Done()
 		return
 	}
@@ -608,8 +640,8 @@ func (d *Dispatcher) recordSaturated(entry Entry, payload Payload, recordJobID s
 		}
 		d.wg.Done()
 	}()
-	logger := d.logger.With("job_id", recordJobID, "hook", entry.Name, "hook_event", payload.Event)
-	logger.Warn("hook not run: execution queue saturated", "type", entry.Type)
+	logger := d.logger.With("job_id", recordJobID, "hook", SanitizeHookName(entry.Name), "hook_event", payload.Event)
+	logger.Error("hook not run: execution queue saturated", "type", entry.Type)
 	d.record(logger, entry, recordJobID, domain.EventHookFailed, "not run: hook queue saturated", mergeExtra(extra, map[string]any{"attempts": 0}))
 }
 
@@ -636,7 +668,7 @@ func (d *Dispatcher) execute(entry Entry, payload Payload, recordJobID string, e
 		}
 		d.wg.Done()
 	}()
-	logger := d.logger.With("job_id", recordJobID, "hook", entry.Name, "hook_event", payload.Event)
+	logger := d.logger.With("job_id", recordJobID, "hook", SanitizeHookName(entry.Name), "hook_event", payload.Event)
 
 	select {
 	case pool.sem <- struct{}{}:
@@ -684,11 +716,27 @@ func (d *Dispatcher) execute(entry Entry, payload Payload, recordJobID string, e
 			return
 		}
 		lastErr = err
-		logger.Warn("hook execution failed", "attempt", attempt, "max_attempts", maxAttempts, "duration_ms", duration.Milliseconds(), "error", err)
-		if attempt < maxAttempts && !d.waitRetry() {
-			lastErr = fmt.Errorf("%w (not retried: the backend is shutting down)", lastErr)
-			break
+		logErr := any(err)
+		if entry.Type == typeExec {
+			// Exec errors may carry raw stderr tails with user flags or secrets;
+			// emit only structured classification in process/diagnostic logs.
+			logErr = ClassifyFailure(err.Error()).FormatDiagnostic()
 		}
+		if attempt < maxAttempts {
+			logger.Warn("hook execution failed", "attempt", attempt, "max_attempts", maxAttempts, "duration_ms", duration.Milliseconds(), "error", logErr)
+			if !d.waitRetry() {
+				lastErr = fmt.Errorf("%w (not retried: the backend is shutting down)", lastErr)
+				if entry.Type == typeExec {
+					logErr = ClassifyFailure(lastErr.Error()).FormatDiagnostic()
+				} else {
+					logErr = lastErr
+				}
+				logger.Error("hook execution failed", "attempt", attempt, "max_attempts", maxAttempts, "duration_ms", duration.Milliseconds(), "error", logErr)
+				break
+			}
+			continue
+		}
+		logger.Error("hook execution failed", "attempt", attempt, "max_attempts", maxAttempts, "duration_ms", duration.Milliseconds(), "error", logErr)
 	}
 	d.record(logger, entry, recordJobID, domain.EventHookFailed, lastErr.Error(), mergeExtra(extra, map[string]any{"attempts": attempt}))
 }

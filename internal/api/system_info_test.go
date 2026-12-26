@@ -28,7 +28,14 @@ func TestSystemInfo(t *testing.T) {
 	cfg.Catalog.DefaultStorefront = "jp"
 	cfg.Download.MaxParallelDownloads = 4
 	cfg.Download.DownloadsDir = t.TempDir()
-	cfg.Download.TempDir = filepath.Join(t.TempDir(), "missing")
+	// Use a regular-file blocker so inspectDisk fails deterministically across
+	// platforms (valid non-existent subdirs under a writable ancestor now
+	// resolve their nearest writable ancestor per R3).
+	badTemp := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(badTemp, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Download.TempDir = filepath.Join(badTemp, "temp")
 	cfg.Server.Listen = "0.0.0.0:19090"
 	cfg.Database.Path = "data/test/amdl.db"
 	cfg.Logging.BufferSize = 321
@@ -124,7 +131,7 @@ func TestSystemInfo(t *testing.T) {
 		t.Errorf("storage paths = %q, %q", downloads.Path, temp.Path)
 	}
 	switch runtime.GOOS {
-	case "linux", "darwin", "freebsd":
+	case "linux", "darwin", "freebsd", "openbsd", "netbsd", "dragonfly", "windows":
 		if downloads.Error != "" || downloads.FreeBytes == nil || downloads.TotalBytes == nil ||
 			*downloads.TotalBytes == 0 || *downloads.FreeBytes > *downloads.TotalBytes {
 			t.Errorf("downloads_dir = %+v, want free <= total, both set", downloads)
@@ -135,7 +142,7 @@ func TestSystemInfo(t *testing.T) {
 		}
 	}
 	if temp.Error == "" || temp.FreeBytes != nil || temp.TotalBytes != nil {
-		t.Errorf("missing temp_dir = %+v, want an error and no byte counts", temp)
+		t.Errorf("uninspectable temp_dir = %+v, want an error and no byte counts", temp)
 	}
 }
 

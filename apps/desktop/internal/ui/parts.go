@@ -477,7 +477,7 @@ func buildSegments(key string, selected *ui.Signal[int], labels, room []func() s
 					return style.Px(groupRow - 6)
 				}),
 				style.Padding(0, 12), style.Radius(radiusFull),
-				style.Align(style.Center), style.Cursor(style.CursorPointer),
+				style.Align(style.Center), stPointerCursor,
 				style.When(func() bool { return isSel() && still() }, style.Background(adaptiveInk.Pill)),
 				style.When(func() bool { return !isSel() }, style.Hover(style.Background(adaptiveInk.Track))),
 			)
@@ -504,7 +504,7 @@ func buildSegments(key string, selected *ui.Signal[int], labels, room []func() s
 				}
 				roomFn := room[idx]
 				ui.Box().Children(func() {
-					ui.Text(roomFn).Style(segmentLabel, style.Invisible(true))
+					ui.Text(roomFn).AccessHidden(true).Style(segmentLabel, style.Invisible(true))
 					ui.Text(labelFn).Style(segmentLabel, style.TextColor(targetInk), style.TextAlign(style.Center), style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0))
 				})
 			})
@@ -581,7 +581,7 @@ func toggle(key string, on *ui.Signal[bool], name string) ui.Element {
 	})
 	sw := ui.SwitchBase(on).Key(key).Label(name).Style(
 		style.Width(switchWidth), style.Height(20), style.Radius(radiusFull),
-		style.Cursor(style.CursorPointer),
+		stPointerCursor,
 	)
 	ui.Effect(func() {
 		_ = phase.Get()
@@ -637,7 +637,7 @@ func styleSelectItem(item ui.Element, label string, checked func() bool) {
 		}),
 		style.Padding(0, 10, 0, 10),
 		style.Radius(radiusControl), style.Align(style.Center),
-		style.Cursor(style.CursorPointer),
+		stPointerCursor,
 		style.Background(func() style.Color {
 			if item.Focused() {
 				return adaptiveInk.Accent

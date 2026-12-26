@@ -78,7 +78,7 @@ func schemaCmd(fs *flag.FlagSet) func(e *env, args []string) error {
 			Usage string `json:"usage"`
 		}
 		var flags []flagInfo
-		fs.VisitAll(func(f *flag.Flag) { flags = append(flags, flagInfo{"--" + f.Name, f.Usage}) })
+		fs.VisitAll(func(f *flag.Flag) { flags = append(flags, flagInfo{flagDisplay(f.Name), f.Usage}) })
 		out := map[string]any{
 			"command": "amdl " + cmd.Command + argSynopsis(cmd.Capability),
 			"summary": cmd.Summary, "safety": cmd.Safety, "args": cmd.Args, "flags": flags,
@@ -119,6 +119,9 @@ func cliSearchCmd(fs *flag.FlagSet) func(e *env, args []string) error {
 	return func(e *env, args []string) error {
 		if len(args) == 0 {
 			return usageErr(`usage: amdl cli search "<what you want to do>"`)
+		}
+		if *limit < 1 {
+			return usageErr("--limit must be at least 1")
 		}
 		type hit struct {
 			Command string `json:"command"`

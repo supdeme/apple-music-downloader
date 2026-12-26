@@ -38,6 +38,11 @@ type FeedHandlers struct {
 	// Snapshot is a fresh copy of the job list, which replaces what the
 	// receiver holds: on start, and whenever resuming the feed is impossible.
 	Snapshot func(DownloadList)
+	// CursorReset, when non-nil, is called immediately before Snapshot only
+	// when FollowFeed confirms the backend's event cursor moved backwards
+	// (e.g. after database replacement), distinguishing a real DB reset from
+	// a same-DB 4xx snapshot retry.
+	CursorReset func()
 	// Message is one change after the latest snapshot.
 	Message func(domain.DownloadFeedMessage)
 	// State reports the connection.
@@ -59,8 +64,11 @@ const SnapshotLimit = 200
 func (c *Client) FollowFeed(ctx context.Context, h FeedHandlers) {
 	retry := c.newRetry()
 	var cursor int64
-	// resumed is set once a stream ran since the snapshot.
-	haveSnapshot, resumed := false, false
+	// resumed is set once a stream ran since the snapshot; consecutiveEmptyEOF
+	// counts back-to-back HTTP 200 SSE closes with zero delivered events.
+	haveSnapshot, hadSnapshot, resumed, cursorReset := false, false, false, false
+	consecutiveEmptyEOF := 0
+	consecutive4xx := 0
 	state := func(s ConnState) {
 		if h.State != nil {
 			h.State(s)
@@ -82,7 +90,18 @@ func (c *Client) FollowFeed(ctx context.Context, h FeedHandlers) {
 				offline(err)
 				continue
 			}
-			haveSnapshot = head.EventCursor >= cursor
+			if head.EventCursor < cursor {
+				haveSnapshot = false
+				cursorReset = true
+				consecutiveEmptyEOF = 0
+			} else if consecutiveEmptyEOF >= 2 && head.EventCursor > cursor {
+				// Only after >= 2 consecutive HTTP-200 0-event EOFs while newer
+				// events landed on the backend (e.g. a proxy stripping SSE)
+				// fall back to a full snapshot; a single transient EOF still
+				// resumes from cursor so out-of-window deletions replay cleanly.
+				haveSnapshot = false
+				consecutiveEmptyEOF = 0
+			}
 		}
 		if !haveSnapshot {
 			list, err := c.Downloads(ctx, ListQuery{Limit: SnapshotLimit})
@@ -93,15 +112,23 @@ func (c *Client) FollowFeed(ctx context.Context, h FeedHandlers) {
 				offline(err)
 				continue
 			}
+			if cursorReset || (hadSnapshot && list.EventCursor < cursor) {
+				if h.CursorReset != nil {
+					h.CursorReset()
+				}
+			}
 			if h.Snapshot != nil {
 				h.Snapshot(list)
 			}
-			cursor, haveSnapshot, resumed = list.EventCursor, true, false
+			cursor, haveSnapshot, hadSnapshot, resumed, cursorReset = list.EventCursor, true, true, false, false
+			consecutiveEmptyEOF = 0
 		}
 		opened := time.Time{}
+		hadEvent := false
 		res, err := c.Stream(ctx, "/api/v1/downloads/events", strconv.FormatInt(cursor, 10),
 			func() {
 				opened = time.Now()
+				consecutive4xx = 0
 				state(ConnState{Phase: Live})
 			},
 			func(ev Event) {
@@ -118,6 +145,7 @@ func (c *Client) FollowFeed(ctx context.Context, h FeedHandlers) {
 				} else {
 					msg.Resource = nil
 				}
+				hadEvent = true
 				if msg.EventID > cursor {
 					cursor = msg.EventID
 				}
@@ -129,10 +157,24 @@ func (c *Client) FollowFeed(ctx context.Context, h FeedHandlers) {
 			return
 		}
 		resumed = true
+		if hadEvent {
+			consecutiveEmptyEOF = 0
+		} else if res.Status == http.StatusOK && !opened.IsZero() {
+			consecutiveEmptyEOF++
+		} else {
+			consecutiveEmptyEOF = 0
+		}
 		switch {
 		case res.Status >= 400 && res.Status < 500:
 			haveSnapshot = false
 			state(ConnState{Phase: Connecting, Err: err})
+			// Only an isolated 400/410 (e.g. expired cursor) retries immediately
+			// after re-snapshotting; 404 or repeated 4xx must back off so a
+			// missing/misconfigured events endpoint cannot spin-loop snapshots.
+			if res.Status == http.StatusNotFound || consecutive4xx > 0 {
+				sleep(ctx, retry.next())
+			}
+			consecutive4xx++
 		case res.Status == 0:
 			offline(err)
 		default:

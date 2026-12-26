@@ -6,6 +6,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"amdl/internal/limits"
@@ -70,6 +75,303 @@ func (e playlistCooldownError) RetryDelay() time.Duration { return e.retryAfter 
 // body stopped arriving for longer than the stall timeout.
 var errTransferStalled = cdnhttp.ErrTransferStalled
 
+// ErrUnsafeMediaURL reports that a manifest, segment, asset, or redirect URL
+// failed scheme, host, private-IP, or redirect safety validation.
+var ErrUnsafeMediaURL = errors.New("media: unsafe media URL")
+
+const (
+	maxMediaRedirects = 5
+)
+
+type unsafeMediaURLError struct {
+	reason string
+}
+
+func (e unsafeMediaURLError) Error() string {
+	return fmt.Sprintf("%s: %s", ErrUnsafeMediaURL, e.reason)
+}
+
+func (e unsafeMediaURLError) Unwrap() error      { return ErrUnsafeMediaURL }
+func (e unsafeMediaURLError) NonRetryable() bool { return true }
+
+type mediaSSRFGuardedTransport interface {
+	SSRFGuarded() bool
+}
+
+type allowLoopbackMediaKey struct{}
+
+func withAllowLoopbackMedia(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, allowLoopbackMediaKey{}, true)
+}
+
+func allowsLoopbackMedia(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	allow, _ := ctx.Value(allowLoopbackMediaKey{}).(bool)
+	return allow
+}
+
+var (
+	defaultGuardedMediaClient = sync.OnceValue(newHTTPClient)
+	mediaIPv4Loopback         = netip.MustParseAddr("127.0.0.1")
+	mediaIPv6Loopback         = netip.MustParseAddr("::1")
+)
+
+func isExplicitLoopbackMediaHost(rawHost string) bool {
+	h := strings.ToLower(strings.TrimSpace(rawHost))
+	if h == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	if err != nil || !addr.IsValid() || addr.Zone() != "" || addr.Is4In6() {
+		return false
+	}
+	return addr == mediaIPv4Loopback || addr == mediaIPv6Loopback
+}
+
+func isValidPublicMediaHostname(host string) bool {
+	if host == "" || len(host) > 253 || !strings.Contains(host, ".") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	tld := labels[len(labels)-1]
+	if strings.HasPrefix(tld, "0x") {
+		return false
+	}
+	allDigits := true
+	for i := 0; i < len(tld); i++ {
+		if tld[i] < '0' || tld[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	return !allDigits
+}
+
+func isAppleMediaRedirectHost(host string) bool {
+	h := canonicalHost(host)
+	if !isValidPublicMediaHostname(h) {
+		return false
+	}
+	for _, suffix := range []string{
+		".apple.com",
+		".cdn-apple.com",
+		".mzstatic.com",
+		".aaplimg.com",
+		".akamaized.net",
+		".akadns.net",
+	} {
+		if len(h) > len(suffix) && strings.HasSuffix(h, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateMediaURLSyntax(rawURL string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || strings.ContainsFunc(trimmed, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
+		return nil, unsafeMediaURLError{reason: "invalid URL syntax"}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, unsafeMediaURLError{reason: "malformed URL"}
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Opaque != "" || u.Host == "" || u.Hostname() == "" {
+		return nil, unsafeMediaURLError{reason: "scheme must be http or https with a host"}
+	}
+	if u.User != nil {
+		return nil, unsafeMediaURLError{reason: "embedded credentials are not allowed"}
+	}
+	if strings.Contains(u.Host, `\`) || strings.HasSuffix(u.Host, ":") {
+		return nil, unsafeMediaURLError{reason: "invalid host or port"}
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return nil, unsafeMediaURLError{reason: "invalid port"}
+		}
+	}
+	return u, nil
+}
+
+func validateAppleMediaURL(rawURL string, allowLoopback bool) (*url.URL, error) {
+	u, err := validateMediaURLSyntax(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	rawHost := u.Hostname()
+	if allowLoopback && isExplicitLoopbackMediaHost(rawHost) {
+		return u, nil
+	}
+	host := canonicalHost(rawHost)
+	if !isAppleMediaRedirectHost(host) {
+		return nil, unsafeMediaURLError{reason: fmt.Sprintf("disallowed host %q", host)}
+	}
+	return u, nil
+}
+
+func effectiveMediaPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+func sameMediaOriginOrUpgrade(prev, next *url.URL) bool {
+	if canonicalHost(prev.Hostname()) != canonicalHost(next.Hostname()) {
+		return false
+	}
+	if effectiveMediaPort(prev) == effectiveMediaPort(next) {
+		return true
+	}
+	return strings.EqualFold(prev.Scheme, "http") && effectiveMediaPort(prev) == "80" &&
+		strings.EqualFold(next.Scheme, "https") && effectiveMediaPort(next) == "443"
+}
+
+func isStandardMediaPort(u *url.URL) bool {
+	p := u.Port()
+	return p == "" || p == "80" || p == "443"
+}
+
+func checkMediaRedirect(requireAppleHost bool) func(req *http.Request, via []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= maxMediaRedirects {
+			return unsafeMediaURLError{reason: "too many redirects"}
+		}
+		if req == nil || req.URL == nil {
+			return unsafeMediaURLError{reason: "missing redirect URL"}
+		}
+		allowLoopback := allowsLoopbackMedia(req.Context())
+		if requireAppleHost {
+			if _, err := validateAppleMediaURL(req.URL.String(), allowLoopback); err != nil {
+				return err
+			}
+		} else {
+			if _, err := validateMediaURLSyntax(req.URL.String()); err != nil {
+				return err
+			}
+		}
+		if len(via) == 0 || via[len(via)-1] == nil || via[len(via)-1].URL == nil {
+			return nil
+		}
+		prev := via[len(via)-1].URL
+		if strings.EqualFold(prev.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+			return unsafeMediaURLError{reason: "HTTPS to HTTP redirect downgrade blocked"}
+		}
+		if !sameMediaOriginOrUpgrade(prev, req.URL) {
+			if !isAppleMediaRedirectHost(prev.Hostname()) || !isAppleMediaRedirectHost(req.URL.Hostname()) || !isStandardMediaPort(req.URL) {
+				return unsafeMediaURLError{reason: fmt.Sprintf("cross-host redirect from %s to %s blocked", prev.Host, req.URL.Host)}
+			}
+			if _, err := validateAppleMediaURL(req.URL.String(), false); err != nil {
+				return err
+			}
+		}
+		if canonicalHost(prev.Hostname()) != canonicalHost(req.URL.Hostname()) ||
+			effectiveMediaPort(prev) != effectiveMediaPort(req.URL) ||
+			!strings.EqualFold(prev.Scheme, req.URL.Scheme) {
+			for _, h := range []string{
+				"Authorization",
+				"Cookie",
+				"Proxy-Authorization",
+				"Media-User-Token",
+				"X-Apple-Music-User-Token",
+				"Referer",
+			} {
+				req.Header.Del(h)
+			}
+		}
+		return nil
+	}
+}
+
+func isGuardedMediaClient(client *http.Client) bool {
+	if client == nil || client == http.DefaultClient {
+		return true
+	}
+	if client.Transport == nil {
+		return false
+	}
+	if g, ok := client.Transport.(mediaSSRFGuardedTransport); ok && g.SSRFGuarded() {
+		return true
+	}
+	switch client.Transport.(type) {
+	case *mediaTransport, *cdnhttp.EdgeTransport, *cdnhttp.ProxyTransport:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateMediaURLForClientWithLoopback(rawURL string, client *http.Client, allowLoopback bool) error {
+	if isGuardedMediaClient(client) {
+		_, err := validateAppleMediaURL(rawURL, allowLoopback)
+		return err
+	}
+	_, err := validateMediaURLSyntax(rawURL)
+	return err
+}
+
+func guardMediaClient(client *http.Client) (*http.Client, bool) {
+	if client == nil || client == http.DefaultClient {
+		return defaultGuardedMediaClient(), true
+	}
+	requireAppleHost := isGuardedMediaClient(client)
+	check := checkMediaRedirect(requireAppleHost)
+	orig := client.CheckRedirect
+	cp := *client
+	if orig == nil {
+		cp.CheckRedirect = check
+	} else {
+		cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if err := check(req, via); err != nil {
+				return err
+			}
+			return orig(req, via)
+		}
+	}
+	return &cp, requireAppleHost
+}
+
+func precheckMediaRequestURL(ctx context.Context, uri string, requireAppleHost bool) (string, error) {
+	var (
+		parsed *url.URL
+		err    error
+	)
+	if requireAppleHost {
+		parsed, err = validateAppleMediaURL(uri, allowsLoopbackMedia(ctx))
+	} else {
+		parsed, err = validateMediaURLSyntax(uri)
+	}
+	if err != nil {
+		return "", err
+	}
+	return parsed.String(), nil
+}
+
+func newGuardedMediaTransport(maxParallel int, cdnIP func() string) *mediaTransport {
+	return newMediaTransport(maxParallel, cdnIP)
+}
+
 // newHTTPClient returns the client for Apple's media CDN with default pool sizing.
 func newHTTPClient() *http.Client {
 	return newHTTPClientFor(16, nil)
@@ -84,7 +386,10 @@ func newHTTPClient() *http.Client {
 // stalled body by mediaStallTimeout, and playlist requests by
 // playlistRequestTimeout (see downloadText).
 func newHTTPClientFor(maxParallel int, cdnIP func() string) *http.Client {
-	return &http.Client{Transport: newMediaTransport(maxParallel, cdnIP)}
+	return &http.Client{
+		Transport:     newGuardedMediaTransport(maxParallel, cdnIP),
+		CheckRedirect: checkMediaRedirect(true),
+	}
 }
 
 func drainResponseBody(body io.Reader) {
@@ -101,12 +406,17 @@ func drainResponseBody(body io.Reader) {
 // reused keep-alive connection) are retried once so mediaTransport can dial a
 // fresh connection or rotate to another healthy edge IP.
 func downloadText(ctx context.Context, client *http.Client, uri string, gates ...*limits.RequestGate) (string, error) {
-	bounded := *client
+	safeClient, requireAppleHost := guardMediaClient(client)
+	cleanURI, err := precheckMediaRequestURL(ctx, uri, requireAppleHost)
+	if err != nil {
+		return "", err
+	}
+	bounded := *safeClient
 	if bounded.Timeout <= 0 || bounded.Timeout > playlistRequestTimeout {
 		bounded.Timeout = playlistRequestTimeout
 	}
 	for attempt := range 2 {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cleanURI, nil)
 		if err != nil {
 			return "", err
 		}
@@ -172,16 +482,21 @@ func downloadBytes(ctx context.Context, client *http.Client, uri string, onProgr
 }
 
 func downloadToMemory(ctx context.Context, client *http.Client, uri string, stall time.Duration, onProgress transferProgress) ([]byte, error) {
+	safeClient, requireAppleHost := guardMediaClient(client)
+	cleanURI, err := precheckMediaRequestURL(ctx, uri, requireAppleHost)
+	if err != nil {
+		return nil, err
+	}
 	stallOpt := stall
 	if stallOpt <= 0 {
 		stallOpt = -1
 	}
 	dl := cdnhttp.NewSegmentedDownloader(cdnhttp.SegmentedOptions{
-		Client:       client,
+		Client:       safeClient,
 		PerTrack:     1,
 		StallTimeout: stallOpt,
 	})
-	return dl.DownloadToMemory(ctx, uri, maxInMemoryMediaBytes, cdnhttp.ProgressFunc(onProgress))
+	return dl.DownloadToMemory(ctx, cleanURI, maxInMemoryMediaBytes, cdnhttp.ProgressFunc(onProgress))
 }
 
 // downloadToFile streams uri into a stable checkpoint under dir, delegating
@@ -212,11 +527,15 @@ func downloadToCheckpointWithOverlap(ctx context.Context, client *http.Client, u
 }
 
 func downloadToCheckpointWithStats(ctx context.Context, client *http.Client, uri, dir, owner, resumeKey string, stall time.Duration, segments *segmentConfig, onProgress transferProgress, onStreamReady checkpointStreamHook) (string, *liveDecryptSession, cdnhttp.DownloadResult, error) {
+	safeClient, requireAppleHost := guardMediaClient(client)
+	cleanURI, err := precheckMediaRequestURL(ctx, uri, requireAppleHost)
+	if err != nil {
+		return "", nil, cdnhttp.DownloadResult{}, err
+	}
 	path, metadataPath := resumableDownloadPaths(dir, owner, resumeKey)
-	dl := cdnhttp.NewSegmentedDownloader(segments.toSegmentedOptions(client, stall))
+	dl := cdnhttp.NewSegmentedDownloader(segments.toSegmentedOptions(safeClient, stall))
 
 	var res cdnhttp.DownloadResult
-	var err error
 	if segments != nil {
 		if gate := segments.pool.controller(); gate != nil {
 			gate.begin()
@@ -251,7 +570,7 @@ func downloadToCheckpointWithStats(ctx context.Context, client *http.Client, uri
 		}
 	}
 
-	res, err = dl.DownloadToFile(ctx, uri, path, dlOpts)
+	res, err = dl.DownloadToFile(ctx, cleanURI, path, dlOpts)
 	if err != nil {
 		if currentLive != nil {
 			currentLive.abort()

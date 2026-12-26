@@ -40,22 +40,64 @@ func (a *App) syncedLyrics(travel *ui.Animated, detail func() string) {
 	pane := ui.Box().Style(s.Grow(1), s.Basis(0), s.MinHeight(0))
 	size := pane.Size()
 	type page struct {
-		first  *listening.Line
-		loaded bool
-		size   ui.Size
-		scale  float32
+		first   *listening.Line
+		loaded  bool
+		failed  bool
+		failure string
+		errText string
+		size    ui.Size
+		scale   float32
 	}
 	pane.Children(func() {
 		wait := a.lyricWait(c)
 		ui.DynamicOn(func() page {
 			lines := p.Lines.Get()
-			view := page{loaded: lines != nil, size: size.Get(), scale: a.lyricSizeScale()}
+			st := p.status.Get()
+			failed := st.Failure != ""
+			errText := ""
+			if failed {
+				errText = p.artistOrError()
+			}
+			view := page{
+				loaded:  lines != nil,
+				failed:  failed,
+				failure: st.Failure,
+				errText: errText,
+				size:    size.Get(),
+				scale:   a.lyricSizeScale(),
+			}
 			if len(lines) > 0 {
 				view.first = &lines[0]
 			}
 			return view
 		}, func(view page) {
-			if !view.loaded || view.size.Width < 50 || view.size.Height < 50 {
+			if view.size.Width < 50 || view.size.Height < 50 {
+				return
+			}
+			if view.failed && !view.loaded {
+				ui.Column().Key("player-lyrics-failed").Style(
+					s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(12), s.Padding(0, 24),
+				).Children(func() {
+					ui.Icon(icWarn).Style(s.FontSize(30), s.TextColor(s.Hex("#ffd4c8")))
+					ui.Text(view.errText).Style(s.FontSize(15), s.FontWeight(600), s.TextColor(deckWhite.Alpha(.92)), s.TextAlign(s.Center))
+					if view.failure == "account" {
+						btn := ui.ButtonBase().Key("player-lyrics-signin").Label(locales.PlayerVideoPreviewSignIn()).Style(
+							s.Height(34), s.Padding(0, 16), s.Radius(radiusFull),
+							s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
+							s.Background(deckWhite.Alpha(.16)), s.Hover(s.Background(deckWhite.Alpha(.24))),
+							s.BorderWidth(1), s.BorderColor(deckWhite.Alpha(.22)),
+						).OnClick(func() {
+							p.expanded.Set(false)
+							a.GoSettings("account")
+						})
+						btn.Children(func() {
+							ui.Text(locales.PlayerVideoPreviewSignIn()).Style(s.FontSize(13), s.FontWeight(600), s.TextColor(deckWhite))
+						})
+					}
+				})
+				return
+			}
+			if !view.loaded {
 				return
 			}
 			// Let the waiting rows lose their edges before bringing in text.
@@ -195,7 +237,7 @@ func prepareLyricFacesWithBudget(c *ui.Context, lines []listening.Line, font, wi
 				break
 			}
 		}
-		if done == len(lines) {
+		if done == len(lines) && !ready.Peek() {
 			ready.Set(true)
 		}
 	}
@@ -208,6 +250,9 @@ func prepareLyricFacesWithBudget(c *ui.Context, lines []listening.Line, font, wi
 		return done < goal && done < len(lines)
 	})
 	pump.Stop()
+	// Warm mounts shape the first viewport immediately inside Watch's initial
+	// apply (outside owned-write scope), then continue through the pump.
+	firstRun := true
 	ui.Watch(func() int {
 		progress := unit((travel.Get() - start) / (end - start))
 		return max(goal, int(progress*float32(len(lines))))
@@ -215,22 +260,18 @@ func prepareLyricFacesWithBudget(c *ui.Context, lines []listening.Line, font, wi
 		if n > goal {
 			goal = n
 		}
-		if done < goal {
-			step(goal)
-			if done < goal && done < len(lines) {
-				pump.Start()
-			}
+		limit := goal
+		if firstRun && travel.Peek() >= 1 {
+			limit = visHi
 		}
-	})
-	// Warm mounts still shape the first viewport immediately, then continue
-	// through the same frame-budgeted pump for the remaining verses.
-	if travel.Peek() >= 1 {
-		goal = len(lines)
-		step(visHi)
-		if done < goal {
+		firstRun = false
+		if done < limit {
+			step(limit)
+		}
+		if done < goal && done < len(lines) {
 			pump.Start()
 		}
-	}
+	})
 	return faces, ready.Get
 }
 
@@ -241,16 +282,22 @@ func (a *App) lyricPage(c *ui.Context, lines []listening.Line, size ui.Size, sca
 	width := size.Width - 2*padX
 	scroll := ui.NewScrollState()
 	list := ui.ScrollView().FractionalScroll().Key("lyrics").Style(s.Width(s.Fill), s.Height(s.Fill), reveal).TrackScroll(scroll)
-	fadeValues := edgeFade.NewValues()
-	fadeTop, fadeBottom := edgeFade.Uniform("Top"), edgeFade.Uniform("Bottom")
-	ui.Effect(func() {
-		if c.PreparingGPU() {
-			list.Effect(nil)
-			return
-		}
-		fadeValues.Float(fadeTop, size.Height*.16).Float(fadeBottom, size.Height*.21)
-		list.Effect(edgeFade.Effect(shader.Options{Values: fadeValues}))
-	})
+	installFade := func() {
+		values := edgeFade.NewValues()
+		values.Float(edgeFade.Uniform("Top"), size.Height*.16).Float(edgeFade.Uniform("Bottom"), size.Height*.21)
+		list.Effect(edgeFade.Effect(shader.Options{Values: values}))
+	}
+	// PreparingGPU only has a dependency during startup. Once the device
+	// is ready (or on a software host), the effect can be installed directly.
+	if ui.Untrack(c.PreparingGPU) {
+		ui.Watch(c.PreparingGPU, func(waiting, _ bool) {
+			if !waiting {
+				installFade()
+			}
+		})
+	} else {
+		installFade()
+	}
 	clock := lyricClock{p.State.Peek(), c.Now()}
 	initial := lyrics.IndexAt(lines, clock.st.Position)
 	if still {

@@ -6,6 +6,8 @@
 package mcpserver
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"amdl/apps/amdl/internal/jobview"
@@ -174,7 +177,7 @@ func metaTools(reg *registry) []metaToolDef {
 		{
 			tool: &mcp.Tool{
 				Name:        toolCallWrite,
-				Description: "Invoke a non-destructive write AMDL capability (start_download, retry_job, move_job, download_resource, pause_resource, resume_resource, check_library, sync_apple_library, cloud uploads and transfers, update_account). Use search_tools to inspect parameters.",
+				Description: "Invoke a non-destructive write AMDL capability (start_download, retry_job, move_job, download_resource, repair_resource_alac, pause_resource, resume_resource, check_library, sync_apple_library, cloud uploads and transfers, update_account). Use search_tools to inspect parameters.",
 				InputSchema: writeSchema,
 				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: ptr(false), OpenWorldHint: ptr(true)},
 			},
@@ -301,13 +304,7 @@ func (r *registry) callTier(tier capability.Safety) runner {
 }
 
 func effectiveSafety(c capability.Capability) capability.Safety {
-	if c.Safety == capability.Read {
-		return capability.Read
-	}
-	if c.Safety == capability.Destructive || alsoDestructive[c.Tool] {
-		return capability.Destructive
-	}
-	return capability.Write
+	return c.Safety
 }
 
 func callerFor(s capability.Safety) string {
@@ -322,14 +319,150 @@ func callerFor(s capability.Safety) string {
 }
 
 // Run serves the tools over in and out, the process's stdin and stdout, until
-// ctx ends or the client leaves.
+// ctx ends or the client leaves. A line-level pre-filter intercepts malformed
+// JSON (-32700) and invalid JSON-RPC frames (-32600) before the SDK's
+// IOTransport so the session stays alive while preserving full SDK protocol
+// version negotiation and MCP 2025-03-26 JSON-RPC batch support.
 func Run(ctx context.Context, c *client.Client, version string, in io.Reader, out io.Writer) error {
-	return New(c, version).Run(ctx, &mcp.IOTransport{Reader: io.NopCloser(in), Writer: nopWriteCloser{out}})
+	pr, pw := io.Pipe()
+	sw := &syncWriteCloser{w: out}
+	go filterStdioFrames(in, pw, sw, mcp.DefaultMaxLineLength)
+	err := New(c, version).Run(ctx, &mcp.IOTransport{
+		Reader: pr,
+		Writer: sw,
+	})
+	_ = pr.Close()
+	return err
 }
 
-type nopWriteCloser struct{ io.Writer }
+// syncWriteCloser serializes full newline-delimited frames written by the SDK
+// transport and by the malformed-frame error writer, without closing the
+// caller's underlying writer (such as os.Stdout).
+type syncWriteCloser struct {
+	mu sync.Mutex
+	w  io.Writer
+}
 
-func (nopWriteCloser) Close() error { return nil }
+func (s *syncWriteCloser) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
+
+func (s *syncWriteCloser) Close() error { return nil }
+
+func filterStdioFrames(in io.Reader, pw *io.PipeWriter, sw *syncWriteCloser, maxLine int) {
+	defer func() { _ = pw.Close() }()
+	if maxLine <= 0 {
+		maxLine = mcp.DefaultMaxLineLength
+	}
+	br := bufio.NewReader(in)
+	for {
+		line, tooLong, err := readLineBounded(br, maxLine)
+		if tooLong {
+			if werr := writeJSONRPCError(sw, jsonrpc.CodeParseError, "Parse error: frame exceeds maximum line length"); werr != nil {
+				return
+			}
+			if err != nil {
+				return
+			}
+			continue
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			if !json.Valid(trimmed) {
+				if werr := writeJSONRPCError(sw, jsonrpc.CodeParseError, "Parse error"); werr != nil {
+					return
+				}
+			} else if verr := validateJSONRPCFrame(trimmed); verr != nil {
+				if werr := writeJSONRPCError(sw, jsonrpc.CodeInvalidRequest, "Invalid Request: "+verr.Error()); werr != nil {
+					return
+				}
+			} else {
+				frame := make([]byte, len(trimmed)+1)
+				copy(frame, trimmed)
+				frame[len(trimmed)] = '\n'
+				if _, werr := pw.Write(frame); werr != nil {
+					return
+				}
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func validateJSONRPCFrame(trimmed []byte) error {
+	if trimmed[0] == '[' {
+		var batch []json.RawMessage
+		if err := json.Unmarshal(trimmed, &batch); err != nil {
+			return err
+		}
+		if len(batch) == 0 {
+			return errors.New("empty batch")
+		}
+		seenIDs := map[any]bool{}
+		for _, elem := range batch {
+			msg, err := jsonrpc.DecodeMessage(elem)
+			if err != nil {
+				return err
+			}
+			if req, ok := msg.(*jsonrpc.Request); ok && req.ID.IsValid() {
+				rawID := req.ID.Raw()
+				if seenIDs[rawID] {
+					return fmt.Errorf("duplicate batch request id %v", rawID)
+				}
+				seenIDs[rawID] = true
+			}
+		}
+		return nil
+	}
+	_, err := jsonrpc.DecodeMessage(trimmed)
+	return err
+}
+
+func readLineBounded(br *bufio.Reader, maxLine int) (line []byte, tooLong bool, err error) {
+	for {
+		frag, rerr := br.ReadSlice('\n')
+		if !tooLong {
+			if len(line)+len(frag) > maxLine {
+				tooLong = true
+				line = nil
+			} else {
+				line = append(line, frag...)
+			}
+		}
+		if rerr == bufio.ErrBufferFull {
+			continue
+		}
+		return line, tooLong, rerr
+	}
+}
+
+func writeJSONRPCError(w io.Writer, code int64, message string) error {
+	payload, err := json.Marshal(struct {
+		JSONRPC string `json:"jsonrpc"`
+		ID      any    `json:"id"`
+		Error   struct {
+			Code    int64  `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}{
+		JSONRPC: "2.0",
+		ID:      nil,
+		Error: struct {
+			Code    int64  `json:"code"`
+			Message string `json:"message"`
+		}{Code: code, Message: message},
+	})
+	if err != nil {
+		return err
+	}
+	payload = append(payload, '\n')
+	_, err = w.Write(payload)
+	return err
+}
 
 type runner func(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (any, error)
 
@@ -516,9 +649,9 @@ func tool(c capability.Capability) *mcp.Tool {
 	return t
 }
 
-// openWorld are the tools that contact Apple's external services rather than
-// only the amdl server's own state.
-var openWorld = map[string]bool{"search_catalog": true, "list_artist_albums": true, "get_album": true, "get_playlist": true, "lookup_link": true, "probe_quality": true, "sync_apple_library": true, "list_cloud_library_tracks": true, "edit_cloud_library_tracks": true, "delete_cloud_library_tracks": true, "create_cloud_library_upload": true, "preview_cloud_library_transfer": true, "create_cloud_library_transfer": true, "retry_cloud_library_job": true}
+// openWorld are the tools that contact Apple's external services or a
+// configured remote repair endpoint rather than only the amdl server's own state.
+var openWorld = map[string]bool{"search_catalog": true, "list_artist_albums": true, "get_album": true, "get_playlist": true, "lookup_link": true, "probe_quality": true, "repair_resource_alac": true, "sync_apple_library": true, "list_cloud_library_tracks": true, "edit_cloud_library_tracks": true, "delete_cloud_library_tracks": true, "create_cloud_library_upload": true, "preview_cloud_library_transfer": true, "create_cloud_library_transfer": true, "retry_cloud_library_job": true}
 
 // idempotent are the changing tools that a repeat leaves as the first call did.
 var idempotent = map[string]bool{
@@ -529,12 +662,6 @@ var idempotent = map[string]bool{
 	"reorder_rules": true, "delete_rule": true,
 	"cancel_migration": true, "dismiss_migration": true,
 }
-
-// alsoDestructive are changing tools marked destructive although their CLI
-// command needs no --yes: set_config replaces settings, cancel_job throws
-// away a job's unfinished work, and run_migration rewrites or converts audio
-// files on disk, so a client should confirm them.
-var alsoDestructive = map[string]bool{"set_config": true, "cancel_job": true, "run_migration": true}
 
 func ptr[T any](v T) *T { return &v }
 
@@ -661,6 +788,7 @@ var customSchemas = map[string]map[string]any{
 		"max_sample_rate":     map[string]any{"type": "integer", "description": "Highest ALAC sample rate in Hz."},
 		"max_bit_depth":       map[string]any{"type": "integer", "description": "Highest ALAC bit depth."},
 		"music_video_quality": withDescription(map[string]any{"type": "string", "enum": []string{"2160p", "1080p", "720p", "480p", "sd"}}, "Maximum music video resolution tier (2160p, 1080p, 720p, 480p, sd); omit for the server's setting."),
+		"resolve_timeout_s":   map[string]any{"type": "integer", "minimum": 0, "maximum": 60, "description": "Seconds to wait (shared across the batch) for pending links needing catalog resolution so job_id/job_ids are returned directly; default 15, pass 0 to return pending_id immediately and follow up with get_library_pending."},
 	}, "urls"),
 	"delete_job": obj(map[string]any{
 		"job_id": withDescription(str, "The finished job to delete; a record's run deletes its record."),
@@ -692,6 +820,15 @@ var customSchemas = map[string]map[string]any{
 
 // progressEvery is the least time between two progress notifications.
 var progressEvery = time.Second
+
+// pendingPollInterval bounds how frequently start_download polls pending_adds
+// while resolving a single-song link.
+var pendingPollInterval = jobview.DefaultPendingPoll
+
+const (
+	defaultResolveTimeoutS = 15
+	maxResolveTimeoutS     = 60
+)
 
 // maxWait bounds one wait_for_job call, so a client that drops the request
 // stream loses at most this much and simply calls again.
@@ -846,9 +983,16 @@ func (h handlers) startDownload(ctx context.Context, _ *mcp.CallToolRequest, arg
 	}
 	if include, _ := args["include"].(string); include != "" {
 		if !domain.ValidArtistInclude(include) {
-			return nil, fmt.Errorf("include must be all, albums, singles, live, compilations, appears_on, music_videos or raw")
+			return nil, argError{"include must be all, albums, singles, live, compilations, appears_on, music_videos or raw"}
 		}
 		body["include"] = include
+	}
+	resolveTimeoutS := defaultResolveTimeoutS
+	if _, has := args["resolve_timeout_s"]; has {
+		resolveTimeoutS = intArg(args, "resolve_timeout_s", defaultResolveTimeoutS)
+		if resolveTimeoutS < 0 || resolveTimeoutS > maxResolveTimeoutS {
+			return nil, argError{fmt.Sprintf("resolve_timeout_s must be between 0 and %d", maxResolveTimeoutS)}
+		}
 	}
 	raw, err := h.c.Call(ctx, http.MethodPost, "/api/v1/downloads", nil, body)
 	var batch domain.BatchSubmitResponse
@@ -864,11 +1008,13 @@ func (h handlers) startDownload(ctx context.Context, _ *mcp.CallToolRequest, arg
 		URL string `json:"url"`
 		// Status is accepted, pending (the records appear once the link is
 		// read) or already_downloaded.
-		Status   string              `json:"status"`
-		JobID    string              `json:"job_id,omitempty"`
-		Resource *domain.ResourceRef `json:"resource,omitempty"`
+		Status    string              `json:"status"`
+		JobID     string              `json:"job_id,omitempty"`
+		JobIDs    []string            `json:"job_ids,omitempty"`
+		PendingID int64               `json:"pending_id,omitempty"`
+		Resource  *domain.ResourceRef `json:"resource,omitempty"`
 		// Hint is set when codec_priority was given and the link was
-		// already downloaded: the codec changed nothing.
+		// already downloaded, or when a pending add is still resolving.
 		Hint string `json:"hint,omitempty"`
 	}
 	type rejected struct {
@@ -882,14 +1028,79 @@ func (h handlers) startDownload(ctx context.Context, _ *mcp.CallToolRequest, arg
 		Accepted []accepted `json:"accepted"`
 		Rejected []rejected `json:"rejected"`
 	}{Accepted: []accepted{}, Rejected: []rejected{}}
+
+	// Wait across all pending links under ONE shared deadline so multiple
+	// pending URLs never multiply resolve_timeout_s and backend errors (such
+	// as HTTP 500) are surfaced rather than disguised as "still resolving".
+	pendingOutcomes := map[int64]jobview.PendingOutcome{}
+	if resolveTimeoutS > 0 {
+		var tracks []jobview.PendingTrack
+		seenPending := map[int64]bool{}
+		for _, r := range batch.Results {
+			if r.Status == domain.SubmitPending && r.PendingID > 0 && !seenPending[r.PendingID] {
+				seenPending[r.PendingID] = true
+				tracks = append(tracks, jobview.PendingTrack{URL: r.URL, PendingID: r.PendingID})
+			}
+		}
+		if len(tracks) > 0 {
+			outcomes, perr := jobview.WaitPendingBatch(ctx, h.c, tracks, time.Duration(resolveTimeoutS)*time.Second, pendingPollInterval)
+			if perr != nil {
+				return nil, perr
+			}
+			for _, o := range outcomes {
+				pendingOutcomes[o.PendingID] = o
+			}
+		}
+	}
+
+	codecOrder := stringsArg(args, "codec_priority")
 	for _, r := range batch.Results {
 		if r.Taken() {
-			a := accepted{URL: r.URL, Status: string(r.Status), Resource: r.Resource}
+			a := accepted{URL: r.URL, Status: string(r.Status), PendingID: r.PendingID, Resource: r.Resource}
 			if r.Job != nil {
 				a.JobID = r.Job.ID
 			}
-			if order := stringsArg(args, "codec_priority"); len(order) > 0 && r.Status == domain.SubmitAlreadyDownloaded && r.Resource != nil {
-				a.Hint = fmt.Sprintf("already downloaded, so codec_priority changed nothing; download_resource with kind %ss, id %s and codec %s adds that quality as another file", r.Resource.Kind, r.Resource.ID, order[0])
+			if r.Status == domain.SubmitPending && r.PendingID > 0 {
+				if outcome, waited := pendingOutcomes[r.PendingID]; waited {
+					switch {
+					case outcome.Failed:
+						out.Rejected = append(out.Rejected, rejected{
+							URL: r.URL, Status: "failed", Code: "pending_resolve_failed", Message: outcome.Error,
+						})
+						continue
+					case outcome.Removed:
+						out.Rejected = append(out.Rejected, rejected{
+							URL: r.URL, Status: "removed", Code: "pending_removed", Message: outcome.Error,
+						})
+						continue
+					case outcome.Status == domain.PendingStatusJobCreated && len(outcome.JobIDs) > 0:
+						a.Status = string(domain.SubmitAccepted)
+						a.JobID = outcome.JobIDs[0]
+						if len(outcome.JobIDs) > 1 {
+							a.JobIDs = outcome.JobIDs
+						}
+						a.Resource = outcome.Resource
+					case outcome.Status == domain.PendingStatusCompleted:
+						if outcome.AlreadyDownloaded {
+							a.Status = string(domain.SubmitAlreadyDownloaded)
+						} else {
+							a.Status = string(domain.SubmitAccepted)
+						}
+						a.Resource = outcome.Resource
+					default:
+						statusWord := string(outcome.Status)
+						if statusWord == "" {
+							statusWord = string(domain.PendingStatusResolving)
+						}
+						a.Resource = outcome.Resource
+						a.Hint = fmt.Sprintf("still %s (pending_id %d); call get_library_pending with pending_id %d to check progress and retrieve job_ids", statusWord, r.PendingID, r.PendingID)
+					}
+				} else {
+					a.Hint = fmt.Sprintf("queued as pending_id %d for catalog resolution; call get_library_pending with pending_id %d to check progress and retrieve job_ids", r.PendingID, r.PendingID)
+				}
+			}
+			if len(codecOrder) > 0 && a.Status == string(domain.SubmitAlreadyDownloaded) && a.Resource != nil {
+				a.Hint = fmt.Sprintf("already downloaded, so codec_priority changed nothing; download_resource with kind %ss, id %s and codec %s adds that quality as another file", a.Resource.Kind, a.Resource.ID, codecOrder[0])
 			}
 			out.Accepted = append(out.Accepted, a)
 			continue
@@ -906,11 +1117,23 @@ func (h handlers) startDownload(ctx context.Context, _ *mcp.CallToolRequest, arg
 		details, _ := json.Marshal(map[string]any{"rejected": out.Rejected}) // strings only
 		return nil, &client.APIError{Status: refused.Status, Code: refused.Code, Message: "no URL was accepted; see details.rejected", Details: details}
 	}
+	if len(out.Accepted) == 0 && len(out.Rejected) > 0 && !batch.AllDuplicates() {
+		details, _ := json.Marshal(map[string]any{"rejected": out.Rejected})
+		return nil, &client.APIError{Status: http.StatusUnprocessableEntity, Code: "no_urls_accepted", Message: "no URL was accepted; see details.rejected", Details: details}
+	}
 	return out, nil
 }
 
 func (h handlers) listJobs(ctx context.Context, _ *mcp.CallToolRequest, args map[string]any) (any, error) {
-	q := client.ListQuery{Limit: intArg(args, "limit", 50), Offset: intArg(args, "offset", 0),
+	limit := intArg(args, "limit", 50)
+	if _, has := args["limit"]; has && (limit < 1 || limit > 200) {
+		return nil, argError{"limit must be between 1 and 200"}
+	}
+	offset := intArg(args, "offset", 0)
+	if _, has := args["offset"]; has && offset < 0 {
+		return nil, argError{"offset must be at least 0"}
+	}
+	q := client.ListQuery{Limit: limit, Offset: offset,
 		Types: stringsArg(args, "type")}
 	for _, s := range stringsArg(args, "status") {
 		q.Status = append(q.Status, domain.JobStatus(s))
@@ -946,11 +1169,19 @@ func (h handlers) getJob(ctx context.Context, _ *mcp.CallToolRequest, args map[s
 	if err != nil {
 		return nil, err
 	}
+	var detail string
+	if rawDetail, exists := args["detail"]; exists && rawDetail != nil {
+		s, ok := rawDetail.(string)
+		if !ok || (s != "summary" && s != "full") {
+			return nil, argError{"detail must be summary or full"}
+		}
+		detail = s
+	}
 	d, err := h.c.Download(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	if args["detail"] == "full" {
+	if detail == "full" {
 		return d, nil
 	}
 	return jobview.Summary(d), nil
@@ -1073,12 +1304,15 @@ func (h handlers) getStatus(ctx context.Context, _ *mcp.CallToolRequest, _ map[s
 }
 
 func redactMCPConfig(cfg map[string]any) {
-	wrapper, ok := cfg["wrapper"].(map[string]any)
-	if !ok {
-		return
+	if wrapper, ok := cfg["wrapper"].(map[string]any); ok {
+		if tok, ok := wrapper["token"].(string); ok && tok != "" {
+			wrapper["token"] = "..."
+		}
 	}
-	if tok, ok := wrapper["token"].(string); ok && tok != "" {
-		wrapper["token"] = "..."
+	if download, ok := cfg["download"].(map[string]any); ok {
+		if tok, ok := download["alac_repair_remote_token"].(string); ok && tok != "" {
+			download["alac_repair_remote_token"] = "..."
+		}
 	}
 }
 
@@ -1129,6 +1363,12 @@ func (h handlers) setConfig(ctx context.Context, _ *mcp.CallToolRequest, args ma
 	}
 	patch := map[string]any{}
 	for key, v := range changes {
+		// Never forward masked secret placeholders ("...") returned by get_config
+		// back to PUT /api/v1/config so round-tripping config edits cannot
+		// overwrite real saved credentials.
+		if (key == "wrapper.token" || key == "download.alac_repair_remote_token") && v == "..." {
+			continue
+		}
 		parts := strings.Split(key, ".")
 		node := patch
 		for _, p := range parts[:len(parts)-1] {

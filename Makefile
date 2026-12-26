@@ -34,8 +34,8 @@ help: ## List the targets
 	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{ printf "  %-13s %s\n", $$1, $$2 }'
 
 build: ## Compile every package, then bin/amdl with the version stamped from git
-	$(GO) build ./...
-	$(GO) build -ldflags "$(LDFLAGS)" -o bin/amdl ./apps/amdl
+	$(GO) build $(GO_BUILD_FLAGS) ./...
+	$(GO) build $(GO_BUILD_FLAGS) -ldflags "$(LDFLAGS)" -o bin/amdl ./apps/amdl
 
 run: ## Run the server with configs/config.yaml
 	$(GO) run -ldflags "$(LDFLAGS)" ./apps/amdl serve
@@ -128,10 +128,10 @@ cover: ## Run the Go tests with coverage across packages and print a summary
 # desktop's concurrent code, store and artwork, is still checked.
 # A list that comes out empty fails, because an empty list would make
 # `go test` run the current directory.
-RACE_SKIP = ^amdl/(apps/desktop/internal/(ui|golden)|tools/repocheck)$$
+RACE_SKIP = ^amdl/(apps/desktop/internal/(ui(/.*)?|golden)|tools/repocheck)$$
 RACE_SHARD ?=
 
-race: ## Run the Go tests under the race detector (set RACE_SHARD=1/2, api:1/2, or other:1/2)
+race: ## Run the Go tests under the race detector (set RACE_SHARD=1/2, api:1/2, or other:1/3)
 	@all_pkgs="$$($(GO) list ./... | grep -Ev '$(RACE_SKIP)')" && test -n "$$all_pkgs" || { echo "race: no packages" >&2; exit 1; }; \
 	spec="$(RACE_SHARD)"; \
 	case "$$spec" in \
@@ -140,7 +140,7 @@ race: ## Run the Go tests under the race detector (set RACE_SHARD=1/2, api:1/2, 
 			$(GO_TEST) -race $$all_pkgs ;; \
 		api:*) \
 			sub="$${spec#api:}"; \
-			regex="$$($(GO) test -list '^Test' amdl/internal/api | grep '^Test' | node .github/scripts/race-packages.mjs --tests "$$sub")" && test -n "$$regex" || { echo "race: shard $$spec selected no tests" >&2; exit 1; }; \
+			regex="$$($(GO) test -race -list '^Test' amdl/internal/api | grep '^Test' | node .github/scripts/race-packages.mjs --tests "$$sub")" && test -n "$$regex" || { echo "race: shard $$spec selected no tests" >&2; exit 1; }; \
 			echo "$(GO_TEST) -race <shard $$spec>"; \
 			$(GO_TEST) -race -run "$$regex" amdl/internal/api ;; \
 		other:*) \
@@ -190,11 +190,11 @@ i18n-check: ## Check desktop i18n catalogs for missing keys and placeholder mism
 # The developer subset omits packaging, the browser build and the vulnerability scan.
 COMMON_CHECKS = vet i18n-check lint
 verify: fmt-check $(COMMON_CHECKS) test node-test lint-workflows lint-shell lint-release-notes ## Run local checks, including GPU tests when available
-	@GO="$(GO)" GO_BUILD_FLAGS="$(GO_BUILD_FLAGS)" node .github/scripts/verify-changed.mjs --gpu-auto
+	@GO="$(GO)" GO_BUILD_FLAGS="$(GO_BUILD_FLAGS)" node .github/scripts/verify-changed.mjs --gpu-auto $(if $(VERIFY_BASE),--base "$(VERIFY_BASE)",)
 
 .PHONY: verify-gpu verify-gpu-publish gpu-diff
 verify-gpu: ## Require hardware GPU motion tests, spatial banding checks, and strict desktop GPU visual diff parity (scoped opt-out: AMDL_GPU_DIFF_ALLOW=<scene-or-tag>)
-	@GO="$(GO)" GO_BUILD_FLAGS="$(GO_BUILD_FLAGS)" node .github/scripts/verify-changed.mjs --gpu
+	@GO="$(GO)" GO_BUILD_FLAGS="$(GO_BUILD_FLAGS)" node .github/scripts/verify-changed.mjs --gpu $(if $(VERIFY_BASE),--base "$(VERIFY_BASE)",)
 
 # Compare local hardware-GPU screenshots, layout bounds, and accessibility trees
 # against BASE (default: origin/main) without checked-in golden PNG maintenance.
@@ -222,8 +222,10 @@ verify-gpu-publish: ## Verify hardware GPU checks (if needed) and publish "GPU V
 	@GO="$(GO)" GO_BUILD_FLAGS="$(GO_BUILD_FLAGS)" STATICCHECK_VERSION="$(STATICCHECK_VERSION)" \
 		node .github/scripts/gpu-visual-gate.mjs --publish $(SHA)
 
-.PHONY: ci-go-checks
-ci-go-checks: fmt-check build $(COMMON_CHECKS) tui-web vuln
+.PHONY: ci-go-build ci-go-lint ci-go-checks
+ci-go-build: fmt-check build vet i18n-check tui-web
+ci-go-lint: lint vuln
+ci-go-checks: ci-go-build ci-go-lint
 ci-checks: ci-go-checks node-test lint-workflows lint-shell lint-release-notes ## Full checks excluding Go test and race
 
 # Change-scoped local gate for ordinary edits: inspects changed files against

@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"fmt"
 	"math"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -120,7 +119,7 @@ func videoTheaterTopBtn(text string, ic *ui.SVG, off bool, rooms ...string) ui.E
 	b := ui.ButtonBase().Disabled(off).Style(
 		s.Height(30), s.Padding(0, 11, 0, 11), s.Gap(6),
 		s.Radius(radiusControl), s.Align(s.Center), s.Justify(s.Center),
-		s.Cursor(s.CursorPointer),
+		stPointerCursor,
 		s.Background(s.RGBA(14, 16, 24, 0.46)),
 		s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.20)),
 		s.Hover(s.Background(s.RGBA(14, 16, 24, 0.70))),
@@ -558,7 +557,9 @@ func (a *App) videoDossierBody(readJob func() *store.Job, copiedPath *ui.Signal[
 			k.reason = cmp.Or(it.Error, k.reason)
 			if it.Finished() && (r == nil || r.TracksMissing == 0) {
 				k.saved = true
-				k.path = it.OutputPath
+				if a.BrowserFiles == nil {
+					k.path = it.OutputPath
+				}
 			}
 		}
 		if j.Status == domain.JobCompleted {
@@ -667,21 +668,21 @@ func (a *App) videoCompletedDossier(c *ui.Context, k videoDossierKey, readJob fu
 		s.BorderWidth(1, 0, 1, 0), s.BorderColor(adaptiveInk.Line),
 	).Children(func() {
 		ui.Column().Style(s.Grow(1), s.Shrink(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+			dir, base := splitDisplayPath(k.path)
 			ui.Row().Style(s.Align(s.Center), s.Gap(7), s.MinWidth(0)).Children(func() {
 				if k.saved {
 					ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(adaptiveInk.OK), s.NoShrink(true))
 					metaText(locales.TrackStateSaved(), 11.5).Style(s.FontWeight(600), s.TextColor(adaptiveInk.OK), s.NoShrink(true))
 				}
 				if k.path != "" {
-					ui.Text(filepath.Base(k.path)).Tooltip(k.path).Style(
+					ui.Text(base).Tooltip(k.path).Style(
 						s.FontSize(13), s.FontWeight(600), s.TextColor(adaptiveInk.Fg),
 						s.SingleLine(true), s.Ellipsis("…"), s.Grow(1), s.Shrink(1), s.MinWidth(0),
 					)
 				}
 			})
 			if k.path != "" {
-				dir := filepath.Dir(k.path)
-				if dir == "." {
+				if dir == "." || dir == "" {
 					dir = k.path
 				}
 				mono(dir, 11.5).Tooltip(k.path).Style(
@@ -689,32 +690,34 @@ func (a *App) videoCompletedDossier(c *ui.Context, k videoDossierKey, readJob fu
 				)
 			}
 		})
-		ui.Row().Style(s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(func() {
-			if k.revealDir != "" {
-				button(buttonPlain, revealLabel(), icFolder).OnClick(func() {
-					if cur := a.Store.Detail(); cur != nil {
-						if d := a.revealDir(cur); d != "" {
-							a.Act.Reveal(d)
+		if k.revealDir != "" || k.path != "" {
+			ui.Row().Style(s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				if k.revealDir != "" {
+					button(buttonPlain, revealLabel(), icFolder).OnClick(func() {
+						if cur := a.Store.Detail(); cur != nil {
+							if d := a.revealDir(cur); d != "" {
+								a.Act.Reveal(d)
+							}
 						}
-					}
-				})
-			}
-			if k.path != "" {
-				p := k.path
-				ui.DynamicOn(copiedPath.Get, func(copied bool) {
-					txt, ic := locales.ActionCopyPath(), icCopy
-					if copied {
-						txt, ic = locales.ActionCopied(), icCheck
-					}
-					btn := buttonRooms(buttonPlain, txt, ic, false, locales.ActionCopyPath(), locales.ActionCopied()).Label(txt).OnClick(func() {
-						triggerCopyPath(p)
 					})
-					if copied {
-						btn.Style(s.BorderColor(adaptiveInk.OK.Alpha(0.45)))
-					}
-				})
-			}
-		})
+				}
+				if k.path != "" {
+					p := k.path
+					ui.DynamicOn(copiedPath.Get, func(copied bool) {
+						txt, ic := locales.ActionCopyPath(), icCopy
+						if copied {
+							txt, ic = locales.ActionCopied(), icCheck
+						}
+						btn := buttonRooms(buttonPlain, txt, ic, false, locales.ActionCopyPath(), locales.ActionCopied()).Label(txt).OnClick(func() {
+							triggerCopyPath(p)
+						})
+						if copied {
+							btn.Style(s.BorderColor(adaptiveInk.OK.Alpha(0.45)))
+						}
+					})
+				}
+			})
+		}
 	})
 }
 
@@ -1035,8 +1038,10 @@ func (a *App) videoFailedDossier(k videoDossierKey, readJob func() *store.Job) {
 }
 
 func (a *App) videoActivityLog(readJob func() *store.Job) {
+	c := ui.Current()
 	expanded := ui.NewSignal(false)
 	items := ui.NewMemoFunc(func() []activityEntry {
+		_ = c.Locale()
 		_ = a.sig.revActivity.Get()
 		j := readJob()
 		if j == nil {
@@ -1049,6 +1054,7 @@ func (a *App) videoActivityLog(readJob func() *store.Job) {
 			if ek == 0 {
 				ek = -int64(n - i)
 			}
+			ev.Text = ev.Format(j)
 			out[i] = activityEntry{key: ek, ev: ev}
 		}
 		return out

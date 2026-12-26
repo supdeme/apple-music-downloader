@@ -17,11 +17,16 @@ func (a *App) upgradeProgressSlot() {
 		return a.Store.Upgrades.HasActive() || (a.Demo && a.DemoScenario != nil)
 	}, func() {
 		ui.Box().Key("upgrade-slot-wrap").Style(
-			style.Padding(0, 0, 8, 0),
+			style.Dynamic(func() style.Attr {
+				if a.sidebarCompact() {
+					return style.Padding(0, 0, 6, 0)
+				}
+				return style.Padding(0, 0, 8, 0)
+			}),
 			a.revealMotion(),
 		).Children(func() {
 			btn := ui.ButtonBase().Key("sidebar-upgrade-slot").Label(locales.SettingsMaintenanceTitle()).Style(
-				style.Width(style.Fill), style.Padding(9, 10), style.Gap(10),
+				style.Width(style.Fill), a.sidebarCardPadding(), style.Gap(10),
 				style.Radius(radiusControl), style.Align(style.Center), style.Justify(style.Start),
 				style.Cursor(style.CursorPointer),
 			)
@@ -43,8 +48,13 @@ func (a *App) upgradeProgressSlot() {
 				ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(2)).Children(func() {
 					ui.Text(func() string {
 						_ = a.sig.revServer.Get()
-						if t := a.sidebarUpgradeTool(); t != nil && t.ID == client.UpgradeToolALACToFLAC {
-							return locales.UpgradeStageALACToFLACLabel()
+						if t := a.sidebarUpgradeTool(); t != nil {
+							if t.ID == client.UpgradeToolALACToFLAC {
+								return locales.UpgradeStageALACToFLACLabel()
+							}
+							if t.ID == client.UpgradeToolALACRepair {
+								return locales.SettingsALACRepairTitle()
+							}
 						}
 						return locales.SettingsMaintenanceTitle()
 					}).Style(style.FontSize(12.5), style.FontWeight(600), style.SingleLine(true), style.Ellipsis("…"))

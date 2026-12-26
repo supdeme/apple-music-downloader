@@ -7,7 +7,7 @@ exec amdl download https://music.apple.com/us/album/salt-static/920004 --wait
 stdout '"id":"demo-0008"'
 stdout '"status":"completed"'
 stdout '"album_progress":\{"total":9,"finished":9,"done":9,"failed":0,"percent":100\}'
-stdout '"output_path":"/volume1/music/library/Nightjar Coast/Salt & Static/01\. [^"]+\.m4a"'
+stdout '"output_path":"(?:[A-Za-z]:\\\\|/)volume1(?:/|\\\\)music(?:/|\\\\)library(?:/|\\\\)Nightjar Coast(?:/|\\\\)Salt & Static(?:/|\\\\)01\. [^"]+\.m4a"'
 
 # The finished job is listed, --fields keeps only the named keys, and
 # jobs wait on it returns at once.
@@ -25,8 +25,10 @@ stderr '"hint":"amdl jobs retry demo-0003"'
 
 # config set echoes only the keys it set; a misspelled key is not found
 # (3) and names the key meant.
-exec amdl config set logging.level=debug
+exits 10 amdl config set logging.level=debug
+stderr '"code":"confirmation_required"'
+exec amdl config set logging.level=debug --yes
 stdout '^\{"config":\{"logging.level":"debug"\},("pending_restart":\[\],)?"persisted":true\}$'
-exits 3 amdl config set simulate.enable=true
+exits 3 amdl config set simulate.enable=true --yes
 stderr '"code":"config_key_not_found"'
 stderr '"did_you_mean":\["simulate.enabled"\]'

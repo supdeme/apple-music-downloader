@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -504,6 +505,10 @@ func (s *Store) ClearRemoteWrapper() {
 	s.saveRemoteWrapper(patch, nil)
 }
 
+// ErrSaveSuperseded is passed to a remote-wrapper save callback when a newer
+// write to wrapper.address supersedes the in-flight request before it returns.
+const ErrSaveSuperseded = "save superseded"
+
 func (s *Store) saveRemoteWrapper(patch map[string]any, done func(string)) {
 	const key = "wrapper.address"
 	cf := &s.Config
@@ -550,6 +555,16 @@ func (s *Store) saveRemoteWrapper(patch map[string]any, done func(string)) {
 		}
 		s.postIf(ctx, func() {
 			if !cf.finishSave(key, seq) {
+				if err == nil {
+					cf.tried = time.Time{}
+					cf.dirty = true
+					cf.invSeq++
+					s.refreshServer()
+					s.WatchServer()
+				}
+				if done != nil {
+					done(ErrSaveSuperseded)
+				}
 				return
 			}
 			s.markDirty(DirtyConfig)
@@ -900,13 +915,16 @@ func (s *Store) ResetLibrarySync(account string) {
 	}()
 }
 
+// LibrarySyncEnabling reports whether an EnableLibrarySync sequence is running.
+func (s *Store) LibrarySyncEnabling() bool { return s.librarySyncEnabling }
+
 // EnableLibrarySync applies the library-sync onboarding confirmation in strict
 // safe order: first clearing anchors for every account in resetAccounts (aborting
 // if any reset fails so no stale anchor can trigger unexpected historical
 // downloads), then applying account LibrarySync switches, and finally enabling
 // library_sync.enabled when enableMaster is true.
 func (s *Store) EnableLibrarySync(enableMaster bool, enableAccounts, disableAccounts, resetAccounts []string) {
-	if s.client == nil {
+	if s.client == nil || s.librarySyncEnabling {
 		return
 	}
 	if len(resetAccounts) == 0 && len(enableAccounts) == 0 && len(disableAccounts) == 0 {
@@ -919,13 +937,27 @@ func (s *Store) EnableLibrarySync(enableMaster bool, enableAccounts, disableAcco
 	resets := append([]string(nil), resetAccounts...)
 	enables := append([]string(nil), enableAccounts...)
 	disables := append([]string(nil), disableAccounts...)
+	s.librarySyncSeq++
+	seq := s.librarySyncSeq
+	s.librarySyncEnabling = true
 	s.accountOps++
 	s.markDirty(DirtyServer)
+	finish := func(updated []client.Account) {
+		if s.librarySyncSeq == seq {
+			s.librarySyncEnabling = false
+		}
+		s.accountOps--
+		if len(updated) > 0 {
+			s.accountsVersion++
+			s.applyUpdatedAccounts(updated)
+		}
+	}
 	go func() {
 		for _, id := range resets {
 			if _, err := c.ResetLibrarySync(ctx, id); err != nil {
 				s.postIf(ctx, func() {
-					s.accountOps--
+					finish(nil)
+					s.markDirty(DirtyServer)
 					s.setNotice(locales.StoreLibrarySyncResetFailed(Reason(err)), true)
 					s.refreshServer()
 				})
@@ -938,8 +970,7 @@ func (s *Store) EnableLibrarySync(enableMaster bool, enableAccounts, disableAcco
 			got, err := c.UpdateAccount(ctx, id, client.AccountPatch{LibrarySync: &on})
 			if err != nil {
 				s.postIf(ctx, func() {
-					s.accountOps--
-					s.applyUpdatedAccounts(updated)
+					finish(updated)
 					s.markDirty(DirtyServer | DirtySearch)
 					s.setNotice(locales.StoreAccountDidNotChange(Reason(err)), true)
 					s.refreshServer()
@@ -952,8 +983,7 @@ func (s *Store) EnableLibrarySync(enableMaster bool, enableAccounts, disableAcco
 			got, err := c.UpdateAccount(ctx, id, client.AccountPatch{LibrarySync: &off})
 			if err != nil {
 				s.postIf(ctx, func() {
-					s.accountOps--
-					s.applyUpdatedAccounts(updated)
+					finish(updated)
 					s.markDirty(DirtyServer | DirtySearch)
 					s.setNotice(locales.StoreAccountDidNotChange(Reason(err)), true)
 					s.refreshServer()
@@ -963,8 +993,7 @@ func (s *Store) EnableLibrarySync(enableMaster bool, enableAccounts, disableAcco
 			updated = append(updated, got)
 		}
 		s.postIf(ctx, func() {
-			s.accountOps--
-			s.applyUpdatedAccounts(updated)
+			finish(updated)
 			s.markDirty(DirtyServer | DirtySearch)
 			if s.Server.Sync != nil && len(resets) > 0 {
 				for i := range s.Server.Sync.Accounts {
@@ -973,10 +1002,19 @@ func (s *Store) EnableLibrarySync(enableMaster bool, enableAccounts, disableAcco
 					}
 				}
 			}
+			masterOn := enableMaster
 			if enableMaster {
 				s.SetConfig("library_sync.enabled", true)
+			} else if v, ok := s.Config.Value("library_sync.enabled").(bool); ok {
+				masterOn = v
+			} else if s.Server.Sync != nil {
+				masterOn = s.Server.Sync.Enabled
 			}
-			s.setNotice(locales.StoreLibrarySyncEnabled(), false)
+			if masterOn {
+				s.setNotice(locales.StoreLibrarySyncEnabled(), false)
+			} else {
+				s.setNotice(locales.SyncGuideAlsoEnableMasterHelp(), false)
+			}
 			s.refreshServer()
 		})
 	}()
@@ -990,14 +1028,166 @@ func (s *Store) applyUpdatedAccounts(updated []client.Account) {
 	}
 }
 
-// Reason is an error in the backend's words: its message, or the error.
-func Reason(err error) string {
-	var apiErr *client.APIError
-	if errors.As(err, &apiErr) && apiErr.Message != "" {
-		return apiErr.Message
+// ErrorKind classifies user-facing backend and transport failures so screens
+// (search, links, status) choose accurate titles instead of blaming Apple Music.
+type ErrorKind int
+
+const (
+	ErrKindUnknown ErrorKind = iota
+	ErrKindUnreachable
+	ErrKindRateLimit
+	ErrKindServer
+	ErrKindTimeout
+	ErrKindNotFound
+	ErrKindAccount
+	ErrKindUpstream
+)
+
+// ClassifyError maps a backend or transport error into an ErrorKind.
+func ClassifyError(err error) ErrorKind {
+	if err == nil {
+		return ErrKindUnknown
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return locales.StoreBackendTimeout()
+		return ErrKindTimeout
 	}
-	return err.Error()
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return ErrKindTimeout
+	}
+	var apiErr *client.APIError
+	if errors.As(err, &apiErr) {
+		lower := strings.ToLower(apiErr.Message)
+		switch {
+		case apiErr.Status == http.StatusTooManyRequests || apiErr.Code == "rate_limited":
+			return ErrKindRateLimit
+		case apiErr.Code == "catalog_not_found":
+			return ErrKindNotFound
+		case apiErr.Code == "upstream_timeout" || apiErr.Status == http.StatusGatewayTimeout:
+			return ErrKindTimeout
+		case strings.Contains(lower, "the apple music engine is not ready"),
+			strings.Contains(lower, "no logged-in account"),
+			strings.Contains(lower, "native apple music engine unavailable"):
+			return ErrKindAccount
+		case apiErr.Status == http.StatusBadGateway || apiErr.Status == http.StatusServiceUnavailable:
+			if strings.Contains(lower, "apple music") || strings.Contains(lower, "catalog") {
+				return ErrKindUpstream
+			}
+			return ErrKindUnreachable
+		case apiErr.Status >= 500:
+			return ErrKindServer
+		}
+		return ErrKindUnknown
+	}
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "context deadline exceeded"),
+		strings.Contains(lower, "client.timeout"),
+		strings.Contains(lower, "i/o timeout"),
+		strings.Contains(lower, "did not answer within"):
+		return ErrKindTimeout
+	case strings.Contains(lower, "connection refused"),
+		strings.Contains(lower, "connectex"),
+		strings.Contains(lower, "no such host"),
+		strings.Contains(lower, "fetch() failed"),
+		strings.Contains(lower, "failed to fetch"),
+		strings.Contains(lower, "typeerror: load failed"),
+		strings.Contains(lower, "network is unreachable"),
+		strings.Contains(lower, "broken pipe"),
+		strings.Contains(lower, "connection reset"),
+		strings.Contains(lower, "unexpected eof"),
+		strings.Contains(lower, "dial tcp"),
+		strings.Contains(lower, "eof"):
+		return ErrKindUnreachable
+	}
+	return ErrKindUnknown
+}
+
+func isFeatureAbsentErr(err error) bool {
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return apiErr.Status == http.StatusNotFound || apiErr.Code == "feature_unavailable"
+}
+
+// Reason turns a backend or transport error into a concise localized message,
+// avoiding raw Go net/http URLs, Wasm fetch() exceptions, and untranslated
+// engine errors.
+func Reason(err error) string {
+	if err == nil {
+		return ""
+	}
+	var apiErr *client.APIError
+	if errors.As(err, &apiErr) {
+		switch {
+		case apiErr.Status == http.StatusTooManyRequests || apiErr.Code == "rate_limited":
+			return locales.ErrRateLimited()
+		case apiErr.Code == "catalog_not_found":
+			if apiErr.Message != "" {
+				if friendly := FriendlyDownloadError(apiErr.Message); friendly != apiErr.Message {
+					return friendly
+				}
+			}
+			return locales.ErrCatalogNotFound()
+		case apiErr.Code == "upstream_timeout" || apiErr.Status == http.StatusGatewayTimeout:
+			return locales.ErrCatalogTimeout()
+		}
+		if apiErr.Message != "" {
+			if apiErr.Status == http.StatusBadGateway || apiErr.Status == http.StatusServiceUnavailable {
+				if isRawHTTPErrorText(apiErr.Message) {
+					return locales.ErrServerUnreachable()
+				}
+			}
+			if apiErr.Status >= 500 && isRawHTTPErrorText(apiErr.Message) {
+				return locales.ErrServerError()
+			}
+			lower := strings.ToLower(apiErr.Message)
+			switch {
+			case strings.Contains(lower, "the apple music engine is not ready"),
+				strings.Contains(lower, "no logged-in account"),
+				strings.Contains(lower, "native apple music engine unavailable"),
+				strings.Contains(lower, "requires a media-user-token"):
+				return locales.DownloadErrNoAccount()
+			case strings.Contains(lower, "the apple music catalog did not answer within"):
+				return locales.ErrCatalogTimeout()
+			}
+			if reCatalogMissing.MatchString(apiErr.Message) {
+				return FriendlyDownloadError(apiErr.Message)
+			}
+			return apiErr.Message
+		}
+		switch apiErr.Status {
+		case http.StatusBadGateway, http.StatusServiceUnavailable:
+			return locales.ErrServerUnreachable()
+		default:
+			if apiErr.Status >= 500 {
+				return locales.ErrServerError()
+			}
+		}
+	}
+	switch ClassifyError(err) {
+	case ErrKindTimeout:
+		return locales.StoreBackendTimeout()
+	case ErrKindUnreachable:
+		return locales.ErrServerUnreachable()
+	case ErrKindRateLimit:
+		return locales.ErrRateLimited()
+	case ErrKindServer:
+		return locales.ErrServerError()
+	}
+	return FriendlyDownloadError(err.Error())
+}
+
+func isRawHTTPErrorText(msg string) bool {
+	lower := strings.ToLower(strings.TrimSpace(msg))
+	if lower == "" {
+		return true
+	}
+	for _, prefix := range []string{"http 5", "http 429", "bad gateway", "service unavailable", "internal server error", "gateway timeout", "<html>", "<!doctype"} {
+		if strings.HasPrefix(lower, prefix) || strings.Contains(lower, "connection refused") {
+			return true
+		}
+	}
+	return false
 }

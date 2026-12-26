@@ -5,12 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	amcore "github.com/SyngUp/amcore-hiro-go"
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
+	"github.com/SyngUp/amcore-hiro-go/cdnhttp"
 	"github.com/SyngUp/amcore-hiro-go/hls"
 	"github.com/SyngUp/amcore-hiro-go/playready"
 	"github.com/SyngUp/amcore-hiro-go/widevine"
@@ -143,7 +148,8 @@ func (s *Store) probeCredentialLive(ctx context.Context, live ProbeProvider, par
 		if strings.TrimSpace(vid.HLSPlaylistURL) == "" {
 			return local
 		}
-		master, err := fetchMasterPlaylist(ctx, live.HTTPClient(), vid.HLSPlaylistURL)
+		fetchCtx := playlistFetchContext(ctx, live)
+		master, err := fetchMasterPlaylist(fetchCtx, live.HTTPClient(), vid.HLSPlaylistURL)
 		if err != nil {
 			if errors.Is(err, errPlaylistGone) {
 				return local
@@ -250,7 +256,7 @@ func pickProbeVariant(variants []hls.VideoVariant, kind Kind, want4K bool) (hls.
 }
 
 func probeVariantLicense(ctx context.Context, live LiveProvider, adamID string, variant hls.VideoVariant, parsed *parsedCredential) verifyOutcome {
-	pl, err := fetchMediaPlaylist(ctx, live.HTTPClient(), variant.URI)
+	pl, err := fetchMediaPlaylist(playlistFetchContext(ctx, live), live.HTTPClient(), variant.URI)
 	if errors.Is(err, errPlaylistGone) {
 		return verifyOutcome{incomplete: true}
 	}
@@ -378,19 +384,385 @@ func fetchMediaPlaylist(ctx context.Context, hc *http.Client, rawURL string) (hl
 	return hls.ParseEncryptedMediaPlaylist(body, rawURL)
 }
 
-var errPlaylistGone = errors.New("playlist unavailable")
+var (
+	errPlaylistGone = errors.New("playlist unavailable")
+
+	// ErrUnsafePlaylistURL reports that a manifest or variant playlist URL
+	// failed scheme, host, private-IP, or redirect safety validation.
+	ErrUnsafePlaylistURL = errors.New("drm: unsafe playlist URL")
+)
+
+const (
+	maxPlaylistRedirects    = 5
+	verifyHTTPTimeout       = 30 * time.Second
+	verifyDialTimeout       = 15 * time.Second
+	verifyTLSHandshakeLimit = 15 * time.Second
+)
+
+type unsafePlaylistURLError struct {
+	reason string
+}
+
+func (e unsafePlaylistURLError) Error() string {
+	return fmt.Sprintf("%s: %s", ErrUnsafePlaylistURL, e.reason)
+}
+
+func (e unsafePlaylistURLError) Unwrap() error      { return ErrUnsafePlaylistURL }
+func (e unsafePlaylistURLError) NonRetryable() bool { return true }
+
+type ssrfGuardedTransport interface {
+	SSRFGuarded() bool
+}
+
+type loopbackURLAllowProvider interface {
+	AllowsLoopbackRemoteURLs() bool
+}
+
+type allowLoopbackPlaylistKey struct{}
+
+func withAllowLoopbackPlaylist(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, allowLoopbackPlaylistKey{}, true)
+}
+
+func allowsLoopbackPlaylist(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	allow, _ := ctx.Value(allowLoopbackPlaylistKey{}).(bool)
+	return allow
+}
+
+func playlistFetchContext(ctx context.Context, live LiveProvider) context.Context {
+	if p, ok := live.(loopbackURLAllowProvider); ok && p.AllowsLoopbackRemoteURLs() {
+		return withAllowLoopbackPlaylist(ctx)
+	}
+	return ctx
+}
+
+var (
+	defaultVerifyHTTPClient = newGuardedVerifyHTTPClient()
+	ipv4LoopbackAddr        = netip.MustParseAddr("127.0.0.1")
+	ipv6LoopbackAddr        = netip.MustParseAddr("::1")
+)
+
+type verifyGuardedTransport struct {
+	base http.RoundTripper
+}
+
+func (t *verifyGuardedTransport) SSRFGuarded() bool { return true }
+
+func (t *verifyGuardedTransport) CloseIdleConnections() {
+	if c, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
+}
+
+func (t *verifyGuardedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, unsafePlaylistURLError{reason: "missing request URL"}
+	}
+	if _, err := validateApplePlaylistURL(req.URL.String(), allowsLoopbackPlaylist(req.Context())); err != nil {
+		return nil, err
+	}
+	return t.base.RoundTrip(req)
+}
+
+// NewGuardedProxyHTTPClient constructs a production *http.Client backed by
+// cdnhttp.ProxyTransport that dynamically follows proxyURL (falling back to
+// http.ProxyFromEnvironment when empty), retains scoped Apple GSA Root CAs,
+// and enforces Apple host allowlist and redirect safety at the URL layer
+// without blocking DNS-resolved Fake-IP, TUN, or local proxy routes at dial time.
+// When baseTransport is non-nil (for example on js/wasm Wisp transports), it is
+// cloned as the underlying proxy transport base.
+func NewGuardedProxyHTTPClient(maxParallel int, proxyURL func() string, baseTransport *http.Transport) *http.Client {
+	if maxParallel <= 0 {
+		maxParallel = 1
+	}
+	pt := cdnhttp.NewProxyTransport(proxyURL, cdnhttp.ProxyOptions{
+		MaxParallel:           maxParallel,
+		DialTimeout:           verifyDialTimeout,
+		TLSHandshakeTimeout:   verifyTLSHandshakeLimit,
+		ResponseHeaderTimeout: verifyHTTPTimeout,
+		BaseTransport:         baseTransport,
+	})
+	return &http.Client{
+		Timeout: verifyHTTPTimeout,
+		Transport: &verifyGuardedTransport{
+			base: pt,
+		},
+		CheckRedirect: checkPlaylistRedirect(true),
+	}
+}
+
+func newGuardedVerifyHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   verifyDialTimeout,
+		KeepAlive: 30 * time.Second,
+	}
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   verifyTLSHandshakeLimit,
+		ResponseHeaderTimeout: verifyHTTPTimeout,
+	}
+	return &http.Client{
+		Timeout:       verifyHTTPTimeout,
+		Transport:     &verifyGuardedTransport{base: tr},
+		CheckRedirect: checkPlaylistRedirect(true),
+	}
+}
+
+func canonicalPlaylistHost(host string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+}
+
+func isExplicitLoopbackPlaylistHost(rawHost string) bool {
+	h := strings.ToLower(strings.TrimSpace(rawHost))
+	if h == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	if err != nil || !addr.IsValid() || addr.Zone() != "" || addr.Is4In6() {
+		return false
+	}
+	return addr == ipv4LoopbackAddr || addr == ipv6LoopbackAddr
+}
+
+func isValidPublicPlaylistHostname(host string) bool {
+	if host == "" || len(host) > 253 || !strings.Contains(host, ".") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	tld := labels[len(labels)-1]
+	if strings.HasPrefix(tld, "0x") {
+		return false
+	}
+	allDigits := true
+	for i := 0; i < len(tld); i++ {
+		if tld[i] < '0' || tld[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	return !allDigits
+}
+
+func isApplePlaylistCDNHost(host string) bool {
+	h := canonicalPlaylistHost(host)
+	if !isValidPublicPlaylistHostname(h) {
+		return false
+	}
+	for _, suffix := range []string{
+		".apple.com",
+		".cdn-apple.com",
+		".mzstatic.com",
+		".aaplimg.com",
+		".akamaized.net",
+		".akadns.net",
+		".icloud.com",
+		".shazam.com",
+	} {
+		if len(h) > len(suffix) && strings.HasSuffix(h, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func validatePlaylistURLSyntax(rawURL string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || strings.ContainsFunc(trimmed, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
+		return nil, unsafePlaylistURLError{reason: "invalid URL syntax"}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, unsafePlaylistURLError{reason: "malformed URL"}
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Opaque != "" || u.Host == "" || u.Hostname() == "" {
+		return nil, unsafePlaylistURLError{reason: "scheme must be http or https with a host"}
+	}
+	if u.User != nil {
+		return nil, unsafePlaylistURLError{reason: "embedded credentials are not allowed"}
+	}
+	if strings.Contains(u.Host, `\`) || strings.HasSuffix(u.Host, ":") {
+		return nil, unsafePlaylistURLError{reason: "invalid host or port"}
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return nil, unsafePlaylistURLError{reason: "invalid port"}
+		}
+	}
+	return u, nil
+}
+
+func validateApplePlaylistURL(rawURL string, allowLoopback bool) (*url.URL, error) {
+	u, err := validatePlaylistURLSyntax(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	rawHost := u.Hostname()
+	if allowLoopback && isExplicitLoopbackPlaylistHost(rawHost) {
+		return u, nil
+	}
+	host := canonicalPlaylistHost(rawHost)
+	if !isApplePlaylistCDNHost(host) {
+		return nil, unsafePlaylistURLError{reason: fmt.Sprintf("disallowed host %q", host)}
+	}
+	return u, nil
+}
+
+func effectivePlaylistPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+func samePlaylistOriginOrUpgrade(prev, next *url.URL) bool {
+	if canonicalPlaylistHost(prev.Hostname()) != canonicalPlaylistHost(next.Hostname()) {
+		return false
+	}
+	if effectivePlaylistPort(prev) == effectivePlaylistPort(next) {
+		return true
+	}
+	return strings.EqualFold(prev.Scheme, "http") && effectivePlaylistPort(prev) == "80" &&
+		strings.EqualFold(next.Scheme, "https") && effectivePlaylistPort(next) == "443"
+}
+
+func isStandardPlaylistPort(u *url.URL) bool {
+	p := u.Port()
+	return p == "" || p == "80" || p == "443"
+}
+
+func stripPlaylistRedirectHeaders(req *http.Request) {
+	for _, h := range []string{
+		"Authorization",
+		"Cookie",
+		"Proxy-Authorization",
+		"Media-User-Token",
+		"X-Apple-Music-User-Token",
+		"Referer",
+	} {
+		req.Header.Del(h)
+	}
+}
+
+func checkPlaylistRedirect(requireAppleHost bool) func(req *http.Request, via []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= maxPlaylistRedirects {
+			return unsafePlaylistURLError{reason: "too many redirects"}
+		}
+		if req == nil || req.URL == nil {
+			return unsafePlaylistURLError{reason: "missing redirect URL"}
+		}
+		allowLoopback := allowsLoopbackPlaylist(req.Context())
+		if requireAppleHost {
+			if _, err := validateApplePlaylistURL(req.URL.String(), allowLoopback); err != nil {
+				return err
+			}
+		} else {
+			if _, err := validatePlaylistURLSyntax(req.URL.String()); err != nil {
+				return err
+			}
+		}
+		if len(via) == 0 || via[len(via)-1] == nil || via[len(via)-1].URL == nil {
+			return nil
+		}
+		prev := via[len(via)-1].URL
+		if strings.EqualFold(prev.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+			return unsafePlaylistURLError{reason: "HTTPS to HTTP redirect downgrade blocked"}
+		}
+		sameOrigin := samePlaylistOriginOrUpgrade(prev, req.URL)
+		if !sameOrigin {
+			if !isApplePlaylistCDNHost(prev.Hostname()) || !isApplePlaylistCDNHost(req.URL.Hostname()) || !isStandardPlaylistPort(req.URL) {
+				return unsafePlaylistURLError{reason: fmt.Sprintf("cross-host redirect from %s to %s blocked", prev.Host, req.URL.Host)}
+			}
+			if _, err := validateApplePlaylistURL(req.URL.String(), false); err != nil {
+				return err
+			}
+		}
+		if canonicalPlaylistHost(prev.Hostname()) != canonicalPlaylistHost(req.URL.Hostname()) ||
+			effectivePlaylistPort(prev) != effectivePlaylistPort(req.URL) ||
+			!strings.EqualFold(prev.Scheme, req.URL.Scheme) {
+			stripPlaylistRedirectHeaders(req)
+		}
+		return nil
+	}
+}
+
+func isGuardedPlaylistClient(hc *http.Client) bool {
+	if hc == nil || hc == http.DefaultClient {
+		return true
+	}
+	if hc.Transport == nil {
+		return false
+	}
+	if g, ok := hc.Transport.(ssrfGuardedTransport); ok && g.SSRFGuarded() {
+		return true
+	}
+	switch hc.Transport.(type) {
+	case *cdnhttp.ProxyTransport, *cdnhttp.EdgeTransport:
+		return true
+	default:
+		return false
+	}
+}
 
 func fetchPlaylistText(ctx context.Context, hc *http.Client, rawURL string) (string, error) {
-	if hc == nil {
-		hc = http.DefaultClient
+	if hc == nil || hc == http.DefaultClient {
+		hc = defaultVerifyHTTPClient
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	requireAppleHost := isGuardedPlaylistClient(hc)
+	var (
+		parsed *url.URL
+		err    error
+	)
+	if requireAppleHost {
+		parsed, err = validateApplePlaylistURL(rawURL, allowsLoopbackPlaylist(ctx))
+	} else {
+		parsed, err = validatePlaylistURLSyntax(rawURL)
+	}
 	if err != nil {
 		return "", err
 	}
-	// Omit browser User-Agent so Apple retains 4K SL3000/L1 variants in the master playlist.
-	resp, err := hc.Do(req)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
+		return "", err
+	}
+	client := *hc
+	if client.CheckRedirect == nil {
+		client.CheckRedirect = checkPlaylistRedirect(requireAppleHost)
+	}
+	// Omit browser User-Agent so Apple retains 4K SL3000/L1 variants in the master playlist.
+	resp, err := client.Do(req)
+	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) && errors.Is(ue.Err, ErrUnsafePlaylistURL) {
+			return "", ue.Err
+		}
 		return "", err
 	}
 	defer resp.Body.Close()

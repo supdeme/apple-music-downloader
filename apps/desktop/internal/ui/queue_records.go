@@ -111,7 +111,8 @@ func (a *App) recordRow(ref domain.ResourceRef, initial *store.Record, compact f
 		return stQueueRow
 	})).Focusable().Label(func() string {
 		_ = a.recordRev(ref)
-		return recordName(*curRecord())
+		_ = a.sig.revQueue.Get()
+		return a.recordDisplayName(curRecord())
 	})
 	a.paintRowHover(row, adaptiveInk.Track.Alpha(0.5), nil)
 	row.OnClick(func() {
@@ -135,10 +136,12 @@ func (a *App) recordRow(ref domain.ResourceRef, initial *store.Record, compact f
 				ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(4)).Children(func() {
 					ui.Text(func() string {
 						_ = a.recordRev(ref)
-						return recordName(*curRecord())
+						_ = a.sig.revQueue.Get()
+						return a.recordDisplayName(curRecord())
 					}).Style(stRowTitle)
 					metaLine := func() string {
 						_ = a.recordRev(ref)
+						_ = a.sig.revQueue.Get()
 						r := curRecord()
 						parts := []string{}
 						if r.By != "" {
@@ -213,13 +216,16 @@ func (a *App) recordRow(ref domain.ResourceRef, initial *store.Record, compact f
 			ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(2)).Children(func() {
 				ui.Text(func() string {
 					_ = a.recordRev(ref)
-					return recordName(*curRecord())
+					_ = a.sig.revQueue.Get()
+					return a.recordDisplayName(curRecord())
 				}).Style(stRowTitle)
 				a.rowSubFn(func() string {
 					_ = a.recordRev(ref)
+					_ = a.sig.revQueue.Get()
 					return a.recordSub(curRecord())
 				}, func() string {
 					_ = a.recordRev(ref)
+					_ = a.sig.revQueue.Get()
 					_ = a.sig.revServer.Get()
 					return a.recordRegion(curRecord())
 				})
@@ -231,6 +237,7 @@ func (a *App) recordRow(ref domain.ResourceRef, initial *store.Record, compact f
 					c := ui.Current()
 					widgets.ShowAlbumBar("bar", func() widgets.AlbumBar {
 						_ = a.recordRev(ref)
+						_ = a.sig.revQueue.Get()
 						r := curRecord()
 						pal := ParsePalette(r.Artwork.Colors.Bg, r.Artwork.Colors.Text1, r.Artwork.Colors.Text2, r.Artwork.Colors.Text3, r.Artwork.Colors.Text4)
 						al := a.countsAlbum(r.TracksDone, 0, r.TracksFailed+r.TracksGivenUp, 0, r.TracksWanted, failedOf(r) && r.TracksWanted == 0)
@@ -248,6 +255,7 @@ func (a *App) recordRow(ref domain.ResourceRef, initial *store.Record, compact f
 					ui.Row().Children(func() {
 						monoFn(func() string {
 							_ = a.recordRev(ref)
+							_ = a.sig.revQueue.Get()
 							r := curRecord()
 							if r.TracksWanted > 0 {
 								return a.texts.rowCount.of(rowCountKey{total: r.TracksWanted, done: r.TracksDone}, func(n rowCountKey) string {
@@ -259,6 +267,7 @@ func (a *App) recordRow(ref domain.ResourceRef, initial *store.Record, compact f
 						ui.Spacer()
 						metaTextFn(func() string {
 							_ = a.recordRev(ref)
+							_ = a.sig.revQueue.Get()
 							r := curRecord()
 							last := s.LastRun(ref)
 							if last != nil {
@@ -268,6 +277,7 @@ func (a *App) recordRow(ref domain.ResourceRef, initial *store.Record, compact f
 							return note
 						}, 11).Style(style.TextColor(func() style.Color {
 							_ = a.recordRev(ref)
+							_ = a.sig.revQueue.Get()
 							r := curRecord()
 							last := s.LastRun(ref)
 							if last != nil {
@@ -283,6 +293,7 @@ func (a *App) recordRow(ref domain.ResourceRef, initial *store.Record, compact f
 				ui.Row().Style(style.Width(pillColumn), style.Align(style.Center)).Children(func() {
 					ui.DynamicOn(func() recordPillKey {
 						_ = a.recordRev(ref)
+						_ = a.sig.revQueue.Get()
 						r := *curRecord()
 						return recordPillKey{
 							active:     r.ActiveJobID != "",
@@ -375,6 +386,24 @@ func (a *App) recordFrom(ref domain.ResourceRef) string {
 // failedOf reports whether r is on the Failed tab (store.Record.Failed).
 func failedOf(r *store.Record) bool { return r.Failed() }
 
+// recordDisplayName returns the row title for a queue record, surfacing the
+// single track's title when a partial album download contains just 1 track
+// whose item metadata has been loaded.
+func (a *App) recordDisplayName(r *store.Record) string {
+	if r == nil {
+		return ""
+	}
+	if r.Ref.Kind == domain.ResourceAlbum && !r.WantedAll && r.TracksWanted == 1 {
+		if last := a.Store.LastRun(r.Ref); last != nil {
+			_ = a.jobRev(last.ID)
+			if track := a.singleTrackTitle(last, r); track != "" {
+				return track
+			}
+		}
+	}
+	return recordName(*r)
+}
+
 // recordSub is a record's second line: its artist or curator and its kind,
 // as a job's row says them.
 func (a *App) recordSub(r *store.Record) string {
@@ -384,6 +413,20 @@ func (a *App) recordSub(r *store.Record) string {
 		typ = "playlist"
 	case domain.ResourceMusicVideo:
 		return videoFacts(r.By, "MV", a.songLength(r.DurationMS))
+	}
+	if r.Ref.Kind == domain.ResourceAlbum && !r.WantedAll && r.TracksWanted == 1 {
+		if last := a.Store.LastRun(r.Ref); last != nil {
+			_ = a.jobRev(last.ID)
+			if track := a.singleTrackTitle(last, r); track != "" {
+				alb := recordName(*r)
+				if alb != "" && !strings.EqualFold(alb, track) {
+					if r.By != "" {
+						return r.By + " · " + alb
+					}
+					return alb
+				}
+			}
+		}
 	}
 	return a.texts.rowSub.of(rowSubKey{by: r.By, typ: typ, title: r.Name}, func(k rowSubKey) string {
 		return rowSubtitle(&store.Job{Job: domain.Job{ArtistName: k.by, Type: k.typ, Title: k.title, Status: domain.JobQueued}})
@@ -520,9 +563,16 @@ func recordHit(r store.Record) client.SearchHit {
 		DurationMS: r.DurationMS, TrackCount: r.TrackCount(), Resource: r.Mark()}
 }
 
-// showDetails opens what shows a row: an album or playlist record's page,
-// else a station's run. from names the cover the page flies from.
+// showDetails opens what shows a row: a live run opens its own run page
+// (matching clicking an active jobRow), a settled album or playlist record
+// opens its page, else a music-video or station run. from names the cover the
+// page flies from.
 func (a *App) showDetails(r *store.Record, j *store.Job, from string) {
+	if j != nil && !j.Status.IsTerminal() {
+		a.openingFrom(from)
+		a.OpenJob(j.ID)
+		return
+	}
 	if r != nil && (r.Ref.Kind == domain.ResourceAlbum || r.Ref.Kind == domain.ResourcePlaylist) {
 		hit := recordHit(*r)
 		if hit.URL == "" {
@@ -582,16 +632,17 @@ func (a *App) rowRecord(j *store.Job) *store.Record {
 // its run j when one is under way, or a station's run j.
 func (a *App) rowMenu(m *ui.Menu, r *store.Record, j *store.Job) {
 	s := a.Store
+	from := ""
+	switch {
+	case j != nil:
+		from = "row:" + j.ID
+	case r != nil:
+		from = a.recordFrom(r.Ref)
+	}
 	if r != nil && j == nil {
 		j = s.LiveRun(r)
 	}
 	live := j != nil && !j.Status.IsTerminal()
-	from := ""
-	if r != nil {
-		from = a.recordFrom(r.Ref)
-	} else if j != nil {
-		from = "row:" + j.ID
-	}
 	if r != nil || j != nil {
 		m.Item(locales.RecordMenuShowDetails()).OnClick(func() {
 			a.showDetails(r, j, from)
@@ -619,6 +670,7 @@ func (a *App) rowMenu(m *ui.Menu, r *store.Record, j *store.Job) {
 	if r != nil {
 		name = recordName(*r)
 	}
+	paused := r != nil && r.Paused && r.State != domain.RecordComplete
 	switch {
 	case live && r != nil:
 		m.Item(locales.ActionPause()).OnClick(func() {
@@ -630,14 +682,14 @@ func (a *App) rowMenu(m *ui.Menu, r *store.Record, j *store.Job) {
 			s.Cancel(j.ID)
 			a.Sync()
 		})
-	case r != nil && r.Paused && r.State != domain.RecordComplete:
+	case paused:
 		m.Item(locales.ActionResume()).OnClick(func() {
 			s.Resume(r.Ref)
 			a.Sync()
 		})
 	case r != nil && failedOf(r):
 		m.Item(locales.ActionRetry()).OnClick(func() {
-			s.DownloadRecord(r.Ref, name)
+			s.DownloadRecordNow(r.Ref, name)
 			a.Sync()
 		})
 	case r != nil && r.State != domain.RecordComplete:
@@ -658,10 +710,12 @@ func (a *App) rowMenu(m *ui.Menu, r *store.Record, j *store.Job) {
 			rec := *r
 			m.Item(locales.CloudRecord()).OnClick(func() { a.openCloudUploadRecord(rec) })
 		}
-		m.Item(locales.ActionDownloadAgain()).OnClick(func() {
-			s.Reset(r.Ref, nil, nil, name)
-			a.Sync()
-		})
+		if !paused {
+			m.Item(locales.ActionDownloadAgain()).OnClick(func() {
+				s.Reset(r.Ref, nil, nil, name)
+				a.Sync()
+			})
+		}
 	}
 	run := j
 	if run == nil && r != nil {
@@ -736,17 +790,19 @@ func (a *App) removeDialog() {
 	})
 }
 
-// missingBar heads Done while records have files a disk check found
+func (a *App) hasMissingFiles() bool {
+	_ = a.sig.revQueue.Get()
+	_ = a.sig.revRecords.Get()
+	_ = a.sig.revJobStatus.Get()
+	sum := a.Store.Queue.Summary
+	return sum != nil && sum.Albums.Flags[store.FilterMissing]+sum.Playlists.Flags[store.FilterMissing]+sum.MusicVideos.Flags[store.FilterMissing] > 0
+}
+
+// missingBar heads Failed while records have files a disk check found
 // missing: a button to download them again.
 func (a *App) missingBar() {
 	s := a.Store
-	ui.Show(func() bool {
-		_ = a.sig.revQueue.Get()
-		_ = a.sig.revRecords.Get()
-		_ = a.sig.revJobStatus.Get()
-		sum := s.Queue.Summary
-		return sum != nil && sum.Albums.Flags[store.FilterMissing]+sum.Playlists.Flags[store.FilterMissing]+sum.MusicVideos.Flags[store.FilterMissing] > 0
-	}, func() {
+	ui.Show(a.hasMissingFiles, func() {
 		button(buttonPlain, locales.RecordDownloadMissing(), icDown).OnClick(func() {
 			s.ResetFlagged(store.FilterMissing)
 			a.Sync()

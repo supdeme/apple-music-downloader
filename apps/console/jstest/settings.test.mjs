@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { lyricsFileSwitch, lyricsExtrasMode, lyricsExtrasList } from '../static/js/lib/lyrics-settings.js';
-import { FIELDS, FIELD_KEYS, FIELD_GROUP_LABELS, NOT_EDITED, BY_KEY, fieldByKey, fieldDisabled, localAccountMissing, valueLabel } from '../static/js/lib/settings.js';
+import { FIELDS, FIELD_KEYS, FIELD_GROUP_LABELS, NOT_EDITED, BY_KEY, fieldByKey, fieldDisabled, alacRepairRemoteActive, localAccountMissing, valueLabel } from '../static/js/lib/settings.js';
 import { SETTINGS_SECTIONS, SETTINGS_GROUPS, sectionById, groupById } from '../static/js/lib/settings-sections.js';
 import { paletteItems } from '../static/js/lib/palette.js';
 import {
@@ -29,6 +29,10 @@ import {
   createCustomSelectState,
   reduceCustomSelect,
   viewCustomSelect,
+  REMOTE_RATE_LIMIT_KEY,
+  normalizeWrapperAddress,
+  remoteRateLimitState,
+  clearSuppressedRateLimit,
 } from '../static/js/lib/settings-draft.js';
 import { templateInvalidSpecs, templateUnknownVars, templateExample, templateKind, formatReleaseDate } from '../static/js/lib/settings-template.js';
 import { wrapperUnreachable } from '../static/js/lib/settings-account.js';
@@ -112,6 +116,17 @@ test('dependent fields are disabled, never hidden, while what they need is off',
   assert.equal(fieldDisabled('download.alac_max_bit_depth', at({ 'download.quality_priority': ['ec3', 'alac'] })), false);
   assert.equal(fieldDisabled('download.alac_escape_repair', at({ 'download.check_integrity': false })), true);
   assert.equal(fieldDisabled('download.alac_escape_repair', at({ 'download.check_integrity': true })), false);
+  assert.equal(fieldDisabled('download.alac_repair_remote_enabled', at({ 'download.check_integrity': false })), true);
+  assert.equal(fieldDisabled('download.alac_repair_remote_enabled', at({ 'download.check_integrity': true })), false);
+  assert.equal(fieldDisabled('download.alac_repair_remote_url', at({ 'download.check_integrity': true, 'download.alac_repair_remote_enabled': false })), true);
+  assert.equal(fieldDisabled('download.alac_repair_remote_url', at({ 'download.check_integrity': true, 'download.alac_repair_remote_enabled': true })), false);
+  assert.equal(fieldDisabled('download.alac_repair_remote_token', at({ 'download.check_integrity': false, 'download.alac_repair_remote_enabled': true })), true);
+  assert.equal(fieldDisabled('download.alac_repair_remote_mark', at({ 'download.check_integrity': true, 'download.alac_repair_remote_enabled': false })), true);
+  assert.equal(fieldDisabled('download.alac_repair_remote_mark', at({ 'download.check_integrity': true, 'download.alac_repair_remote_enabled': true })), false);
+  assert.equal(alacRepairRemoteActive({ download: { check_integrity: true, alac_repair_remote_enabled: true, alac_repair_remote_url: 'https://repair.example.com' } }), true);
+  assert.equal(alacRepairRemoteActive({ download: { check_integrity: true, alac_repair_remote_enabled: false, alac_repair_remote_url: 'https://repair.example.com' } }), false);
+  assert.equal(alacRepairRemoteActive({ download: { check_integrity: false, alac_repair_remote_enabled: true, alac_repair_remote_url: 'https://repair.example.com' } }), false);
+  assert.equal(alacRepairRemoteActive({ download: { check_integrity: true, alac_repair_remote_enabled: true, alac_repair_remote_url: '' } }), false);
   assert.equal(fieldDisabled('library_sync.interval_minutes', at({ 'library_sync.enabled': false })), true);
   assert.equal(fieldDisabled('library_sync.interval_minutes', at({ 'library_sync.enabled': true })), false);
   assert.equal(fieldDisabled('download.embed_cover_size', at({ 'download.embed_cover': false })), true);
@@ -347,15 +362,17 @@ test('draftAfterSave keeps only what changed while the save ran', () => {
 // The upgrade-safe way to state defaults: the page shows them, and they must
 // be the ones configs/config.example.yaml sets (a key missing from the file
 // takes those).
-const EXAMPLE = readFileSync(new URL('../../../configs/config.example.yaml', import.meta.url), 'utf8');
-const exampleValue = (name) => new RegExp(`^  ${name}: "(.*)"$`, 'm').exec(EXAMPLE)?.[1];
+const normalizeNewlines = (text) => text.replace(/\r\n?/g, '\n');
+const EXAMPLE = normalizeNewlines(readFileSync(new URL('../../../configs/config.example.yaml', import.meta.url), 'utf8'));
+const exampleValue = (name, src = EXAMPLE) => new RegExp(`^  ${name}: "(.*)"$`, 'm').exec(normalizeNewlines(src))?.[1];
 
 // The value under `name:` in the `section:` block of config.example.yaml, parsed
 // (every default there is written as JSON: quoted strings, numbers, booleans,
 // flow lists).
-const exampleDefault = (key) => {
+const exampleDefault = (key, src = EXAMPLE) => {
   const [section, name] = key.split('.');
-  const block = new RegExp(`^${section}:\\n([\\s\\S]*?)(?=^[a-z_]+:|(?![\\s\\S]))`, 'm').exec(EXAMPLE)?.[1] || '';
+  const text = normalizeNewlines(src);
+  const block = new RegExp(`^${section}:\\n([\\s\\S]*?)(?=^[a-z_]+:|(?![\\s\\S]))`, 'm').exec(text)?.[1] || '';
   const raw = new RegExp(`^  ${name}: (.*)$`, 'm').exec(block)?.[1];
   return raw === undefined ? undefined : JSON.parse(raw);
 };
@@ -370,6 +387,18 @@ test('every field states its default, and every default matches config.example.y
   for (const f of templates) {
     assert.ok(f.defaultValue, `${f.key} has no defaultValue`);
     assert.equal(f.defaultValue, exampleValue(f.key.split('.')[1]), `${f.key} drifted from config.example.yaml`);
+  }
+});
+
+test('config.example.yaml default parser handles Windows CRLF line endings', () => {
+  const crlf = EXAMPLE.replace(/\n/g, '\r\n');
+  assert.equal(exampleDefault('catalog.default_storefront', crlf), fieldByKey('catalog.default_storefront').defaultValue);
+  for (const f of FIELDS) {
+    assert.deepEqual(exampleDefault(f.key, crlf), f.defaultValue, `${f.key} failed under CRLF`);
+  }
+  const templates = FIELDS.filter((f) => (f.type === 'template' || f.type === 'path') && f.key.startsWith('download.'));
+  for (const f of templates) {
+    assert.equal(exampleValue(f.key.split('.')[1], crlf), f.defaultValue, `${f.key} template failed under CRLF`);
   }
 });
 
@@ -393,6 +422,29 @@ test('catalog.language defaults to following storefront without triggering patte
   assert.equal(fieldWarning(lang, 'ko-KR'), '');
   assert.equal(fieldWarning(lang, 'not a tag'), lang.patternHint);
   assert.deepEqual(savedWarnings({ 'catalog.language': '' }), {});
+});
+
+test('catalog.language normalizes zh-CN and zh-Hans-CN onto presets without opening Custom', () => {
+  const lang = BY_KEY.get('catalog.language');
+  for (const [raw, wantVal, wantLabel] of [
+    ['zh-CN', 'zh-Hans_CN', 'Chinese, Simplified'],
+    ['zh-Hans-CN', 'zh-Hans_CN', 'Chinese, Simplified'],
+    ['zh-Hans_CN', 'zh-Hans_CN', 'Chinese, Simplified'],
+    ['zh-TW', 'zh-Hant_TW', 'Chinese, Traditional'],
+    ['zh-Hant-TW', 'zh-Hant_TW', 'Chinese, Traditional'],
+    ['en-us', 'en-US', 'English (US)'],
+    ['ja-jp', 'ja-JP', 'Japanese'],
+  ]) {
+    const view = viewCustomSelect(createCustomSelectState({ value: raw }), lang, raw);
+    assert.equal(view.known, true, `${raw} must match a preset`);
+    assert.equal(view.typing, false, `${raw} must not open Custom input`);
+    assert.equal(view.selectValue, wantVal, `${raw} selectValue`);
+    assert.equal(valueLabel(lang, raw), wantLabel, `${raw} valueLabel`);
+  }
+  const custom = viewCustomSelect(createCustomSelectState({ value: 'ko-KR' }), lang, 'ko-KR');
+  assert.equal(custom.known, false);
+  assert.equal(custom.typing, true);
+  assert.deepEqual(changedKeys({ 'catalog.language': 'zh-CN' }, { 'catalog.language': 'zh-Hans_CN' }), []);
 });
 
 test('diffConfig returns changed keys in field order', () => {
@@ -797,6 +849,52 @@ test('music_video_dynamic_range stays enabled at 4K even if saved codec was h264
     false,
     '1080p with HEVC enables dynamic range',
   );
+});
+
+test('remoteRateLimitState suppresses stale RPS drafts only for the active matching backend', () => {
+  assert.equal(normalizeWrapperAddress('https://user:pass@wrap.example:8080///'), 'https://wrap.example:8080');
+  assert.equal(normalizeWrapperAddress('wrap.example:8080/'), 'http://wrap.example:8080');
+
+  const base = { 'wrapper.enabled': true, 'wrapper.address': 'http://wrap.example:8080', [REMOTE_RATE_LIMIT_KEY]: 20 };
+  const remote = { active: true, ready: true, address: 'http://wrap.example:8080/', limits: { max_requests_per_second: 5 } };
+  const read = (d) => (k) => (Object.hasOwn(d, k) ? d[k] : base[k]);
+
+  // Server-managed RPS suppresses stale/invalid draft without hiding the server limit.
+  const managed = remoteRateLimitState(base, read({ [REMOTE_RATE_LIMIT_KEY]: 999, 'logging.level': 'debug' }), remote, {});
+  assert.equal(managed.serverManagedRPS, 5);
+  assert.equal(managed.disabled, true);
+  assert.equal(managed.suppressed, true);
+  assert.equal(managed.value, 5);
+  assert.match(managed.help, /remote backend/i);
+
+  // Changing wrapper.address drops stale server RPS so the new target stays editable.
+  const changedAddr = remoteRateLimitState(base, read({ 'wrapper.address': 'http://other:8080', [REMOTE_RATE_LIMIT_KEY]: 12 }), remote, {});
+  assert.equal(changedAddr.serverManagedRPS, 0);
+  assert.equal(changedAddr.disabled, false);
+  assert.equal(changedAddr.suppressed, false);
+  assert.equal(changedAddr.value, 12);
+
+  // Disabling wrapper.enabled drops server RPS and keeps the field suppressed so stale invalid RPS cannot block saving.
+  const disabled = remoteRateLimitState(base, read({ 'wrapper.enabled': false, [REMOTE_RATE_LIMIT_KEY]: -5 }), remote, {});
+  assert.equal(disabled.serverManagedRPS, 0);
+  assert.equal(disabled.disabled, true);
+  assert.equal(disabled.suppressed, true);
+  assert.equal(disabled.value, 20);
+
+  // Mismatched remote.address or non-positive server limit does not lock local editing.
+  assert.equal(remoteRateLimitState(base, read({}), { ...remote, address: 'http://stale:8080' }, {}).serverManagedRPS, 0);
+  assert.equal(remoteRateLimitState(base, read({}), { ...remote, limits: { max_requests_per_second: 0 } }, {}).disabled, false);
+
+  // Saving while RPS is suppressed clears the pre-save RPS draft so it cannot resurrect on a later backend switch,
+  // while preserving a newer RPS edit typed while the save was in flight.
+  const preSave = { [REMOTE_RATE_LIMIT_KEY]: 12, 'wrapper.enabled': false };
+  const active = clearSuppressedRateLimit(preSave, true);
+  assert.deepEqual(buildPatch(base, active), { wrapper: { enabled: false } });
+  const cleared = { ...active, [REMOTE_RATE_LIMIT_KEY]: preSave[REMOTE_RATE_LIMIT_KEY] };
+  assert.deepEqual(draftAfterSave(preSave, cleared), {});
+  const editedInFlight = { 'wrapper.address': 'http://other:8080', [REMOTE_RATE_LIMIT_KEY]: 25 };
+  assert.deepEqual(draftAfterSave(editedInFlight, cleared), editedInFlight);
+  assert.deepEqual(pruneCleanDraft({ ...base, 'wrapper.enabled': false }, clearSuppressedRateLimit({ [REMOTE_RATE_LIMIT_KEY]: 12 }, true)), {});
 });
 
 test('localAccountMissing and fieldDisabled gate local-account-only fields in remote-only mode', () => {

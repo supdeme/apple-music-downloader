@@ -118,21 +118,22 @@ func TestList(t *testing.T) {
 		t.Fatalf("nil dispatcher listing = %+v, want disabled with empty non-nil entries", got)
 	}
 
-	d := NewDispatcher(Config{Enabled: false, Entries: []Entry{
+	entries := []Entry{
 		{Name: "default-enabled", Type: "webhook", Events: []string{"job_finished"},
 			URL: "https://user:pw@api.example.com/bot123:secret/send?token=x", Headers: map[string]string{"X-Token": "secret", "Accept": "*/*"}},
 		{Name: "explicit-enabled", Enabled: boolPtr(true), Type: "exec", Events: []string{"job_failed"}, JobTypes: []string{"album"}, Command: "secret.sh"},
 		{Name: "disabled", Enabled: boolPtr(false), Type: "webhook", Events: []string{"job_queued"}, JobTypes: []string{},
 			URL: "http://jellyfin.local:8096/Library/Refresh", Method: "PUT", MaxAttempts: 3, Body: "{{json .job.id}}"},
-	}}, nil, discardLogger())
+	}
+	d := NewDispatcher(Config{Enabled: false, Entries: entries}, nil, discardLogger())
 	// A webhook shows its origin and header names only: the path, query,
 	// user info, header values and body can carry tokens.
 	want := Listing{Enabled: false, Entries: []ListedEntry{
 		{Name: "default-enabled", Enabled: true, Type: "webhook", Events: []string{"job_finished"}, JobTypes: []string{},
-			Method: "POST", Origin: "https://api.example.com", HeaderNames: []string{"Accept", "X-Token"}, MaxAttempts: 1},
+			Method: "POST", Origin: "https://api.example.com", HeaderNames: []string{"Accept", "X-Token"}, MaxAttempts: 1, Revision: EntryRevision(entries[0])},
 		{Name: "explicit-enabled", Enabled: true, Type: "exec", Events: []string{"job_failed"}, JobTypes: []string{"album"}},
 		{Name: "disabled", Enabled: false, Type: "webhook", Events: []string{"job_queued"}, JobTypes: []string{},
-			Method: "PUT", Origin: "http://jellyfin.local:8096", MaxAttempts: 3},
+			Method: "PUT", Origin: "http://jellyfin.local:8096", MaxAttempts: 3, Revision: EntryRevision(entries[2])},
 	}}
 	if got := d.List(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("listing = %+v, want %+v", got, want)
@@ -638,5 +639,50 @@ func TestPerEntryTimeoutIsApplied(t *testing.T) {
 	}
 	if gotDeadline < 40*time.Second || gotDeadline > 46*time.Second {
 		t.Fatalf("attempt deadline remaining = %s, want ~45s", gotDeadline)
+	}
+}
+
+type captureSlogHandler struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (h *captureSlogHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *captureSlogHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	h.records = append(h.records, r.Clone())
+	h.mu.Unlock()
+	return nil
+}
+func (h *captureSlogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *captureSlogHandler) WithGroup(string) slog.Handler      { return h }
+
+func TestDispatcherLogsTerminalFailureAtErrorLevel(t *testing.T) {
+	t.Parallel()
+	cap := &captureSlogHandler{}
+	logger := slog.New(cap)
+	d := NewDispatcher(Config{Enabled: true, Entries: []Entry{
+		{Name: "failing-hook", Type: "webhook", Events: []string{"job_finished"}, URL: "https://example.invalid/hook", MaxAttempts: 1},
+	}}, nil, logger)
+	d.runner = runnerFunc(func(context.Context, Entry, Payload) error {
+		return errors.New("unexpected status 500")
+	})
+
+	d.Dispatch("job_finished", domain.Job{ID: "j1", Type: "album"}, nil)
+	if err := d.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	cap.mu.Lock()
+	defer cap.mu.Unlock()
+	foundErr := false
+	for _, r := range cap.records {
+		if r.Level == slog.LevelError && strings.Contains(r.Message, "hook execution failed") {
+			foundErr = true
+			break
+		}
+	}
+	if !foundErr {
+		t.Fatalf("expected terminal hook failure logged at ERROR level; got %d records", len(cap.records))
 	}
 }

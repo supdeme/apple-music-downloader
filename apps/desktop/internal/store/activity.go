@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,6 +26,10 @@ type eventItem struct {
 	DamagedEscapeFrames    int    `json:"damaged_escape_frames"`
 	InvisibleDamagedFrames int    `json:"invisible_damaged_frames"`
 	Concealed              bool   `json:"concealed"`
+	RemoteRepaired         bool   `json:"remote_repaired"`
+	RemoteStage            string `json:"remote_stage"`
+	Status                 string `json:"status"`
+	DurationMS             int64  `json:"duration_ms"`
 	FrameIndices           []int  `json:"frame_indices"`
 	SamplesPerFrame        uint32 `json:"samples_per_frame"`
 	FromCodec              string `json:"from_codec"`
@@ -135,13 +140,47 @@ func describe(j *Job, e domain.Event) (text string, kind ActivityKind, ok bool) 
 		}
 		return locales.ActivityTrackPhaseFailed(track, strings.ToUpper(e.Phase)) + detail(FriendlyDownloadError(e.Message)), ActivityWarn, true
 	case domain.EventALACRepaired:
+		switch it.RemoteStage {
+		case "attempting":
+			return locales.ActivityTrackALACRemoteAttempting(track), ActivityInfo, true
+		case "failed":
+			line := locales.ActivityTrackALACRemoteFailed(track) + detail(cleanALACRepairError(firstNonEmpty(it.Error, it.Reason, e.Message)))
+			if it.DurationMS > 0 {
+				line += fmt.Sprintf(" · %.1fs", float64(it.DurationMS)/1000.0)
+			}
+			return line, ActivityFailed, true
+		case "no_match":
+			line := locales.ActivityTrackALACRemoteNoMatch(track)
+			if it.DurationMS > 0 {
+				line += fmt.Sprintf(" · %.1fs", float64(it.DurationMS)/1000.0)
+			}
+			return line, ActivityWarn, true
+		}
 		dmg := &domain.ALACDamage{
 			PatchedPackets:         it.PatchedPackets,
 			DamagedEscapeFrames:    it.DamagedEscapeFrames,
 			InvisibleDamagedFrames: it.InvisibleDamagedFrames,
 			Concealed:              it.Concealed,
+			RemoteRepaired:         it.RemoteRepaired,
 			FrameIndices:           it.FrameIndices,
 			SamplesPerFrame:        it.SamplesPerFrame,
+		}
+		if it.RemoteRepaired {
+			n := dmg.AffectedFrames()
+			if n <= 0 {
+				n = len(dmg.FrameIndices)
+			}
+			where := formatALACDamageWhere(dmg, it.Rate)
+			var line string
+			if where != "" {
+				line = locales.ActivityTrackALACRemoteRepaired(track, strconv.Itoa(n), where)
+			} else {
+				line = locales.ActivityTrackALACRemoteRepairedPlain(track, strconv.Itoa(n))
+			}
+			if it.DurationMS > 0 {
+				line += fmt.Sprintf(" · %.1fs", float64(it.DurationMS)/1000.0)
+			}
+			return line, ActivityDone, true
 		}
 		if dmg.HasEscapeDamage() {
 			where := formatALACDamageWhere(dmg, it.Rate)
@@ -175,8 +214,10 @@ func describe(j *Job, e domain.Event) (text string, kind ActivityKind, ok bool) 
 		raw := firstNonEmpty(it.Error, stripAttemptPrefix(e.Message))
 		return locales.ActivityRetryingAttempt(target, it.Attempt, it.MaxAttempts) + detail(FriendlyDownloadError(raw)), ActivityWarn, true
 	case domain.EventOperationExhausted:
-		// Download/decrypt exhaust only the current codec's retry budget.
-		if e.ItemID != "" && (it.Operation == "download" || it.Operation == "decrypt") {
+		// Download/decrypt exhaust only the current codec's retry budget; cover
+		// enrichment failure is non-fatal and already emits its own
+		// EventStandaloneCoverFailed warning instead of failing the track.
+		if e.ItemID != "" && (it.Operation == "download" || it.Operation == "decrypt" || it.Operation == "cover") {
 			return "", 0, false
 		}
 		raw := firstNonEmpty(it.Error, stripAttemptPrefix(e.Message))
@@ -308,6 +349,17 @@ func formatALACDamageWhere(dmg *domain.ALACDamage, sampleRate int) string {
 		return out
 	}
 	return ""
+}
+
+func cleanALACRepairError(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	for _, prefix := range []string{"alacrepair:", "ALACREPAIR:"} {
+		s = strings.TrimSpace(strings.TrimPrefix(s, prefix))
+	}
+	return s
 }
 
 func firstNonEmpty(s ...string) string {

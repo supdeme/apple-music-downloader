@@ -241,7 +241,11 @@ func TestSearchMarksHitsInTheAppleLibrary(t *testing.T) {
 
 func TestAppleLibraryListMarksDownloadedResources(t *testing.T) {
 	t.Parallel()
-	server, engine, _ := newAppleLibraryServer(t, mutToken)
+	server, engine, apple := newAppleLibraryServer(t, mutToken)
+	apple.items[applemusic.LibraryMusicVideos] = []applemusic.LibraryItem{
+		{ID: "v.1", CatalogID: "70001", Name: "Night Sky"},
+		{ID: "v.2", CatalogID: "6814997249", Name: "Other Video"},
+	}
 	ctx := context.Background()
 	if _, err := engine.SyncNow(ctx, applelibrary.ModeFull); err != nil {
 		t.Fatal(err)
@@ -295,6 +299,27 @@ func TestAppleLibraryListMarksDownloadedResources(t *testing.T) {
 	}
 	if _, has := albums[1].(map[string]any)["resource"]; has {
 		t.Fatalf("uploaded album carried resource: %v", albums[1])
+	}
+
+	// The console uses the page's record marks without walking /library.
+	// A downloaded album with the same catalog ID must not mark a video.
+	if _, err := server.store.AddMusicVideo(ctx, db.MusicVideoAdd{ID: "70001", Storefront: "cn", Source: domain.SourceManual, Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	rec = requestJSON(t, handler, http.MethodGet, "/api/v1/apple-library/music-videos?sort=name&order=asc", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("music videos = %d %s", rec.Code, rec.Body)
+	}
+	videos := decodeBody(t, rec.Body.Bytes())["items"].([]any)
+	if len(videos) != 2 {
+		t.Fatalf("expected both music videos, got %v", videos)
+	}
+	vres, ok := videos[0].(map[string]any)["resource"].(map[string]any)
+	if !ok || vres["kind"] != "music-video" || vres["id"] != "70001" {
+		t.Fatalf("video 70001 resource = %v", videos[0])
+	}
+	if _, has := videos[1].(map[string]any)["resource"]; has {
+		t.Fatalf("video without a record carried resource: %v", videos[1])
 	}
 }
 
@@ -694,5 +719,139 @@ func TestSearchStopsOfferingRefusedManualCredential(t *testing.T) {
 			t.Fatalf("request %d status=%d credential attached=%v", i, res.Code, catalog.searchToken != "")
 		}
 		catalog.search.TokenRejected = false
+	}
+}
+
+type blockingApple struct {
+	*pagedApple
+	entered chan struct{}
+	release chan struct{}
+	once    atomic.Bool
+}
+
+func (b *blockingApple) LibraryItems(ctx context.Context, token string, kind applemusic.LibraryKind, include bool, offset, limit int) (applemusic.LibraryPage, error) {
+	if b.once.CompareAndSwap(false, true) {
+		close(b.entered)
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+			return applemusic.LibraryPage{}, ctx.Err()
+		}
+	}
+	return b.pagedApple.LibraryItems(ctx, token, kind, include, offset, limit)
+}
+
+func TestAppleLibrarySyncPushesSSEInvalidationAnd409IncludesStatus(t *testing.T) {
+	t.Parallel()
+	cfg := config.Default()
+	cfg.Catalog.DefaultStorefront = "cn"
+	cfgStore := config.NewStore(cfg)
+	tokens := tokenOf(mutToken)
+	apple := &blockingApple{
+		pagedApple: &pagedApple{
+			items: map[applemusic.LibraryKind][]applemusic.LibraryItem{
+				applemusic.LibrarySongs: {{ID: "i.1", CatalogID: "1001", Name: "Song 1"}},
+			},
+			tracks: map[string][]applemusic.LibraryItem{},
+		},
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	deps := fillDeps(t, Deps{Config: cfgStore, Tokens: tokens})
+	set := applelibrary.NewSet(cfgStore, tokens, apple, deps.Store, deps.Accounts, quietLogger)
+	deps.AppleLibrary = set
+	server := newServer(t, deps)
+	t.Cleanup(func() {
+		select {
+		case <-apple.release:
+		default:
+			close(apple.release)
+		}
+		server.EndStreams()
+	})
+	handler := server.Routes()
+
+	syncBefore := server.hub.StateRev(domain.StateLibrarySync)
+	libBefore := server.hub.StateRev(domain.StateLibrary)
+
+	// 1. Triggering sync immediately invalidates StateLibrarySync & StateLibrary.
+	rec := requestJSON(t, handler, http.MethodPost, "/api/v1/apple-library/sync", `{"mode":"full"}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST /apple-library/sync = %d %s", rec.Code, rec.Body.String())
+	}
+	if server.hub.StateRev(domain.StateLibrarySync) <= syncBefore || server.hub.StateRev(domain.StateLibrary) <= libBefore {
+		t.Fatalf("expected immediate SSE invalidation on sync start: sync=%d->%d lib=%d->%d",
+			syncBefore, server.hub.StateRev(domain.StateLibrarySync), libBefore, server.hub.StateRev(domain.StateLibrary))
+	}
+
+	select {
+	case <-apple.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for sync goroutine to enter LibraryItems")
+	}
+
+	// 2. Concurrent sync returns 409 apple_library_sync_running with BOTH sync_id and status in details.
+	dup := requestJSON(t, handler, http.MethodPost, "/api/v1/apple-library/sync", `{"mode":"full"}`)
+	assertErrorCode(t, dup, http.StatusConflict, CodeAppleLibrarySyncRunning)
+	details, _ := decodeBody(t, dup.Body.Bytes())["error"].(map[string]any)["details"].(map[string]any)
+	if details["sync_id"] == "" || details["sync_id"] == nil {
+		t.Fatalf("409 missing sync_id: %+v", details)
+	}
+	statusObj, ok := details["status"].(map[string]any)
+	if !ok || statusObj["state"] != "running" || statusObj["current"] == nil {
+		t.Fatalf("409 missing live AccountStatus in details.status: %+v", details)
+	}
+
+	// 3. Releasing sync causes completion to bump StateLibrarySync & StateLibrary again.
+	syncRunning := server.hub.StateRev(domain.StateLibrarySync)
+	libRunning := server.hub.StateRev(domain.StateLibrary)
+	sub, unsub := server.hub.SubscribeAll()
+	defer unsub()
+	close(apple.release)
+
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
+		if set.Running(context.Background(), "") == "" &&
+			server.hub.StateRev(domain.StateLibrarySync) > syncRunning &&
+			server.hub.StateRev(domain.StateLibrary) > libRunning {
+			return
+		}
+		select {
+		case <-sub:
+		case <-timer.C:
+			t.Fatalf("sync completion did not push SSE invalidation: running=%q sync=%d->%d lib=%d->%d",
+				set.Running(context.Background(), ""), syncRunning, server.hub.StateRev(domain.StateLibrarySync),
+				libRunning, server.hub.StateRev(domain.StateLibrary))
+		}
+	}
+}
+
+// B3 regression: concurrent watchAppleLibrarySync and EndStreams must never
+// trigger a WaitGroup.Add/Wait data race under -race.
+func TestWatchAppleLibrarySyncConcurrentEndStreamsNoRace(t *testing.T) {
+	t.Parallel()
+	for iter := range 25 {
+		server, _, _ := newAppleLibraryServer(t, mutToken)
+		start := make(chan struct{})
+		done := make(chan struct{}, 9)
+		for g := range 8 {
+			go func(id int) {
+				defer func() { done <- struct{}{} }()
+				<-start
+				server.watchAppleLibrarySync(fmt.Sprintf("acct-%d", id), fmt.Sprintf("sync-%d-%d", iter, id))
+			}(g)
+		}
+		go func() {
+			defer func() { done <- struct{}{} }()
+			<-start
+			server.EndStreams()
+		}()
+		close(start)
+		for range 9 {
+			<-done
+		}
+		// Calling watchAppleLibrarySync after EndStreams must be a safe no-op.
+		server.watchAppleLibrarySync("acct-late", "sync-late")
 	}
 }

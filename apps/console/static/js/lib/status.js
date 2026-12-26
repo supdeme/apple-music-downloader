@@ -474,6 +474,26 @@ export function activityView(entry) {
       label = 'Artist photo failed';
     }
   }
+  if (type === 'alac_repaired') {
+    const payload = parseEventPayload(entry && entry.payload);
+    if (payload && payload.remote_repaired) {
+      label = 'ALAC repaired';
+      role = 'success';
+    } else if (payload && payload.remote_stage === 'attempting') {
+      label = 'Repairing ALAC';
+      role = 'info';
+      text = 'Requesting remote lossless ALAC repair…';
+    } else if (payload && payload.remote_stage === 'failed') {
+      label = 'ALAC repair failed';
+      role = 'danger';
+      const why = errorSummary(payload.error || payload.reason || (entry && entry.message));
+      text = why || 'Remote repair service error';
+    } else if (payload && payload.remote_stage === 'no_match') {
+      label = 'ALAC no match';
+      role = 'warning';
+      text = 'No verified match returned by remote repair service';
+    }
+  }
   if (type === 'codec_fallback') {
     const payload = parseEventPayload(entry && entry.payload);
     const from = (payload && (payload.requested_codec || payload.from_codec)) || '';
@@ -560,7 +580,7 @@ export function alacDamageView(dmg, sampleRate = 0) {
   const patched = Number(dmg.patched_packets) || 0;
   const confirmedEscape = escaped > 0;
   const count = confirmedEscape ? escaped : patched;
-  if (count <= 0) return null;
+  if (count <= 0 && !dmg.remote_repaired) return null;
   const invisible = Number(dmg.invisible_damaged_frames) || 0;
   const indices = Array.isArray(dmg.frame_indices) ? dmg.frame_indices.filter((n) => Number.isFinite(n) && n > 0) : [];
   const spf = Number(dmg.samples_per_frame) || 4096;
@@ -584,6 +604,12 @@ export function alacDamageView(dmg, sampleRate = 0) {
   }
 
   const loc = where ? ` at ${where}` : '';
+  if (dmg.remote_repaired) {
+    const noun = count === 1 ? 'frame' : 'frames';
+    const badge = count > 0 ? `${count} ${noun} repaired · lossless` : 'ALAC repaired · lossless';
+    const detail = `Verified via v2 proof_sha256 — ${count > 0 ? `${count} ALAC escape ${noun}` : 'damaged ALAC frames'} restored losslessly${loc}`;
+    return { count, remoteRepaired: true, confirmedEscape: false, concealed: false, untouched: false, badge, detail };
+  }
   if (confirmedEscape) {
     const noun = count === 1 ? 'frame' : 'frames';
     const concealed = Boolean(dmg.concealed);

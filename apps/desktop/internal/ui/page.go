@@ -3,6 +3,7 @@ package ui
 import (
 	"cmp"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -41,11 +42,15 @@ func (a *App) openAlbumFrom(h client.SearchHit, from store.PageSource) {
 	// record's share, with the rest to add. A whole-album record whose run
 	// partially failed keeps its run so failed tracks, progress, activity, and
 	// Retry/Remove remain visible.
-	if s.Job(job) != nil {
+	if j := s.Job(job); j != nil {
 		hit := a.albumPageHit(&s.Search.Album)
 		if r := s.HitRecord(hit); r != nil && !r.WantedAll {
-			if mark, _ := s.HitMark(hit); mark == store.MarkPartial {
-				job = ""
+			rec := s.Queue.Find(ref)
+			failedRun := j.Status == domain.JobFailed || (rec != nil && rec.Failed())
+			if !failedRun {
+				if mark, _ := s.HitMark(hit); mark == store.MarkPartial {
+					job = ""
+				}
 			}
 		}
 	}
@@ -76,14 +81,38 @@ func (a *App) OpenJob(id string) {
 		// stretching a square or boxed thumbnail across the viewport.
 		a.fly.next = ""
 	}
-	a.openPage(domain.ResourceRef{Kind: store.PageKind(h), ID: h.ID}, id)
 	if album {
 		s.OpenAlbum(h)
 	} else {
 		s.CloseAlbum()
 	}
+	a.openPage(domain.ResourceRef{Kind: store.PageKind(h), ID: h.ID}, id)
 	s.OpenDetail(id)
 	a.push(ScreenAlbum)
+}
+
+// pageIdentityKey identifies the album/playlist page source and active job so
+// switching across accounts, storefronts, or library vs. catalog copies with
+// the same ID resets tracklist scroll, while in-place updates (or playlist
+// version refreshes of the same source) keep scroll steady.
+func (a *App) pageIdentityKey(album domain.ResourceRef, job string) string {
+	var sf string
+	var from store.PageSource
+	if a.Store != nil && album.ID != "" {
+		p := &a.Store.Search.Album
+		if p.ID == album.ID && p.Kind() == album.Kind {
+			sf, from = p.Storefront, p.From
+		}
+	}
+	return strings.Join([]string{
+		string(album.Kind),
+		album.ID,
+		sf,
+		strings.TrimSpace(from.Account),
+		from.Playlist,
+		from.LibraryAlbum,
+		job,
+	}, "\x00")
 }
 
 // openPage notes the album and the download the page opens on: another
@@ -104,7 +133,7 @@ func (a *App) openPage(album domain.ResourceRef, job string) {
 			a.beginMotionCapture("Album open", max(650*time.Millisecond, time.Duration(a.tune.In*2.2)*time.Millisecond))
 		}
 	}
-	if key := album.ID + "\x00" + job; key != a.pageKey {
+	if key := a.pageIdentityKey(album, job); key != a.pageKey {
 		a.pageKey = key
 		a.setAlbumMobilePane(0)
 		a.discReveal.reset()
@@ -123,6 +152,8 @@ func (a *App) openPage(album domain.ResourceRef, job string) {
 	a.albumSeen = ""
 	if album.ID != "" {
 		a.albumSeen = a.Store.AlbumJob(album.Kind, album.ID)
+	} else if j := a.Store.Job(job); j.IsMusicVideo() && j.ResourceID != "" {
+		a.albumSeen = a.Store.AlbumJob(domain.ResourceMusicVideo, j.ResourceID)
 	}
 }
 
@@ -134,6 +165,17 @@ func (a *App) followAlbumJob() {
 	s := a.Store
 	p := &s.Search.Album
 	if p.ID == "" {
+		if j := s.Detail(); j.IsMusicVideo() && j.ResourceID != "" {
+			if id := s.AlbumJob(domain.ResourceMusicVideo, j.ResourceID); id != a.albumSeen {
+				next := s.Job(id)
+				if id == "" || next != nil {
+					a.albumSeen = id
+					if next != nil && !next.Status.IsTerminal() {
+						s.OpenDetail(id)
+					}
+				}
+			}
+		}
 		return
 	}
 	if !a.openedByJob && p.Status == store.SearchReady {
@@ -1033,7 +1075,7 @@ func (a *App) pageHead(l heroLayout, p *store.AlbumPage, j *store.Job, pal Palet
 	} else if hints := qualityHints(f.traits); len(hints) > 0 {
 		h.quality, h.hi, h.hints = localizeQualityHint(hints[0]), hints[0] == "Hi-Res Lossless", hints[1:]
 	}
-	h.alacBadge = albumALACWarningBadge(p, j)
+	h.alacBadge, h.alacWarn = albumALACStatusBadge(p, j)
 	h.fallbackBadge, h.fallbackWarn = albumFallbackBadge(p, j)
 	h.explicit = f.explicit
 	return h
@@ -1244,6 +1286,8 @@ func (a *App) pageFiguresWith(l heroLayout, p *store.AlbumPage, j *store.Job, f 
 	length := figure{name: locales.AlbumFigureLength(), value: "—"}
 	if m := int(duration.Round(time.Minute) / time.Minute); m > 0 {
 		length = figure{name: locales.AlbumFigureLength(), value: strconv.Itoa(m), unit: locales.AlbumFigureMinUnit()}
+	} else if duration > 0 {
+		length = figure{name: locales.AlbumFigureLength(), value: format.Duration(duration)}
 	}
 	if playlist {
 		count := "—"
@@ -1272,34 +1316,55 @@ func jobTracks(j *store.Job) (done, total int) {
 // "Lyrics again", clean "Add quality" extra-slot runs, and "Download the rest"
 // follow-up runs never hide an existing damaged copy still on disk.
 func trackALACDamage(p *store.AlbumPage, songID string, it *domain.JobItem) (*domain.ALACDamage, int) {
+	var rf *client.RecordFileDamage
+	if p != nil && songID != "" {
+		if v, ok := p.Run.ALACDamage[songID]; ok && v.Damage.HasRecord() {
+			rf = &v
+		}
+	}
+	if p != nil && p.Run.OK && rf != nil && rf.Damage.IsRemoteRepaired() {
+		return rf.Damage, rf.SampleRate
+	}
 	if it != nil && it.Status == domain.ItemCompleted && it.ALACDamage.HasDamage() {
 		return it.ALACDamage, it.SampleRate
 	}
-	if p != nil && songID != "" {
-		if rf, ok := p.Run.ALACDamage[songID]; ok && rf.Damage.HasDamage() {
-			return rf.Damage, rf.SampleRate
-		}
+	if rf != nil && rf.Damage.HasDamage() {
+		return rf.Damage, rf.SampleRate
+	}
+	if it != nil && it.Status == domain.ItemCompleted && it.ALACDamage.IsRemoteRepaired() {
+		return it.ALACDamage, it.SampleRate
+	}
+	if rf != nil {
+		return rf.Damage, rf.SampleRate
 	}
 	return nil, 0
 }
 
-// albumALACWarningBadge returns the header warning tag text for an album page,
-// merging completed items from the selected run with persisted file metadata
-// across all slots on disk. Confirmed escape-frame damage takes precedence over
-// patched-only repairs.
-func albumALACWarningBadge(p *store.AlbumPage, j *store.Job) string {
-	var confirmedEscape, patchedOnly bool
+// albumALACStatusBadge returns the header ALAC status pill text and whether it
+// represents an unrepaired warning (warn=true) vs a verified remote lossless
+// repair marker (warn=false). Confirmed escape-frame damage takes precedence
+// over patched-only repairs, which take precedence over repaired markers.
+func albumALACStatusBadge(p *store.AlbumPage, j *store.Job) (badge string, warn bool) {
+	var confirmedEscape, patchedOnly, remoteRepaired bool
 	record := func(dmg *domain.ALACDamage) {
 		if dmg.HasEscapeDamage() {
 			confirmedEscape = true
 		} else if dmg.HasDamage() {
 			patchedOnly = true
+		} else if dmg.IsRemoteRepaired() {
+			remoteRepaired = true
 		}
 	}
 	if j != nil {
 		for i := range j.Items {
 			it := &j.Items[i]
 			if it.Status == domain.ItemCompleted {
+				if p != nil && p.Run.OK && it.AdamID != "" {
+					if rf, ok := p.Run.ALACDamage[it.AdamID]; ok && rf.Damage.IsRemoteRepaired() {
+						record(rf.Damage)
+						continue
+					}
+				}
 				record(it.ALACDamage)
 			}
 		}
@@ -1313,12 +1378,42 @@ func albumALACWarningBadge(p *store.AlbumPage, j *store.Job) string {
 		}
 	}
 	if confirmedEscape {
-		return locales.AlbumBadgeALACDamaged()
+		return locales.AlbumBadgeALACDamaged(), true
 	}
 	if patchedOnly {
-		return locales.AlbumBadgeALACPatched()
+		return locales.AlbumBadgeALACPatched(), true
 	}
-	return ""
+	if remoteRepaired {
+		return locales.AlbumBadgeALACRepaired(), false
+	}
+	return "", false
+}
+
+// albumHasEscapeALACDamage reports whether an album/playlist has at least one
+// confirmed, unrepaired ALAC escape-frame damaged track eligible for remote
+// exact repair.
+func albumHasEscapeALACDamage(p *store.AlbumPage, j *store.Job) bool {
+	if j != nil {
+		for i := range j.Items {
+			it := &j.Items[i]
+			if it.Status == domain.ItemCompleted && it.ALACDamage.HasEscapeDamage() {
+				if p != nil && p.Run.OK && it.AdamID != "" {
+					if rf, ok := p.Run.ALACDamage[it.AdamID]; ok && rf.Damage.IsRemoteRepaired() {
+						continue
+					}
+				}
+				return true
+			}
+		}
+	}
+	if p != nil {
+		for _, rf := range p.Run.ALACDamage {
+			if rf.Damage.HasEscapeDamage() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // trackCodecFallback returns the effective persisted codec fallback for a
@@ -1549,6 +1644,73 @@ func (a *App) pageActions(p *store.AlbumPage, j *store.Job, hc *ui.Memo[heroColo
 	}
 	if link := a.pageURL(p, j); link != "" {
 		if !standaloneMV {
+			ui.Show(func() bool {
+				_ = a.sig.revConfig.Get()
+				_ = a.sig.revAlbum.Get()
+				_ = a.sig.revJobStatus.Get()
+				if !a.alacRemoteRepairActive() {
+					return false
+				}
+				curP, curJ := &s.Search.Album, s.Detail()
+				if curJ != nil && !curJ.Status.IsTerminal() {
+					return false
+				}
+				if !albumHasEscapeALACDamage(curP, curJ) {
+					return false
+				}
+				recID := curP.ID
+				if recID == "" && curJ != nil {
+					recID = curJ.ResourceID
+				}
+				return recID != ""
+			}, func() {
+				curP, curJ := &s.Search.Album, s.Detail()
+				kind := curP.Kind()
+				recID := curP.ID
+				if recID == "" && curJ != nil {
+					kind = curJ.ResourceKind
+					recID = curJ.ResourceID
+				}
+				if kind == "" {
+					kind = domain.ResourceAlbum
+				}
+				ui.DynamicOn(func() bool {
+					return a.sig.albumRepairingID.Get() == recID && recID != ""
+				}, func(busy bool) {
+					lbl := locales.ActionRepairALAC()
+					if busy {
+						lbl = locales.ActionRepairingALAC()
+					}
+					buttonRooms(buttonOnArt, lbl, icBolt, busy, locales.ActionRepairALAC(), locales.ActionRepairingALAC()).OnClick(func() {
+						if !live || a.sig.albumRepairingID.Peek() != "" || recID == "" {
+							return
+						}
+						a.sig.albumRepairingID.Set(recID)
+						s.ALACRepairNoticeKind(locales.AlacRepairStarting(), store.NoticePending)
+						a.Sync()
+						s.RepairRecordALAC(kind, recID, "", func(res client.RecordALACRepairResult, err error) {
+							a.sig.albumRepairingID.Set("")
+							switch {
+							case err != nil:
+								s.ALACRepairNoticeKind(err.Error(), store.NoticeError)
+							case res.Repaired > 0 && res.Failed > 0:
+								s.ALACRepairNoticeKind(locales.AlacRepairPartialFailed(strconv.Itoa(res.Repaired), strconv.Itoa(res.Failed)), store.NoticeWarn)
+							case res.Repaired > 0:
+								s.ALACRepairNoticeKind(locales.AlacRepairSuccess(strconv.Itoa(res.Repaired)), store.NoticeOK)
+							case res.Failed > 0:
+								if reason := firstALACRepairFailureReason(res); reason != "" {
+									s.ALACRepairNoticeKind(locales.AlacRepairFailedReason(reason), store.NoticeError)
+								} else {
+									s.ALACRepairNoticeKind(locales.AlacRepairFailed(strconv.Itoa(res.Failed)), store.NoticeError)
+								}
+							default:
+								s.ALACRepairNoticeKind(locales.AlacRepairNoMatch(), store.NoticeWarn)
+							}
+							a.Sync()
+						})
+					})
+				})
+			})
 			ui.Show(func() bool { return a.cloudTransferAvailable(p, j) }, func() {
 				label := locales.CloudFromPage()
 				button(buttonOnArt, "", icUpload).Label(label).Tooltip(label).OnClick(func() {
@@ -1894,19 +2056,17 @@ func (a *App) pageHeroActionsMobile(hcLive *heroColorsLive) {
 		// Determine primary right-hand CTA (if any).
 		var primaryKind string
 		if j == nil && h.URL != "" {
-			switch ak.mark {
-			case store.MarkNone:
-				primaryKind = "download"
-			case store.MarkPartial:
+			switch {
+			case ak.mark == store.MarkPartial:
 				primaryKind = "download-rest"
-			case store.MarkPaused:
+			case ak.mark == store.MarkPaused:
 				primaryKind = "resume"
-			case store.MarkActive:
+			case ak.mark == store.MarkActive:
 				primaryKind = "in-queue"
-			default:
-				if ak.wait {
-					primaryKind = "starting"
-				}
+			case ak.wait:
+				primaryKind = "starting"
+			case ak.mark == store.MarkNone:
+				primaryKind = "download"
 			}
 		} else if j != nil {
 			switch j.Status {
@@ -2023,14 +2183,20 @@ func (a *App) pageHeroActionsMobile(hcLive *heroColorsLive) {
 func (a *App) pageActionsMobile(p *store.AlbumPage, j *store.Job, _ *ui.Memo[heroColors], live bool) {
 	c := ui.Current()
 	s := a.Store
+	standaloneMV := p.ID == "" && j != nil && j.IsMusicVideo()
 	h := p.Hit
 	if j == nil {
 		h = a.albumPageHit(p)
+	} else if standaloneMV {
+		h = a.videoJobHit(j)
 	}
 	curHit := func() client.SearchHit {
 		p, j := &s.Search.Album, s.Detail()
 		if j == nil {
 			return a.albumPageHit(p)
+		}
+		if p.ID == "" && j.IsMusicVideo() {
+			return a.videoJobHit(j)
 		}
 		ch := p.Hit
 		if p.Status == store.SearchReady && len(ch.AudioTraits) == 0 && len(p.Album.AudioTraits) > 0 {
@@ -2056,9 +2222,12 @@ func (a *App) pageActionsMobile(p *store.AlbumPage, j *store.Job, _ *ui.Memo[her
 	}
 
 	// Secondary actions tucked into a comfortable 38×38 overflow popover menu.
+	// Standalone MV pages do not mount pageHeroActionsMobile, so their active
+	// Pause/Cancel and completed Download-again controls live here on phone.
 	link := a.pageURL(p, j)
+	canCancel := standaloneMV && (j.Status == domain.JobQueued || j.Status == domain.JobRunning)
 	canAgain := (j == nil && h.URL != "" && func() bool { mark, _ := s.HitMark(h); return mark == store.MarkDone }()) ||
-		(j != nil && j.Status == domain.JobCompleted && p.ID != "")
+		(j != nil && j.Status == domain.JobCompleted && (p.ID != "" || (standaloneMV && h.URL != "")))
 	hasReveal := j != nil && a.revealDir(j) != ""
 	var issue store.AccountIssueKind
 	var acctName string
@@ -2068,12 +2237,26 @@ func (a *App) pageActionsMobile(p *store.AlbumPage, j *store.Job, _ *ui.Memo[her
 	hasRetryZip := j != nil && j.Status == domain.JobCompleted && a.BrowserFiles != nil && a.BrowserFiles.RetryZip != nil && a.BrowserFiles.RetryZip(j.ID) != nil
 	hasDelete := j != nil && j.Status.IsTerminal()
 
-	if link != "" || canAgain || hasReveal || issue != store.AccountIssueNone || hasRetryZip || hasDelete {
-		more := button(buttonOnArt, "", icMore).Key("page-actions-more").Label(locales.ActionMoreActions()).
+	if link != "" || canCancel || canAgain || hasReveal || issue != store.AccountIssueNone || hasRetryZip || hasDelete {
+		var more ui.Element
+		if standaloneMV {
+			more = videoTheaterTopBtn("", icMore, false)
+		} else {
+			more = button(buttonOnArt, "", icMore)
+		}
+		more.Key("page-actions-more").Label(locales.ActionMoreActions()).
 			Style(style.Width(38), style.Height(38), style.Padding(0), style.Radius(radiusFull))
 		more.PopoverMenuButton(func(m *ui.Menu) {
 			if !live {
 				return
+			}
+			if canCancel {
+				m.Item(cancelWord(j)).OnClick(func() {
+					if cur := s.Detail(); cur != nil {
+						s.Cancel(cur.ID)
+						a.Sync()
+					}
+				})
 			}
 			if link != "" {
 				m.Item(locales.ActionCopyLink()).OnClick(func() {
@@ -2147,6 +2330,21 @@ func (a *App) titleActions(hc *ui.Memo[heroColors], live bool) {
 	a.pageActions(p, j, hc, live)
 }
 
+func firstALACRepairFailureReason(res client.RecordALACRepairResult) string {
+	for _, it := range res.Items {
+		raw := strings.TrimSpace(it.Error)
+		if raw == "" && strings.EqualFold(it.Status, "error") {
+			raw = strings.TrimSpace(it.Reason)
+		}
+		if raw == "" {
+			continue
+		}
+		raw = strings.TrimSpace(strings.TrimPrefix(raw, "alacrepair:"))
+		return raw
+	}
+	return ""
+}
+
 // pageURL returns the Apple Music URL of the open album/playlist/job, or "".
 func (a *App) pageURL(p *store.AlbumPage, j *store.Job) string {
 	if p != nil && p.Hit.URL != "" {
@@ -2162,10 +2360,23 @@ func (a *App) pageURL(p *store.AlbumPage, j *store.Job) string {
 }
 
 // openArtistDirect jumps to Home and opens artist h directly by its exact
-// Apple Music catalog ID, without overwriting Omni or running a name search.
+// Apple Music catalog ID, without running a name search. When jumping from a
+// non-Home screen (such as Queue or an Album page), it records the origin for
+// the Back button and clears any stale multiline pasted URLs on Home so the
+// old URL box doesn't pin above the artist shelf.
 func (a *App) openArtistDirect(h client.SearchHit, storefront string) {
 	if h.ID == "" {
 		return
+	}
+	prev := a.Screen
+	var prevTrail []Screen
+	var prevDetailID string
+	if prev == ScreenAlbum {
+		prevTrail = slices.Clone(a.trail)
+		prevDetailID = a.Store.DetailID
+	}
+	if prev != ScreenHome && len(a.Store.Omni.Links) > 0 {
+		a.Store.SetOmniText("")
 	}
 	a.searchSel, a.searchReveal, a.searchKeyed = "", false, false
 	a.backKeyed, a.focusArtistBack = false, false
@@ -2176,4 +2387,10 @@ func (a *App) openArtistDirect(h client.SearchHit, storefront string) {
 	a.artistFly.instant = true
 	a.Store.OpenArtistIn(h, storefront)
 	a.goScreen(ScreenHome, false)
+	if prev != ScreenHome {
+		a.artistReturn = prev
+		a.artistReturnTrail = prevTrail
+		a.artistReturnDetailID = prevDetailID
+		a.Sync()
+	}
 }

@@ -217,11 +217,12 @@ func buildFLACTagsWithRules(cfg config.DownloadConfig, rules *outputrule.Pipelin
 	}
 
 	add(flacALACBrokenKey, rt.alacBroken)
+	add(flacALACRepairedKey, rt.alacRepaired)
 	// Emit any additional custom Vorbis Comments added by processing rules
 	// (e.g. ROONTRACKTAG, ORIGINALDATE, ORIGALBUM) in deterministic order.
 	baseCustom := map[string]bool{
 		"LABEL": true, "PERFORMER": true, "RELEASETIME": true,
-		"ISRC": true, "UPC": true, flacALACBrokenKey: true,
+		"ISRC": true, "UPC": true, flacALACBrokenKey: true, flacALACRepairedKey: true,
 	}
 	for _, k := range sortedCustomKeys(ts.Custom) {
 		upper := strings.ToUpper(strings.TrimSpace(k))
@@ -295,30 +296,30 @@ func parseVorbisCommentPayload(data []byte) (vendor string, tags []flacTag, err 
 	if len(data) < 8 {
 		return "", nil, errors.New("truncated VORBIS_COMMENT block")
 	}
-	vendorLen := int(binary.LittleEndian.Uint32(data[0:4]))
+	vendorLen := binary.LittleEndian.Uint32(data[0:4])
 	off := 4
-	if vendorLen < 0 || off+vendorLen+4 > len(data) {
+	if uint64(vendorLen) > uint64(len(data)-off-4) {
 		return "", nil, errors.New("invalid VORBIS_COMMENT vendor length")
 	}
-	vendor = string(data[off : off+vendorLen])
-	off += vendorLen
-	count := int(binary.LittleEndian.Uint32(data[off : off+4]))
+	vendor = string(data[off : off+int(vendorLen)])
+	off += int(vendorLen)
+	count := binary.LittleEndian.Uint32(data[off : off+4])
 	off += 4
-	if count < 0 || count > 1<<20 {
+	if count > 1<<20 || uint64(count)*4 > uint64(len(data)-off) {
 		return "", nil, errors.New("invalid VORBIS_COMMENT count")
 	}
 	tags = make([]flacTag, 0, count)
-	for i := 0; i < count; i++ {
-		if off+4 > len(data) {
+	for range count {
+		if len(data)-off < 4 {
 			return "", nil, errors.New("truncated VORBIS_COMMENT entry length")
 		}
-		n := int(binary.LittleEndian.Uint32(data[off : off+4]))
+		n := binary.LittleEndian.Uint32(data[off : off+4])
 		off += 4
-		if n < 0 || off+n > len(data) {
+		if uint64(n) > uint64(len(data)-off) {
 			return "", nil, errors.New("truncated VORBIS_COMMENT entry")
 		}
-		entry := string(data[off : off+n])
-		off += n
+		entry := string(data[off : off+int(n)])
+		off += int(n)
 		k, v, ok := strings.Cut(entry, "=")
 		if !ok {
 			continue
@@ -757,55 +758,81 @@ func readFLACMetadataBlocks(r io.ReaderAt, size int64) ([]flacMetadataBlock, int
 // readFLACLyrics reads the LYRICS Vorbis Comment from a FLAC file without
 // touching audio frames or artwork.
 func readFLACLyrics(path string) (string, bool) {
+	lyrics, ok, _ := readFLACLyricsAndCount(path)
+	return lyrics, ok
+}
+
+func readFLACLyricsAndCount(path string) (string, bool, int) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", false
+		return "", false, 0
 	}
 	defer f.Close()
 	stat, err := f.Stat()
 	if err != nil {
-		return "", false
+		return "", false, 0
 	}
 	blocks, _, err := readFLACMetadataBlocks(f, stat.Size())
 	if err != nil {
-		return "", false
+		return "", false, 0
 	}
+	vcCount := 0
+	lyrics := ""
+	hasLyrics := false
 	for _, b := range blocks {
 		if b.typ != flacBlockVorbisComment {
 			continue
 		}
+		vcCount++
 		payload := make([]byte, b.payloadLen)
 		if _, err := io.ReadFull(io.NewSectionReader(f, b.payloadOff, b.payloadLen), payload); err != nil {
-			return "", false
+			return "", false, 0
 		}
 		_, tags, err := parseVorbisCommentPayload(payload)
 		if err != nil {
-			return "", false
+			return "", false, 0
 		}
-		for _, tag := range tags {
-			if strings.EqualFold(tag.Key, "LYRICS") {
-				return tag.Value, true
+		if !hasLyrics {
+			for _, tag := range tags {
+				if strings.EqualFold(tag.Key, "LYRICS") {
+					lyrics = tag.Value
+					hasLyrics = true
+					break
+				}
 			}
 		}
-		return "", true
 	}
-	return "", false
+	if vcCount == 0 {
+		return "", false, 0
+	}
+	return lyrics, true, vcCount
 }
 
 // rewriteFLACLyrics replaces the LYRICS Vorbis Comment in path while keeping
 // every other tag, picture block, seektable, and audio frame untouched.
+// Concurrent writes to path are serialized via processOutputLocks.
 func rewriteFLACLyrics(ctx context.Context, path, lyrics string, streamLimit *limits.Semaphore) error {
+	unlock, err := processOutputLocks.acquireContext(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return rewriteFLACLyricsLocked(ctx, path, lyrics, streamLimit)
+}
+
+// rewriteFLACLyricsLocked requires the caller to hold processOutputLocks for path.
+func rewriteFLACLyricsLocked(ctx context.Context, path, lyrics string, streamLimit *limits.Semaphore) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if existing, ok := readFLACLyrics(path); ok && existing == lyrics {
+	if existing, ok, vcCount := readFLACLyricsAndCount(path); ok && vcCount == 1 && existing == lyrics {
 		return nil
 	}
 	var updates []flacTag
 	if lyrics != "" {
 		updates = []flacTag{{Key: "LYRICS", Value: lyrics}}
 	}
-	return patchFLACVorbisComments(ctx, path, updates, []string{"LYRICS"}, streamLimit)
+	return patchFLACVorbisCommentsLocked(ctx, path, updates, []string{"LYRICS"}, streamLimit)
 }
 
 func patchFLACReplayGain(ctx context.Context, path string, rg replayGainTags, streamLimit *limits.Semaphore) error {
@@ -816,13 +843,30 @@ func patchFLACReplayGain(ctx context.Context, path string, rg replayGainTags, st
 	return patchFLACVorbisComments(ctx, path, updates, nil, streamLimit)
 }
 
+// patchFLACReplayGainLocked requires the caller to hold processOutputLocks for path.
+func patchFLACReplayGainLocked(ctx context.Context, path string, rg replayGainTags, streamLimit *limits.Semaphore) error {
+	updates := rg.flacTags()
+	if len(updates) == 0 {
+		return nil
+	}
+	return patchFLACVorbisCommentsLocked(ctx, path, updates, nil, streamLimit)
+}
+
 // flacCommentWindow prefers the small, contiguous comment + padding slot.
 // TagLib can put PICTURE between them. If needed, include intervening blocks
 // in the edit, counting only the bytes freed by the comment and padding.
 // A non-empty remainder must fit at least one four-byte PADDING header.
 func flacCommentWindow(blocks []flacMetadataBlock, vcIdx, payloadLen int) ([]flacMetadataBlock, int64) {
-	if vcIdx < 0 {
+	if vcIdx < 0 || vcIdx >= len(blocks) {
 		return nil, 0
+	}
+	// If duplicate VORBIS_COMMENT blocks exist (non-conformant stream), fall
+	// back to the atomic full-metadata rewrite so duplicates are consolidated
+	// cleanly instead of mismatching in-place window accounting.
+	for i, b := range blocks {
+		if i != vcIdx && b.typ == flacBlockVorbisComment {
+			return nil, 0
+		}
 	}
 	end := vcIdx + 1
 	left := blocks[vcIdx].payloadLen - int64(payloadLen)
@@ -890,8 +934,20 @@ func rewriteFLACCommentWindow(f *os.File, window []flacMetadataBlock, payload []
 }
 
 // patchFLACVorbisComments upserts updates and removes removeKeys (matched
-// case-insensitively) inside the FLAC file's VORBIS_COMMENT block.
+// case-insensitively) inside the FLAC file's VORBIS_COMMENT block, serializing
+// concurrent writers to path through processOutputLocks.
 func patchFLACVorbisComments(ctx context.Context, path string, updates []flacTag, removeKeys []string, streamLimit *limits.Semaphore) error {
+	unlock, err := processOutputLocks.acquireContext(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return patchFLACVorbisCommentsLocked(ctx, path, updates, removeKeys, streamLimit)
+}
+
+// patchFLACVorbisCommentsLocked performs the FLAC metadata edit assuming the
+// caller already holds processOutputLocks for path.
+func patchFLACVorbisCommentsLocked(ctx context.Context, path string, updates []flacTag, removeKeys []string, streamLimit *limits.Semaphore) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -927,25 +983,30 @@ func patchFLACVorbisComments(ctx context.Context, path string, updates []flacTag
 	}
 
 	vcIdx := -1
-	vendor := flacVendorString
+	vendor := ""
 	var tags []flacTag
 	for i, b := range blocks {
-		if b.typ == flacBlockVorbisComment {
-			vcIdx = i
-			payload := make([]byte, b.payloadLen)
-			if _, err := io.ReadFull(io.NewSectionReader(f, b.payloadOff, b.payloadLen), payload); err != nil {
-				return err
-			}
-			v, parsed, err := parseVorbisCommentPayload(payload)
-			if err != nil {
-				return err
-			}
-			if v != "" {
-				vendor = v
-			}
-			tags = parsed
-			break
+		if b.typ != flacBlockVorbisComment {
+			continue
 		}
+		if vcIdx < 0 {
+			vcIdx = i
+		}
+		payload := make([]byte, b.payloadLen)
+		if _, err := io.ReadFull(io.NewSectionReader(f, b.payloadOff, b.payloadLen), payload); err != nil {
+			return err
+		}
+		v, parsed, err := parseVorbisCommentPayload(payload)
+		if err != nil {
+			return err
+		}
+		if vendor == "" && v != "" {
+			vendor = v
+		}
+		tags = append(tags, parsed...)
+	}
+	if vendor == "" {
+		vendor = flacVendorString
 	}
 
 	replaceSet := make(map[string]bool, len(updates)+len(removeKeys))

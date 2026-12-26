@@ -932,3 +932,93 @@ func TestPortableConfigImportErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdateConfigRejectsInvalidOrUnwritableStorageDirs(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	goodDL := filepath.Join(base, "downloads")
+	goodTmp := filepath.Join(base, "tmp")
+	if err := os.MkdirAll(goodDL, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(goodTmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	regularFile := filepath.Join(base, "regular-file")
+	if err := os.WriteFile(regularFile, []byte("not a dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	roDir := filepath.Join(base, "readonly")
+	if err := os.MkdirAll(roDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.Download.DownloadsDir = goodDL
+	cfg.Download.TempDir = goodTmp
+	srv := newServer(t, Deps{Config: config.NewStore(cfg)})
+	srv.dirWritableFn = func(p string) bool {
+		return filepath.Clean(p) != filepath.Clean(roDir)
+	}
+	routes := srv.Routes()
+
+	for _, tc := range []struct {
+		name string
+		key  string
+		val  string
+	}{
+		{"empty downloads_dir", "downloads_dir", ""},
+		{"blank downloads_dir", "downloads_dir", "   "},
+		{"empty temp_dir", "temp_dir", ""},
+		{"regular file as downloads_dir", "downloads_dir", regularFile},
+		{"nested under regular file", "downloads_dir", filepath.Join(regularFile, "sub")},
+		{"regular file as temp_dir", "temp_dir", regularFile},
+		{"unwritable downloads_dir", "downloads_dir", roDir},
+		{"nested under unwritable downloads_dir", "downloads_dir", filepath.Join(roDir, "sub")},
+		{"unwritable temp_dir", "temp_dir", roDir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]any{"download": map[string]any{tc.key: tc.val}})
+			rec := requestJSON(t, routes, http.MethodPut, "/api/v1/config", string(raw))
+			assertErrorCode(t, rec, http.StatusUnprocessableEntity, CodeInvalidConfig)
+		})
+	}
+
+	// Updating an unrelated key must still succeed even when a configured dir is synthetic.
+	other := requestJSON(t, routes, http.MethodPut, "/api/v1/config", `{"download":{"embed_lyrics":false}}`)
+	if other.Code != http.StatusOK {
+		t.Fatalf("unrelated update status = %d, body = %s", other.Code, other.Body.String())
+	}
+}
+
+func TestPutConfigPreservesMaskedALACRepairRemoteToken(t *testing.T) {
+	t.Parallel()
+	cfg := config.Default()
+	cfg.Download.ALACRepairRemoteToken = "real-alac-secret"
+	store := config.NewStore(cfg)
+	srv := newServer(t, Deps{Config: store})
+	routes := srv.Routes()
+
+	redacted, err := redactedConfigView(store.Get())
+	if err != nil {
+		t.Fatalf("redactedConfigView: %v", err)
+	}
+	dl, _ := redacted["download"].(map[string]any)
+	if dl["alac_repair_remote_token"] != secretMask {
+		t.Fatalf("redactedConfigView alac_repair_remote_token = %v, want %q", dl["alac_repair_remote_token"], secretMask)
+	}
+
+	// Sending the redacted placeholder ("...") back alongside another field must not overwrite the real token.
+	putRec := requestJSON(t, routes, http.MethodPut, "/api/v1/config",
+		`{"download":{"alac_repair_remote_token":"...","embed_lyrics":false}}`)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/v1/config status = %d, body = %s", putRec.Code, putRec.Body.String())
+	}
+	saved := store.Get()
+	if saved.Download.ALACRepairRemoteToken != "real-alac-secret" {
+		t.Fatalf("saved ALACRepairRemoteToken = %q, want preserved %q", saved.Download.ALACRepairRemoteToken, "real-alac-secret")
+	}
+	if saved.Download.EmbedLyrics {
+		t.Fatalf("saved EmbedLyrics = true, want false")
+	}
+}

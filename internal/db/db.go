@@ -30,9 +30,25 @@ type Store struct {
 	db           *sql.DB // sole writer, including all read-modify-write transactions
 	readDB       *sql.DB // query-only WAL connections, or db for private databases
 	itemProgress itemProgressGroup
+
+	// Reusable prepared statements for SSE/progress hot paths, prepared once
+	// during OpenWith (after migrations and WAL reader setup) and closed in
+	// Close(). database/sql manages per-connection caching safely across
+	// concurrent callers and pooled connections.
+	stmtListEventsAfterLimit *sql.Stmt
+	stmtGetJobStatus         *sql.Stmt
+	stmtUpdateItem           *sql.Stmt
+	stmtInsertEvent          *sql.Stmt
+
 	downloadsDir atomic.Pointer[string]
 	// downloadsDirFn, when set, is the live downloads dir (FollowDownloadsDir).
 	downloadsDirFn func() string
+	// filesExtRev and filesUpgRev are monotonic revision counters persisted in
+	// config_meta and mirrored atomically in memory so upgrade probe cache
+	// invalidation is O(1) without full-table scans and distinguishes external
+	// file mutations (downloads/resets/deletes/disk-checks) from upgrade runs.
+	filesExtRev atomic.Uint64
+	filesUpgRev atomic.Uint64
 }
 
 // Options configure OpenWith.
@@ -91,8 +107,29 @@ func OpenWith(path string, opts Options) (*Store, error) {
 		_ = store.Close()
 		return nil, err
 	}
+	if err := store.prepareHotStatements(context.Background()); err != nil {
+		_ = store.Close()
+		return nil, err
+	}
 	store.SetDownloadsDir(opts.DownloadsDir)
 	return store, nil
+}
+
+func (s *Store) prepareHotStatements(ctx context.Context) error {
+	var err error
+	if s.stmtListEventsAfterLimit, err = s.readDB.PrepareContext(ctx, listEventsAfterLimitSQL); err != nil {
+		return fmt.Errorf("prepare list events: %w", err)
+	}
+	if s.stmtGetJobStatus, err = s.readDB.PrepareContext(ctx, getJobStatusSQL); err != nil {
+		return fmt.Errorf("prepare get job status: %w", err)
+	}
+	if s.stmtUpdateItem, err = s.db.PrepareContext(ctx, updateItemSQL); err != nil {
+		return fmt.Errorf("prepare update item: %w", err)
+	}
+	if s.stmtInsertEvent, err = s.db.PrepareContext(ctx, insertEventSQL); err != nil {
+		return fmt.Errorf("prepare insert event: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) initialize(path, backupPath string, opts Options) error {
@@ -132,6 +169,9 @@ func (s *Store) initialize(path, backupPath string, opts Options) error {
 		}
 	}
 	if err := migrateWith(ctx, s.db, latestSchemaVersion(), migrationEnv{downloadsDir: opts.DownloadsDir, now: now()}); err != nil {
+		return err
+	}
+	if err := s.loadFilesVersions(ctx); err != nil {
 		return err
 	}
 	// Job rows written before overrides lost media_user_token may still hold
@@ -187,10 +227,23 @@ func (s *Store) DownloadsDir() string {
 }
 
 func (s *Store) Close() error {
-	if s.readDB == s.db {
-		return s.db.Close()
+	var errs []error
+	for _, st := range []*sql.Stmt{
+		s.stmtListEventsAfterLimit,
+		s.stmtGetJobStatus,
+		s.stmtUpdateItem,
+		s.stmtInsertEvent,
+	} {
+		if st != nil {
+			errs = append(errs, st.Close())
+		}
 	}
-	return errors.Join(s.readDB.Close(), s.db.Close())
+	if s.readDB == s.db {
+		errs = append(errs, s.db.Close())
+		return errors.Join(errs...)
+	}
+	errs = append(errs, s.readDB.Close(), s.db.Close())
+	return errors.Join(errs...)
 }
 
 func (s *Store) Ping(ctx context.Context) error {

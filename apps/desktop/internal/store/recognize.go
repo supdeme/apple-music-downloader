@@ -2,10 +2,13 @@ package store
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"strings"
 	"time"
 
 	"amdl/apps/desktop/internal/playerstate"
+	"amdl/apps/desktop/locales"
 	"amdl/internal/client"
 	"amdl/internal/playerrpc"
 )
@@ -39,12 +42,75 @@ type RecognizeState struct {
 	ProbeInFlight  bool
 	Result         *client.RecognizeResult
 	Err            string
+	ErrKind        string
 	History        []RecognizeHistoryEntry
 
 	seq             uint64
+	reqCtx          context.Context
+	reqCancel       context.CancelFunc
+	owner           recognizeOwner
 	prefetchKey     string
 	prefetchDone    bool
 	prefetchWaiters []func()
+}
+
+// A file picker can outlive its account before Busy is set. A successful
+// match can outlive it while waiting for automatic playback. Keep the owner
+// for the entire generation, including both of these idle intervals.
+type recognizeOwner struct {
+	defaultAccount, regionalAccount, region string
+	known                                   bool
+}
+
+func (s *Store) recognizeOwner() recognizeOwner {
+	sf := s.SearchRegion()
+	return recognizeOwner{s.browseOwner(""), s.browseOwner(sf), sf, s.Server.Accounts != nil}
+}
+
+func (s *Store) onRecognizeAccountChanged() {
+	r := &s.Recognize
+	if r.seq == 0 {
+		return
+	}
+	next := s.recognizeOwner()
+	if !r.owner.known {
+		// A first account snapshot on a cold connection establishes the owner.
+		r.owner = next
+	} else if next != r.owner {
+		s.CancelRecognizePending()
+	}
+}
+
+func (s *Store) nextRecognizeSeq() uint64 {
+	r := &s.Recognize
+	if r.reqCancel != nil {
+		r.reqCancel()
+	}
+	r.reqCtx, r.reqCancel = nil, nil
+	r.prefetchKey, r.prefetchDone, r.prefetchWaiters = "", false, nil
+	r.owner = s.recognizeOwner()
+	r.seq++
+	return r.seq
+}
+
+// RecognizeContext returns a cancellable context bound to the active
+// recognition generation seq. Advancing seq (stop, leave, supersede,
+// account switch, reset) or closing the store cancels it.
+func (s *Store) RecognizeContext(seq uint64) context.Context {
+	if s == nil || seq == 0 || seq != s.Recognize.seq {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		return ctx
+	}
+	r := &s.Recognize
+	if r.reqCtx == nil {
+		parent := s.ctx
+		if parent == nil {
+			parent = context.Background()
+		}
+		r.reqCtx, r.reqCancel = context.WithCancel(parent)
+	}
+	return r.reqCtx
 }
 
 // RecognizeSeq returns the current recognition generation token.
@@ -62,7 +128,7 @@ func (s *Store) BeginRecognizeListen(source string) uint64 {
 		source = "mic"
 	}
 	r := &s.Recognize
-	r.seq++
+	s.nextRecognizeSeq()
 	r.Busy = false
 	r.Listening = true
 	r.Stage = "listening"
@@ -76,6 +142,7 @@ func (s *Store) BeginRecognizeListen(source string) uint64 {
 	r.ProbeInFlight = false
 	r.Result = nil
 	r.Err = ""
+	r.ErrKind = ""
 	s.markDirty(DirtyRecognize)
 	return r.seq
 }
@@ -102,7 +169,7 @@ func (s *Store) FinishRecognizeNoMatch(seq uint64) {
 	if !r.Listening || seq != r.seq {
 		return
 	}
-	r.seq++
+	s.nextRecognizeSeq()
 	r.Listening = false
 	r.Busy = false
 	r.ProbeInFlight = false
@@ -123,12 +190,20 @@ func (s *Store) StopRecognizeListen(seq uint64) {
 	if !r.Listening {
 		return
 	}
-	r.seq++
+	s.nextRecognizeSeq()
 	r.Listening = false
 	r.ProbeInFlight = false
 	r.Stage = ""
 	r.ListenLevel = 0
 	s.markDirty(DirtyRecognize)
+}
+
+func recognitionFailure(err error) (message string, rateLimited bool) {
+	var apiErr *client.APIError
+	if errors.As(err, &apiErr) && (apiErr.Status == http.StatusTooManyRequests || apiErr.Code == "upstream_rate_limited") {
+		return locales.RecognizeRateLimited(), true
+	}
+	return err.Error(), false
 }
 
 // ProbeRecognizeListen submits a progressive Shazam signature while capture
@@ -140,7 +215,7 @@ func (s *Store) ProbeRecognizeListen(seq uint64, storefront string, sig client.R
 	if !r.Listening || seq != r.seq || r.ProbeInFlight {
 		return
 	}
-	c, ctx := s.client, s.ctx
+	c := s.client
 	if c == nil {
 		if onDone != nil {
 			onDone(false, client.RecognizeResult{})
@@ -148,6 +223,7 @@ func (s *Store) ProbeRecognizeListen(seq uint64, storefront string, sig client.R
 		s.FailRecognize(seq, "Backend is not connected")
 		return
 	}
+	reqCtx := s.RecognizeContext(seq)
 	source := r.ListenSource
 	if source == "" {
 		source = "mic"
@@ -157,18 +233,26 @@ func (s *Store) ProbeRecognizeListen(seq uint64, storefront string, sig client.R
 	s.markDirty(DirtyRecognize)
 
 	go func() {
-		res, err := c.RecognizeSignatures(ctx, storefront, []client.RecognizeSignature{sig})
-		s.postIf(ctx, func() {
+		res, err := c.RecognizeSignatures(reqCtx, storefront, []client.RecognizeSignature{sig})
+		if reqCtx.Err() != nil {
+			return
+		}
+		s.postIf(reqCtx, func() {
 			if seq != r.seq || !r.Listening {
 				return
 			}
 			r.ProbeInFlight = false
 			if err != nil {
-				if final || strings.Contains(strings.ToLower(err.Error()), "rate") {
+				message, rateLimited := recognitionFailure(err)
+				if final || rateLimited {
+					s.nextRecognizeSeq()
 					r.Listening = false
+					r.Busy = false
 					r.Stage = ""
 					r.ListenLevel = 0
-					r.Err = err.Error()
+					r.Result = nil
+					r.Err = message
+					r.ErrKind = ""
 					s.markDirty(DirtyRecognize)
 					if onDone != nil {
 						onDone(false, client.RecognizeResult{})
@@ -190,6 +274,7 @@ func (s *Store) ProbeRecognizeListen(seq uint64, storefront string, sig client.R
 				return
 			}
 			if final {
+				s.nextRecognizeSeq()
 				r.Listening = false
 				r.Busy = false
 				r.Stage = ""
@@ -208,11 +293,28 @@ func (s *Store) ProbeRecognizeListen(seq uint64, storefront string, sig client.R
 	}()
 }
 
+// BeginRecognizeFile reserves a recognition generation token for an async
+// file picker or drop read. Retire a previous decode even if this picker
+// is cancelled, but keep completed matches visible until a file is chosen.
+func (s *Store) BeginRecognizeFile() uint64 {
+	s.CancelRecognizePending()
+	return s.Recognize.seq
+}
+
 // BeginRecognizeDecoding marks a new file clip recognition attempt in the
 // decoding phase and returns a sequence token so stale callbacks are ignored.
 func (s *Store) BeginRecognizeDecoding(fileName string, size int64) uint64 {
+	seq := s.BeginRecognizeFile()
+	s.BeginRecognizeDecodingFor(seq, fileName, size)
+	return seq
+}
+
+// BeginRecognizeDecodingFor transitions pending request seq into decoding.
+func (s *Store) BeginRecognizeDecodingFor(seq uint64, fileName string, size int64) bool {
 	r := &s.Recognize
-	r.seq++
+	if seq == 0 || seq != r.seq {
+		return false
+	}
 	r.Busy = true
 	r.Listening = false
 	r.ProbeInFlight = false
@@ -220,26 +322,151 @@ func (s *Store) BeginRecognizeDecoding(fileName string, size int64) uint64 {
 	r.FileName = fileName
 	r.FileSize = size
 	r.ListenSource = ""
+	r.ListenElapsed = 0
 	r.ListenLevel = 0
 	r.ListenHasAudio = false
 	r.Result = nil
 	r.Err = ""
+	r.ErrKind = ""
 	s.markDirty(DirtyRecognize)
-	return r.seq
+	return true
+}
+
+// CancelRecognizePending invalidates in-flight file/live/auto-play callbacks
+// and clears active Busy/Listening state while keeping Result and History.
+func (s *Store) CancelRecognizePending() {
+	r := &s.Recognize
+	s.nextRecognizeSeq()
+	wasBusy := r.Busy
+	changed := r.Busy || r.Listening || r.ProbeInFlight || r.Stage != "" || r.ListenLevel != 0
+	r.Busy, r.Listening, r.ProbeInFlight, r.Stage, r.ListenLevel = false, false, false, "", 0
+	if wasBusy {
+		r.FileName, r.FileSize = "", 0
+	}
+	if changed {
+		s.markDirty(DirtyRecognize)
+	}
+}
+
+// resetRecognizeView cancels in-flight recognition work and clears active
+// result/error state on connection reset while preserving session history and
+// advancing seq monotonically so stale callbacks can never match a later run.
+func (s *Store) resetRecognizeView() {
+	r := &s.Recognize
+	if r.seq == 0 && r.reqCancel == nil && !r.Busy && !r.Listening && !r.ProbeInFlight &&
+		r.Stage == "" && r.FileName == "" && r.FileSize == 0 && r.ListenSource == "" &&
+		r.ListenElapsed == 0 && r.ListenLevel == 0 && !r.ListenHasAudio && r.ListenAttempt == 0 &&
+		r.Result == nil && r.Err == "" {
+		return
+	}
+	s.nextRecognizeSeq()
+	r.Busy, r.Listening, r.ProbeInFlight, r.Stage = false, false, false, ""
+	r.FileName, r.FileSize, r.ListenSource = "", 0, ""
+	r.ListenElapsed, r.ListenLevel, r.ListenHasAudio, r.ListenAttempt = 0, 0, false, 0
+	r.Result = nil
+	r.Err = ""
+	r.ErrKind = ""
+}
+
+// ClearRecognizeError clears any displayed recognition error without disturbing
+// session history or a completed match.
+func (s *Store) ClearRecognizeError() {
+	r := &s.Recognize
+	if r.Err == "" && r.ErrKind == "" {
+		return
+	}
+	r.Err, r.ErrKind = "", ""
+	s.markDirty(DirtyRecognize)
+}
+
+// ClassifyRecognizeError maps low-level audio capture / backend errors into a
+// structured error kind so the Recognize screen can render localized copy and
+// re-translate dynamically on locale switches.
+func ClassifyRecognizeError(msg string) (kind, text string) {
+	trimmed := strings.TrimSpace(msg)
+	if trimmed == "" {
+		return "", ""
+	}
+	lower := strings.ToLower(trimmed)
+	switch {
+	case strings.Contains(lower, "permission denied"),
+		strings.Contains(lower, "access is denied"),
+		strings.Contains(lower, "notallowederror"),
+		strings.Contains(lower, "authorization"),
+		strings.Contains(lower, "privacy"):
+		return "permission", locales.RecognizeErrPermission()
+	case strings.Contains(lower, "no default"),
+		strings.Contains(lower, "no audio"),
+		strings.Contains(lower, "no capture device"),
+		strings.Contains(lower, "no input device"),
+		strings.Contains(lower, "device not found"),
+		strings.Contains(lower, "notfounderror"):
+		return "no_device", locales.RecognizeErrNoDevice()
+	case strings.Contains(lower, "connection refused"),
+		strings.Contains(lower, "pulseaudio"),
+		strings.Contains(lower, "pipewire"),
+		strings.Contains(lower, "pa_context"),
+		strings.Contains(lower, "alsa"),
+		strings.Contains(lower, "audio daemon"),
+		strings.Contains(lower, "server unavailable"),
+		strings.Contains(lower, "connect to audio"),
+		strings.Contains(lower, "wasapi"),
+		strings.Contains(lower, "coreaudio"):
+		return "audio_service", locales.RecognizeErrAudioService()
+	}
+	return "", trimmed
+}
+
+// RecognizeErrorText returns the current recognition error localized in the
+// active UI language.
+func (r *RecognizeState) RecognizeErrorText() string {
+	switch r.ErrKind {
+	case "permission":
+		return locales.RecognizeErrPermission()
+	case "no_device":
+		return locales.RecognizeErrNoDevice()
+	case "audio_service":
+		return locales.RecognizeErrAudioService()
+	case "capture_failed":
+		return locales.RecognizeErrCaptureFailed()
+	case "not_connected":
+		return locales.StoreNotConnected()
+	}
+	return r.Err
 }
 
 // FailRecognize records a local decode, capture, or validation error for seq.
+// Zero or stale tokens are ignored so late callbacks cannot clobber newer runs.
 func (s *Store) FailRecognize(seq uint64, msg string) {
 	r := &s.Recognize
-	if seq != 0 && seq != r.seq {
+	if seq == 0 || seq != r.seq {
 		return
 	}
-	r.Busy = false
-	r.Listening = false
-	r.ProbeInFlight = false
-	r.Stage = ""
-	r.ListenLevel = 0
-	r.Err = strings.TrimSpace(msg)
+	s.nextRecognizeSeq()
+	r.Busy, r.Listening, r.ProbeInFlight, r.Stage = false, false, false, ""
+	r.FileName, r.FileSize, r.ListenElapsed, r.ListenLevel, r.ListenHasAudio = "", 0, 0, 0, false
+	r.Result = nil
+	r.ErrKind, r.Err = ClassifyRecognizeError(msg)
+	s.markDirty(DirtyRecognize)
+}
+
+// FailRecognizeCapture records an audio capture failure with structured
+// localization, falling back to a generic localized capture failure rather than
+// leaking raw English driver errors.
+func (s *Store) FailRecognizeCapture(seq uint64, msg string) {
+	r := &s.Recognize
+	if seq == 0 || seq != r.seq {
+		return
+	}
+	s.nextRecognizeSeq()
+	r.Busy, r.Listening, r.ProbeInFlight, r.Stage = false, false, false, ""
+	r.FileName, r.FileSize, r.ListenElapsed, r.ListenLevel, r.ListenHasAudio = "", 0, 0, 0, false
+	r.Result = nil
+	kind, text := ClassifyRecognizeError(msg)
+	if kind == "" {
+		kind, text = "capture_failed", locales.RecognizeErrCaptureFailed()
+	}
+	r.ErrKind, r.Err = kind, text
 	s.markDirty(DirtyRecognize)
 }
 
@@ -247,16 +474,17 @@ func (s *Store) FailRecognize(seq uint64, msg string) {
 func (s *Store) RecognizeSignatures(seq uint64, fileName string, size int64, storefront string, sigs []client.RecognizeSignature) {
 	r := &s.Recognize
 	if seq == 0 {
-		r.seq++
-		seq = r.seq
+		seq = s.nextRecognizeSeq()
 	} else if seq != r.seq {
 		return
 	}
-	c, ctx := s.client, s.ctx
+	c := s.client
 	if c == nil {
-		s.FailRecognize(seq, "Backend is not connected")
+		s.FailRecognize(seq, locales.StoreNotConnected())
+		s.Recognize.ErrKind = "not_connected"
 		return
 	}
+	reqCtx := s.RecognizeContext(seq)
 	r.Busy = true
 	r.Listening = false
 	r.Stage = "matching"
@@ -264,11 +492,15 @@ func (s *Store) RecognizeSignatures(seq uint64, fileName string, size int64, sto
 	r.FileSize = size
 	r.Result = nil
 	r.Err = ""
+	r.ErrKind = ""
 	s.markDirty(DirtyRecognize)
 
 	go func() {
-		res, err := c.RecognizeSignatures(ctx, storefront, sigs)
-		s.postIf(ctx, func() {
+		res, err := c.RecognizeSignatures(reqCtx, storefront, sigs)
+		if reqCtx.Err() != nil {
+			return
+		}
+		s.postIf(reqCtx, func() {
 			s.finishRecognize(seq, fileName, res, err)
 		})
 	}()
@@ -283,7 +515,10 @@ func (s *Store) finishRecognize(seq uint64, fileName string, res client.Recogniz
 	r.Listening = false
 	r.Stage = ""
 	if err != nil {
-		r.Err = err.Error()
+		s.nextRecognizeSeq()
+		r.Result = nil
+		r.Err, _ = recognitionFailure(err)
+		r.ErrKind = ""
 		s.markDirty(DirtyRecognize)
 		return
 	}
@@ -292,9 +527,11 @@ func (s *Store) finishRecognize(seq uint64, fileName string, res client.Recogniz
 
 func (s *Store) recordRecognizeResult(fileName, source string, res client.RecognizeResult) {
 	r := &s.Recognize
+	s.nextRecognizeSeq()
 	copied := res
 	r.Result = &copied
 	r.Err = ""
+	r.ErrKind = ""
 	r.ListenSource = source
 	if copied.Matched {
 		entry := RecognizeHistoryEntry{
@@ -334,12 +571,10 @@ func (s *Store) SelectRecognizeHistory(idx int) {
 	}
 	entry := r.History[idx]
 	copied := entry.Result
-	r.Busy = false
-	r.Listening = false
-	r.ProbeInFlight = false
-	r.Stage = ""
-	r.FileName = entry.FileName
-	r.ListenSource = entry.Source
+	s.nextRecognizeSeq()
+	r.Busy, r.Listening, r.ProbeInFlight, r.Stage = false, false, false, ""
+	r.FileName, r.FileSize, r.ListenSource = entry.FileName, 0, entry.Source
+	r.ListenElapsed, r.ListenLevel, r.ListenHasAudio = 0, 0, false
 	r.Result = &copied
 	r.Err = ""
 	s.markDirty(DirtyRecognize)
@@ -348,7 +583,7 @@ func (s *Store) SelectRecognizeHistory(idx int) {
 // ResetRecognize clears the current active match/error while keeping history.
 func (s *Store) ResetRecognize() {
 	r := &s.Recognize
-	r.seq++
+	s.nextRecognizeSeq()
 	r.Busy = false
 	r.Listening = false
 	r.ProbeInFlight = false
@@ -399,6 +634,9 @@ func (s *Store) PrefetchRecognizedPlaybackWith(songID, storefront string, stream
 	st := stream.Normalized()
 	key := songID + "|" + storefront + "|" + st.Level + "|" + st.Atmos + "|" + st.Policy
 	r := &s.Recognize
+	if r.seq == 0 {
+		s.nextRecognizeSeq()
+	}
 	if r.prefetchKey == key {
 		if r.prefetchDone {
 			if onReady != nil {
@@ -419,7 +657,7 @@ func (s *Store) PrefetchRecognizedPlaybackWith(songID, storefront string, stream
 	}
 
 	c := s.client
-	parent := s.ctx
+	parent := s.RecognizeContext(r.seq)
 	go func() {
 		ctx, cancel := context.WithTimeout(parent, recognizePlaybackPrefetchTO)
 		defer cancel()

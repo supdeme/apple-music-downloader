@@ -24,7 +24,9 @@ type themeEditorState struct {
 	previewSide     string // "dark" or "light"
 	showAdvanced    bool
 	uploading       bool
+	uploadGen       uint64
 	uploadName      string
+	bgURLErr        string
 	statusMsg       string
 	statusErr       bool
 
@@ -232,9 +234,13 @@ func (a *App) openThemeEditor(base *themes.Theme, asNew bool, c *ui.Context) {
 	ed.open = true
 	ed.creating = asNew
 	ed.showAdvanced = false
+	ed.uploading = false
+	ed.uploadGen++
 	ed.statusMsg = ""
 	ed.statusErr = false
 	ed.uploadName = ""
+	ed.bgURLErr = ""
+	a.setWallpaperErr("", "")
 	if a.isDark(c) {
 		ed.previewSide = "dark"
 	} else {
@@ -273,10 +279,14 @@ func (a *App) closeThemeEditor() {
 		return
 	}
 	a.themeEd.open = false
+	a.themeEd.uploading = false
+	a.themeEd.uploadGen++
 	a.themeEd.initialDraft = themes.Theme{}
 	a.themeEd.previewSide = ""
 	a.themeEd.statusMsg = ""
 	a.themeEd.statusErr = false
+	a.themeEd.bgURLErr = ""
+	a.setWallpaperErr("", "")
 	bumpSignal(a.sig.revThemeDraft)
 }
 
@@ -640,13 +650,13 @@ func (a *App) themePairingRow() {
 			cur := ui.NewSignal(ui.Untrack(read))
 			ui.Watch(read, func(v, _ string) { cur.Set(v) })
 			ui.Row().Style(style.Gap(8), style.Dynamic(func() style.Attr {
-				if a.isPhone() {
+				if settingsRowStacked() {
 					return style.Of(style.Direction(style.Vertical), style.Align(style.Stretch), style.Padding(10, 0), style.MinHeight(settingsRowHeight))
 				}
 				return style.Of(style.Direction(style.Horizontal), style.Align(style.Center), style.Height(settingsRowHeight))
 			})).Children(func() {
 				ui.Text(title).Style(childLabel(), style.Dynamic(func() style.Attr {
-					if a.isPhone() {
+					if settingsRowStacked() {
 						return style.Of()
 					}
 					return style.Of(style.Grow(1))
@@ -783,6 +793,8 @@ func (a *App) themeStudio(c *ui.Context) {
 					locales.SettingsThemeBgAlbum(),
 				})
 				bgTrack.OnChange(func() {
+					ed.uploadGen++
+					ed.uploading = false
 					bg := ed.ensureBackground()
 					switch ed.bgModeSig.Peek() {
 					case 1:
@@ -806,14 +818,21 @@ func (a *App) themeStudio(c *ui.Context) {
 							ui.Show(func() bool {
 								_ = a.sig.revThemeDraft.Get()
 								bg := ed.draft.Background
-								return bg != nil && (bg.AssetID != "" || bg.ImageURL != "")
+								return strings.TrimSpace(ed.bgURLSig.Get()) != "" || (bg != nil && (bg.AssetID != "" || bg.ImageURL != ""))
 							}, func() {
 								button(buttonGhost, locales.SettingsThemeClearImage(), icCross).OnClick(func() {
+									ed.uploadGen++
+									ed.uploading = false
 									bg := ed.ensureBackground()
+									if prev := bg.ImageURL; prev != "" && a.wallpapers != nil {
+										a.wallpapers.clearError(prev)
+									}
 									bg.AssetID = ""
 									bg.ImageURL = ""
 									ed.uploadName = ""
+									ed.bgURLErr = ""
 									ed.bgURLSig.Set("")
+									a.setWallpaperErr("", "")
 									notifyDraft()
 									bumpSignal(a.sig.revWallpaper)
 								})
@@ -833,12 +852,35 @@ func (a *App) themeStudio(c *ui.Context) {
 							urlIn := field("theme-bg-url", ed.bgURLSig, locales.SettingsThemeImageURLPlaceholder(), true)
 							urlIn.Style(style.MinWidth(120))
 							urlIn.OnChange(func() {
+								ed.uploadGen++
+								ed.uploading = false
 								bg := ed.ensureBackground()
 								u := strings.TrimSpace(ed.bgURLSig.Peek())
-								bg.ImageURL = u
-								if u != "" {
+								if a.wallpapers != nil {
+									if bg.ImageURL != "" {
+										a.wallpapers.clearError(bg.ImageURL)
+									}
+									if u != "" {
+										a.wallpapers.clearError(u)
+										if strings.HasPrefix(u, "/api/v1/themes/assets/") && a.Store != nil && a.Store.Client() != nil {
+											a.wallpapers.clearError(strings.TrimRight(a.Store.Client().Base(), "/") + u)
+										}
+									}
+								}
+								if u != "" && !isValidWallpaperURL(u) {
+									ed.bgURLErr = locales.SettingsThemeInvalidURL()
+									bg.ImageURL = ""
 									bg.AssetID = ""
 									ed.uploadName = ""
+									a.setWallpaperErr("", "")
+								} else {
+									ed.bgURLErr = ""
+									bg.ImageURL = u
+									if u != "" {
+										bg.AssetID = ""
+										ed.uploadName = ""
+									}
+									a.setWallpaperErr("", "")
 								}
 								notifyDraft()
 								bumpSignal(a.sig.revWallpaper)
@@ -857,6 +899,16 @@ func (a *App) themeStudio(c *ui.Context) {
 									a.chooseAndUploadWallpaper(c)
 								})
 							})
+						})
+						urlErrFn := func() string {
+							_ = a.sig.revThemeDraft.Get()
+							if ed.bgURLErr != "" {
+								return ed.bgURLErr
+							}
+							return a.wallpaperErrFor(ed.bgURLSig.Get())
+						}
+						ui.Show(func() bool { return urlErrFn() != "" }, func() {
+							ui.Text(urlErrFn).Style(style.FontSize(12), style.TextColor(adaptiveInk.Bad))
 						})
 					})
 				})
@@ -1021,7 +1073,12 @@ func (a *App) chooseAndUploadWallpaper(c *ui.Context) {
 		return
 	}
 	ed := a.ensureThemeEditor()
+	ed.uploadGen++
+	gen := ed.uploadGen
 	a.PickImageFile(func(name, contentType string, data []byte, errMsg string) {
+		if !ed.open || ed.uploadGen != gen {
+			return
+		}
 		if errMsg != "" {
 			ed.statusMsg = errMsg
 			ed.statusErr = true
@@ -1029,6 +1086,11 @@ func (a *App) chooseAndUploadWallpaper(c *ui.Context) {
 			return
 		}
 		if len(data) == 0 {
+			if name != "" {
+				ed.statusMsg = locales.SettingsThemeInvalidImage()
+				ed.statusErr = true
+				bumpSignal(a.sig.revThemeDraft)
+			}
 			return
 		}
 		ed.uploading = true
@@ -1042,6 +1104,9 @@ func (a *App) chooseAndUploadWallpaper(c *ui.Context) {
 			return
 		}
 		a.Store.UploadThemeAsset(contentType, data, func(meta themes.AssetMeta, err error) {
+			if !ed.open || ed.uploadGen != gen {
+				return
+			}
 			ed.uploading = false
 			if err != nil {
 				ed.statusMsg = err.Error()
@@ -1053,7 +1118,9 @@ func (a *App) chooseAndUploadWallpaper(c *ui.Context) {
 			bg.Mode = "image"
 			bg.AssetID = meta.AssetID
 			bg.ImageURL = ""
+			ed.bgURLErr = ""
 			ed.bgURLSig.Set("")
+			a.setWallpaperErr("", "")
 			if a.wallpapers == nil {
 				a.wallpapers = newWallpaperCache()
 			}

@@ -3,7 +3,6 @@ package ui
 import (
 	"context"
 	"math"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -238,10 +237,18 @@ func currentStatusStream(st listening.Status) (playerstate.TrackStream, bool) {
 	}, true
 }
 
-// Browser playback only offers streams. Keep the local slot out of both
-// blocks, including their numbering and drag targets, without mutating defaults.
+func (a *App) isRemotePlayback() bool {
+	return a.isBrowserHost() || (a.Player != nil && a.Player.RemoteSource != nil && a.Player.RemoteSource.Peek())
+}
+
+func (a *App) remotePlaybackTracked() bool {
+	return a.isBrowserHost() || (a.Player != nil && a.Player.RemoteSource != nil && a.Player.RemoteSource.Get())
+}
+
+// Browser and remote playback only offer streams. Keep the local slot out of
+// both blocks, including their numbering and drag targets, without mutating defaults.
 func (a *App) qualitySlots(slots []string) []string {
-	if a.BrowserConsole || runtime.GOOS == "js" {
+	if a.isRemotePlayback() {
 		if i := slices.Index(slots, playerstate.SlotLocal); i >= 0 {
 			return slices.Concat(slots[:i], slots[i+1:])
 		}
@@ -646,9 +653,21 @@ func (a *App) ensureTrackStreams(t listening.Track) {
 // the full manifest inventory is still loading.
 func (p *Playback) effectiveTrackStreams(st listening.Status) []playerstate.TrackStream {
 	var list []playerstate.TrackStream
-	if p.streamsSong == trackStreamsKey(p.current.Peek(), st.ID) {
+	if p.streamsSong == trackStreamsKey(p.Current(), st.ID) {
 		list = p.streamsSig.Get()
 	}
+	return effectiveTrackStreamsList(st, list)
+}
+
+func (p *Playback) effectiveTrackStreamsPeek(st listening.Status) []playerstate.TrackStream {
+	var list []playerstate.TrackStream
+	if p.streamsSong == trackStreamsKey(p.current.Peek(), st.ID) {
+		list = p.streamsSig.Peek()
+	}
+	return effectiveTrackStreamsList(st, list)
+}
+
+func effectiveTrackStreamsList(st listening.Status, list []playerstate.TrackStream) []playerstate.TrackStream {
 	cur, hasCur := currentStatusStream(st)
 	if len(list) == 0 {
 		if hasCur {
@@ -685,7 +704,10 @@ var deckPopoverGlass = glass.Glass{Tint: s.RGBA(12, 14, 20, 0.66)}
 
 func (a *App) qualityBadge() {
 	p := a.Player
-	open := ui.NewSignal(false)
+	if p.qualityOpen == nil {
+		p.qualityOpen = ui.NewSignal(false)
+	}
+	open := p.qualityOpen
 	moreMode := ui.NewSignal(false)
 	ui.Watch(p.expanded.Get, func(expanded, _ bool) {
 		if !expanded {
@@ -760,23 +782,28 @@ func (a *App) qualityOuterMenu(openMore func()) {
 	p := a.Player
 	p.qualityOrder.ensureSignals()
 	type outerKey struct {
-		id            string
-		codec         string
-		local         bool
-		localIndex    int
-		depth         int
-		rate          int
-		bitrate       int
-		quality       string
-		pinnedKey     string
-		downloadedKey string
-		revealedKey   string
-		switching     string
-		loading       bool
-		streamsLen    int
+		id              string
+		trackKey        string
+		codec           string
+		local           bool
+		localIndex      int
+		depth           int
+		rate            int
+		bitrate         int
+		quality         string
+		pinnedKey       string
+		downloadedKey   string
+		revealedKey     string
+		switching       playerstate.StreamSwitch
+		loading         bool
+		streamsResolved string
+		streamsFailed   string
+		streamsLen      int
+		remote          bool
 	}
 	keyFn := func() outerKey {
 		_ = p.qualityOrder.rev.Get()
+		remote := a.remotePlaybackTracked()
 		st := p.status.Get()
 		on, _ := a.savedQualityMenuLists()
 		trackKey := trackStreamsKey(p.Current(), st.ID)
@@ -784,20 +811,24 @@ func (a *App) qualityOuterMenu(openMore func()) {
 		streams := p.effectiveTrackStreams(st)
 		downloaded := downloadedOnlineSlots(cur, hasCur, streams)
 		return outerKey{
-			id:            st.ID,
-			codec:         st.Codec,
-			local:         st.Local,
-			localIndex:    st.Signal.LocalIndex,
-			depth:         st.Signal.BitDepth,
-			rate:          st.Signal.SampleRate,
-			bitrate:       st.Signal.Bitrate,
-			quality:       st.Signal.Quality,
-			pinnedKey:     playerstate.EncodeQualityMenu(on),
-			downloadedKey: downloadedSlotsKey(downloaded),
-			revealedKey:   p.revealedKey(trackKey),
-			switching:     p.SwitchingStream.Get(),
-			loading:       p.streamsLoading.Get(),
-			streamsLen:    len(streams),
+			id:              st.ID,
+			trackKey:        trackKey,
+			codec:           st.Codec,
+			local:           st.Local,
+			localIndex:      st.Signal.LocalIndex,
+			depth:           st.Signal.BitDepth,
+			rate:            st.Signal.SampleRate,
+			bitrate:         st.Signal.Bitrate,
+			quality:         st.Signal.Quality,
+			pinnedKey:       playerstate.EncodeQualityMenu(on),
+			downloadedKey:   downloadedSlotsKey(downloaded),
+			revealedKey:     p.revealedKey(trackKey),
+			switching:       p.SwitchingStream.Get(),
+			loading:         p.streamsLoading.Get(),
+			streamsResolved: p.streamsResolved.Get(),
+			streamsFailed:   p.streamsFailed.Get(),
+			streamsLen:      len(streams),
+			remote:          remote,
 		}
 	}
 
@@ -805,7 +836,7 @@ func (a *App) qualityOuterMenu(openMore func()) {
 		st := p.status.Peek()
 		trackKey := trackStreamsKey(p.current.Peek(), st.ID)
 		cur, hasCur := currentStatusStream(st)
-		streams := p.effectiveTrackStreams(st)
+		streams := p.effectiveTrackStreamsPeek(st)
 		pinned := playerstate.NormalizeQualityMenu(ok.pinnedKey)
 		downloaded := downloadedOnlineSlots(cur, hasCur, streams)
 		localVisible := slices.Contains(pinned, playerstate.SlotLocal) || (hasCur && cur.Slot == playerstate.SlotLocal)
@@ -858,7 +889,7 @@ func (a *App) qualityOuterMenu(openMore func()) {
 			for _, item := range outer {
 				it := item
 				isActive := it.Slot == activeSlot && (it.Slot != playerstate.SlotLocal || it.LocalIndex == activeLocal)
-				isSwitching := ok.switching != "" && ok.switching == it.Slot && (it.Slot != playerstate.SlotLocal || !isActive)
+				isSwitching := isStreamRowSwitching(ok.switching, it, isActive)
 				label := qualitySlotLabel(it.Slot)
 				spec := formatTrackStreamSpec(it)
 				rowKey := "player-stream-" + it.Slot
@@ -881,6 +912,9 @@ func (a *App) qualityOuterMenu(openMore func()) {
 							LocalIndex: it.LocalIndex,
 							AudioGroup: it.AudioGroup,
 						})
+						if p.qualityOpen != nil {
+							p.qualityOpen.Set(false)
+						}
 					},
 				})
 			}
@@ -888,6 +922,11 @@ func (a *App) qualityOuterMenu(openMore func()) {
 			a.deckStreamMoreButton("player-more-codecs", hiddenAvail, ok.loading, openMore)
 		})
 	})
+}
+
+func isStreamRowSwitching(target playerstate.StreamSwitch, it playerstate.TrackStream, active bool) bool {
+	return target.Slot != "" && target.Slot == it.Slot &&
+		(it.Slot != playerstate.SlotLocal || (!active && it.LocalIndex == target.LocalIndex))
 }
 
 func (a *App) qualityMoreEditor(goBack func()) {
@@ -898,6 +937,7 @@ func (a *App) qualityMoreEditor(goBack func()) {
 
 	curLists := func() (on, off []string) {
 		_ = d.rev.Get()
+		_ = a.remotePlaybackTracked()
 		if d.item != "" {
 			return d.on, d.off
 		}
@@ -982,9 +1022,11 @@ func (a *App) qualityMoreEditor(goBack func()) {
 					s.Radius(radiusControl), s.BorderWidth(1), s.BorderStyle(s.Dashed), s.BorderColor(deckWhite.Alpha(.18)),
 				).PassThrough(true)
 			})
-			for _, slot := range a.qualitySlots(playerstate.AllStreamSlots) {
-				a.qualityCodecRow(box, slot, curLists)
-			}
+			ui.DynamicOn(a.remotePlaybackTracked, func(bool) {
+				for _, slot := range a.qualitySlots(playerstate.AllStreamSlots) {
+					a.qualityCodecRow(box, slot, curLists)
+				}
+			})
 			ui.Show(func() bool {
 				_ = d.rev.Get()
 				return d.item != ""
@@ -1139,6 +1181,9 @@ func (a *App) qualityCodecRow(box ui.Element, slot string, curLists func() ([]st
 							LocalIndex: st.LocalIndex,
 							AudioGroup: st.AudioGroup,
 						})
+						if p.qualityOpen != nil {
+							p.qualityOpen.Set(false)
+						}
 					}
 				}
 			}

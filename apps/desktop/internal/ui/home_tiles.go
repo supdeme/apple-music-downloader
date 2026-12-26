@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
@@ -115,8 +116,80 @@ type indexedHit struct {
 }
 
 type indexedHits struct {
+	hits  []client.SearchHit
 	keys  []keyedHitKey
 	byKey map[string]indexedHit
+}
+
+func videoFileSpecEqual(a, b *domain.VideoFileSpec) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func resourceMarkEqual(a, b *domain.ResourceMark) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Kind == b.Kind &&
+		a.ID == b.ID &&
+		a.State == b.State &&
+		a.TracksDone == b.TracksDone &&
+		a.TracksWanted == b.TracksWanted &&
+		a.WithheldCount == b.WithheldCount &&
+		a.WantedAll == b.WantedAll &&
+		a.ActiveJobID == b.ActiveJobID &&
+		a.Paused == b.Paused &&
+		a.SongState == b.SongState &&
+		videoFileSpecEqual(a.File, b.File)
+}
+
+func searchHitEqual(a, b client.SearchHit) bool {
+	return a.ID == b.ID &&
+		a.Type == b.Type &&
+		a.Name == b.Name &&
+		a.URL == b.URL &&
+		a.ArtworkURL == b.ArtworkURL &&
+		a.ArtworkBgColor == b.ArtworkBgColor &&
+		a.ArtworkTextColor1 == b.ArtworkTextColor1 &&
+		a.ArtworkTextColor2 == b.ArtworkTextColor2 &&
+		a.ArtworkTextColor3 == b.ArtworkTextColor3 &&
+		a.ArtworkTextColor4 == b.ArtworkTextColor4 &&
+		a.ArtistName == b.ArtistName &&
+		a.ArtistID == b.ArtistID &&
+		a.AlbumName == b.AlbumName &&
+		a.AlbumID == b.AlbumID &&
+		a.LyricSnippet == b.LyricSnippet &&
+		a.ReleaseDate == b.ReleaseDate &&
+		a.Genre == b.Genre &&
+		a.TrackCount == b.TrackCount &&
+		a.DurationMS == b.DurationMS &&
+		a.ContentRating == b.ContentRating &&
+		a.AppleDigitalMaster == b.AppleDigitalMaster &&
+		a.ReleaseKind == b.ReleaseKind &&
+		boolPtrEqual(a.InAppleLibrary, b.InAppleLibrary) &&
+		resourceMarkEqual(a.Resource, b.Resource) &&
+		slices.Equal(a.AudioTraits, b.AudioTraits) &&
+		slices.Equal(a.ArtistCredits, b.ArtistCredits)
+}
+
+func indexedHitsEqual(a, b indexedHits) bool {
+	if len(a.keys) != len(b.keys) || len(a.hits) != len(b.hits) {
+		return false
+	}
+	for i := range a.keys {
+		if a.keys[i] != b.keys[i] || !searchHitEqual(a.hits[i], b.hits[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // indexHits builds the deduplicated key slice and an O(1) lookup map once per
@@ -126,10 +199,12 @@ func (a *App) indexHits(hits []client.SearchHit) indexedHits {
 	if n == 0 {
 		return indexedHits{}
 	}
+	copied := make([]client.SearchHit, n)
 	keys := make([]keyedHitKey, n)
 	byKey := make(map[string]indexedHit, n)
 	seen := make(map[string]int, n)
 	for i, h := range hits {
+		copied[i] = h
 		hk := a.hitKey(h)
 		k := hk
 		if c := seen[hk]; c > 0 {
@@ -139,7 +214,194 @@ func (a *App) indexHits(hits []client.SearchHit) indexedHits {
 		keys[i] = keyedHitKey{key: k, url: h.URL}
 		byKey[k] = indexedHit{hit: h, idx: i}
 	}
-	return indexedHits{keys: keys, byKey: byKey}
+	return indexedHits{hits: copied, keys: keys, byKey: byKey}
+}
+
+const maxSearchGridCols = 16
+
+type searchGridRow struct {
+	key   string
+	count int
+	keys  [maxSearchGridCols]keyedHitKey
+}
+
+func searchGridRowMatchesSel(r searchGridRow, sel string) bool {
+	if sel == "" {
+		return false
+	}
+	for i := range r.count {
+		k := r.keys[i].key
+		if k == sel || (len(k) > len(sel) && strings.HasPrefix(k, sel) && k[len(sel)] == '#') {
+			return true
+		}
+	}
+	return false
+}
+
+// virtualGridList renders a responsive multi-column grid of search or artist
+// hits as row-chunked virtualized ui.List rows inside an outer ScrollView
+// (home-body / home-artist) via MadeWhileShown. Only rows within a screen of
+// the visible viewport (plus any keyboard-selected row kept for ScrollIntoView)
+// are mounted; cover shadows remain unclipped via Overflow(Visible).
+func (a *App) virtualGridList(
+	listKey, group string,
+	rowHits func() []client.SearchHit,
+	colsFn func() int,
+	rowHeightFn func() float32,
+	colGap, rowGap float32,
+	width func() float32,
+	extraAttr mygostyle.Attr,
+	inArtistLayer bool,
+	renderItem func(h client.SearchHit, live func() client.SearchHit, itemKey string),
+) {
+	colsMemo := ui.NewMemo(func() int {
+		return min(max(colsFn(), 1), maxSearchGridCols)
+	})
+	rowH := ui.NewMemo(rowHeightFn)
+	idxMemo := ui.NewMemoFunc(func() indexedHits {
+		return a.indexHits(rowHits())
+	}, indexedHitsEqual)
+
+	var curRows []searchGridRow
+	rowsMemo := ui.NewMemoFunc(func() []searchGridRow {
+		idx := idxMemo.Get()
+		cols := colsMemo.Get()
+		n := len(idx.keys)
+		if n == 0 {
+			curRows = nil
+			return nil
+		}
+		nRows := (n + cols - 1) / cols
+		rows := make([]searchGridRow, 0, nRows)
+		for r := range nRows {
+			slice := idx.keys[r*cols : min(n, (r+1)*cols)]
+			var row searchGridRow
+			row.count = len(slice)
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "%s:%d:", group, cols)
+			for i, it := range slice {
+				row.keys[i] = it
+				sb.WriteString(it.key)
+				sb.WriteByte('\x00')
+				sb.WriteString(it.url)
+				sb.WriteByte(',')
+			}
+			row.key = sb.String()
+			rows = append(rows, row)
+		}
+		curRows = rows
+		return rows
+	}, slices.Equal)
+
+	list := ui.List(rowsMemo, func(r searchGridRow) string { return r.key }, func(r searchGridRow, _ ui.ListRow) {
+		rowItemsMemo := ui.NewMemoFunc(func() [maxSearchGridCols]client.SearchHit {
+			idx := idxMemo.Get()
+			var out [maxSearchGridCols]client.SearchHit
+			for i := range r.count {
+				if ih, ok := idx.byKey[r.keys[i].key]; ok {
+					out[i] = ih.hit
+				}
+			}
+			return out
+		}, func(a, b [maxSearchGridCols]client.SearchHit) bool {
+			for i := range r.count {
+				if !searchHitEqual(a[i], b[i]) {
+					return false
+				}
+			}
+			return true
+		})
+		initItems := ui.Untrack(rowItemsMemo.Get)
+		ui.Row().Style(
+			mygostyle.Width(mygostyle.Fill),
+			mygostyle.Gap(colGap),
+			mygostyle.Align(mygostyle.Start),
+		).Children(func() {
+			for i := range r.count {
+				slot := i
+				it := r.keys[slot]
+				h := initItems[slot]
+				liveHit := func() client.SearchHit {
+					cur := rowItemsMemo.Get()[slot]
+					if cur.ID != "" || cur.Name != "" || cur.URL != "" {
+						return cur
+					}
+					return h
+				}
+				renderItem(h, liveHit, group+":"+it.key)
+			}
+		})
+	}).RowHeight(ui.Untrack(rowH.Get)).
+		MadeWhileShown(func(searchGridRow) bool { return true }).
+		RowStyle(mygostyle.Attr{})
+
+	listAttrs := []mygostyle.Attr{
+		mygostyle.Overflow(mygostyle.Visible),
+		mygostyle.Width(func() mygostyle.Length { return mygostyle.Px(width()) }),
+		mygostyle.Height(func() mygostyle.Length {
+			n := len(rowsMemo.Get())
+			if n == 0 {
+				return mygostyle.Px(0)
+			}
+			return mygostyle.Px(float32(n)*rowH.Get() + float32(n-1)*rowGap)
+		}),
+		mygostyle.Gap(rowGap),
+	}
+	if extraAttr != (mygostyle.Attr{}) {
+		listAttrs = append(listAttrs, extraAttr)
+	}
+	list.Key(listKey).Style(listAttrs...)
+
+	ui.Watch(rowH.Get, func(h, _ float32) {
+		list.RowHeight(h)
+	})
+
+	// Keep any keyboard-selected offscreen row mounted at its layout position
+	// so its ScrollIntoView effect scrolls the outer ScrollView into view.
+	selectedRowMemo := ui.NewMemo(func() int {
+		if a.sig.artistActive.Get() != inArtistLayer {
+			return -1
+		}
+		sel := a.sig.searchSel.Get()
+		if sel == "" {
+			return -1
+		}
+		rows := rowsMemo.Get()
+		for i, r := range rows {
+			if searchGridRowMatchesSel(r, sel) {
+				return i
+			}
+		}
+		return -1
+	})
+	keptRow := ui.Untrack(selectedRowMemo.Get)
+	keepFn := func() []int {
+		if keptRow >= 0 && keptRow < len(curRows) {
+			return []int{keptRow}
+		}
+		return nil
+	}
+	list.Keep(keepFn)
+	ui.Watch(selectedRowMemo.Get, func(idx, _ int) {
+		keptRow = idx
+		list.Keep(keepFn)
+	})
+
+	if inArtistLayer {
+		a.artistSlide.gridList = list
+		ui.OnCleanup(func() {
+			if a.artistSlide.gridList == list {
+				a.artistSlide.gridList = nil
+			}
+		})
+	} else {
+		a.searchSlide.gridList = list
+		ui.OnCleanup(func() {
+			if a.searchSlide.gridList == list {
+				a.searchSlide.gridList = nil
+			}
+		})
+	}
 }
 
 func sliceHits(all []client.SearchHit, start, end int) []client.SearchHit {
@@ -211,7 +473,7 @@ func (a *App) tileGrid(key string, hits func() []client.SearchHit, skelCount fun
 		ui.Row().Key(rowKey).Style(rowAttrs...).Children(func() {
 			rowIdx := ui.NewMemoFunc(func() indexedHits {
 				return a.indexHits(rowHits())
-			}, func(_, _ indexedHits) bool { return false })
+			}, indexedHitsEqual)
 			rowKeys := ui.NewMemoFunc(func() []keyedHitKey {
 				return rowIdx.Get().keys
 			}, slices.Equal)
@@ -234,6 +496,22 @@ func (a *App) tileGrid(key string, hits func() []client.SearchHit, skelCount fun
 				}
 			})
 		})
+	}
+
+	tileColsFn := func() int { return groupColumns(key, width()) }
+	tileRowHeightFn := func() float32 {
+		sz := sizeFn()
+		if key == "music-videos" {
+			return sz*9/16 + videoCaptionGap + videoCaptionHeight
+		}
+		return sz + 10 + tileTextBlockH
+	}
+	renderVirtualTile := func(h client.SearchHit, liveHit func() client.SearchHit, itemKey string) {
+		if key == "music-videos" {
+			a.videoSearchTile(h, liveHit, itemKey, sizeFn, inArtistLayer, false)
+			return
+		}
+		a.hitTile(h, liveHit, itemKey, sizeFn, inArtistLayer, false)
 	}
 
 	renderSkelBlock := func(blockKey string, countFn func() int, withBlockMotion bool) {
@@ -294,10 +572,17 @@ func (a *App) tileGrid(key string, hits func() []client.SearchHit, skelCount fun
 		}
 		ui.Column().Key("visible").Style(visibleAttrs...).Children(func() {
 			renderSkelBlock("head-sk", headSkelCount, true)
+			if inArtistLayer {
+				ui.Show(func() bool { return len(hits()) > 0 }, func() {
+					a.virtualGridList("artist-grid", key, hits, tileColsFn, tileRowHeightFn, tileGap, 24, width, a.headRowEnterMotion(true), true, renderVirtualTile)
+				})
+				renderSkelBlock("extra-sk", extraSkelCount, false)
+				return
+			}
 			ui.Show(func() bool { return headCount() > 0 }, func() {
 				renderRow("head-row", func() []client.SearchHit {
 					return sliceHits(hits(), 0, headCount())
-				}, a.headRowEnterMotion(inArtistLayer), true)
+				}, a.headRowEnterMotion(false), true)
 			})
 			ui.Show(hasNearExtra, func() {
 				renderRow("near-extra", func() []client.SearchHit {
@@ -307,9 +592,9 @@ func (a *App) tileGrid(key string, hits func() []client.SearchHit, skelCount fun
 			renderSkelBlock("extra-sk", extraSkelCount, true)
 		})
 		ui.Show(func() bool { return !inArtistLayer && len(hits()) > nearEnd() }, func() {
-			renderRow("far-extra", func() []client.SearchHit {
+			a.virtualGridList("far-extra", key, func() []client.SearchHit {
 				return sliceHits(hits(), nearEnd(), len(hits()))
-			}, mygostyle.Attr{}, false)
+			}, tileColsFn, tileRowHeightFn, tileGap, 24, width, mygostyle.Attr{}, false, renderVirtualTile)
 		})
 		renderSkelBlock("far-sk", farSkelCount, false)
 	})
@@ -636,7 +921,7 @@ func (a *App) hitTile(h client.SearchHit, liveHit func() client.SearchHit, key s
 					a.flySourceBadge(hint, from, partHint, func() ui.Element { return qualityHint(hints) })
 				})
 			})
-			a.tileControlReactive(h, liveHit, func() bool { return hover.Get() || isSelected() })
+			a.tileControlReactive(h, liveHit, func() bool { return hover.Get() || isSelected() }, nil)
 		})
 
 		textAttrs := []mygostyle.Attr{
@@ -713,7 +998,7 @@ type tileControlKey struct {
 // queue's mark while a download of the album runs, which opens its page;
 // the library's check, which turns into a download button while pointed at,
 // to fetch the tracks missing from disk (those on disk are skipped).
-func (a *App) tileControlReactive(h client.SearchHit, liveHit func() client.SearchHit, shown func() bool) {
+func (a *App) tileControlReactive(h client.SearchHit, liveHit func() client.SearchHit, shown func() bool, openActive func()) {
 	s := a.Store
 	hk, from := a.hitKey(h), a.hitFrom(h)
 
@@ -757,7 +1042,7 @@ func (a *App) tileControlReactive(h client.SearchHit, liveHit func() client.Sear
 		if r == nil {
 			return ""
 		}
-		if total := store.MarkTotal(r, cur.TrackCount); total > 0 {
+		if total := store.MarkTotal(r, cur.TrackCount); total > 0 && (r.WantedAll || cur.TrackCount > 0 || total > r.TracksDone) {
 			return fmt.Sprintf("%d/%d", r.TracksDone, total)
 		}
 		return ""
@@ -894,6 +1179,10 @@ func (a *App) tileControlReactive(h client.SearchHit, liveHit func() client.Sear
 			mark, _ := s.HitMark(cur)
 			switch {
 			case mark == store.MarkActive && (cur.Type == "album" || cur.Type == "playlist"):
+				if openActive != nil {
+					openActive()
+					return
+				}
 				a.openingFrom("hit:" + hk)
 				a.OpenAlbum(cur)
 			case mark == store.MarkActive:
@@ -1092,7 +1381,7 @@ func (a *App) songGrid(group string, hits func() []client.SearchHit, skelCount f
 		ui.Row().Key(rowKey).Style(rowAttrs...).Children(func() {
 			rowIdx := ui.NewMemoFunc(func() indexedHits {
 				return a.indexHits(rowHits())
-			}, func(_, _ indexedHits) bool { return false })
+			}, indexedHitsEqual)
 			rowKeys := ui.NewMemoFunc(func() []keyedHitKey {
 				return rowIdx.Get().keys
 			}, slices.Equal)
@@ -1111,6 +1400,12 @@ func (a *App) songGrid(group string, hits func() []client.SearchHit, skelCount f
 				}
 			})
 		})
+	}
+
+	songColsFn := func() int { return songColumns(width()) }
+	songRowHeightFn := func() float32 { return songHeight }
+	renderVirtualSong := func(h client.SearchHit, liveHit func() client.SearchHit, itemKey string) {
+		a.songCard(h, liveHit, itemKey, cw, inArtistLayer, false)
 	}
 
 	renderSkelBlock := func(blockKey string, countFn func() int, withBlockMotion bool) {
@@ -1180,9 +1475,9 @@ func (a *App) songGrid(group string, hits func() []client.SearchHit, skelCount f
 			renderSkelBlock("extra-sk", extraSkelCount, true)
 		})
 		ui.Show(func() bool { return !inArtistLayer && len(hits()) > nearEnd() }, func() {
-			renderRow("far-extra", func() []client.SearchHit {
+			a.virtualGridList("far-extra", group, func() []client.SearchHit {
 				return sliceHits(hits(), nearEnd(), len(hits()))
-			}, mygostyle.Attr{}, false)
+			}, songColsFn, songRowHeightFn, songGap, songGap, width, mygostyle.Attr{}, false, renderVirtualSong)
 		})
 		renderSkelBlock("far-sk", farSkelCount, false)
 	})
@@ -1259,12 +1554,26 @@ func (a *App) songCard(h client.SearchHit, liveHit func() client.SearchHit, key 
 			})
 			ui.Column().Style(mygostyle.Grow(1), mygostyle.Shrink(1), mygostyle.MinWidth(0), mygostyle.Gap(3)).Children(func() {
 				ui.Row().Style(mygostyle.Gap(6), mygostyle.Align(mygostyle.Center)).Children(func() {
-					ui.Text(h.Name).Style(mygostyle.FontSize(13), mygostyle.FontWeight(600), mygostyle.Ellipsis("…"), mygostyle.SingleLine(true), mygostyle.Shrink(1))
+					// A lyric query can return several recordings with the same
+					// title and excerpt. Keep the performer on the title line.
+					ui.Text(func() string {
+						cur := liveHit()
+						if cur.LyricSnippet != "" && cur.ArtistName != "" {
+							return cur.Name + " · " + cur.ArtistName
+						}
+						return cur.Name
+					}).Style(mygostyle.FontSize(13), mygostyle.FontWeight(600), mygostyle.Ellipsis("…"), mygostyle.SingleLine(true), mygostyle.Shrink(1))
 					if h.ContentRating == "explicit" {
 						explicitBadge()
 					}
 				})
-				ui.Text(a.songLine(h)).Style(mygostyle.FontSize(12), mygostyle.TextColor(adaptiveInk.Muted), mygostyle.Ellipsis("…"), mygostyle.SingleLine(true))
+				ui.Text(func() string {
+					cur := liveHit()
+					if cur.LyricSnippet != "" {
+						return "“" + cur.LyricSnippet + "”"
+					}
+					return a.songLine(cur)
+				}).Style(mygostyle.FontSize(12), mygostyle.TextColor(adaptiveInk.Muted), mygostyle.Ellipsis("…"), mygostyle.SingleLine(true))
 			})
 		})
 
@@ -1627,8 +1936,32 @@ func (a *App) skeletonSongCard(slot int, cwFn func() float32) {
 	})
 }
 
+// catalogAlbumURL builds a canonical Apple Music album URL when storefront and
+// albumID are present, preserving storefront without leaking a track URL onto
+// AlbumPage.Hit.URL.
+func catalogAlbumURL(storefront, albumID string) string {
+	sf := strings.ToLower(strings.TrimSpace(storefront))
+	if len(sf) != 2 || sf[0] < 'a' || sf[0] > 'z' || sf[1] < 'a' || sf[1] > 'z' || albumID == "" {
+		return ""
+	}
+	return "https://music.apple.com/" + sf + "/album/" + albumID
+}
+
+func (a *App) songAlbumHit(h client.SearchHit, albumID, sf string, r *domain.ResourceMark) client.SearchHit {
+	if sf == "" && a.Store.Search.Result != nil {
+		sf = a.Store.Search.Result.Storefront
+	}
+	return client.SearchHit{
+		Type: "album", ID: albumID, URL: catalogAlbumURL(sf, albumID),
+		Name: firstNonEmptyStr(h.AlbumName, h.Name), ArtistName: h.ArtistName, ArtistID: h.ArtistID,
+		ArtistCredits: h.ArtistCredits, ArtworkURL: h.ArtworkURL,
+		ArtworkBgColor: h.ArtworkBgColor, ArtworkTextColor1: h.ArtworkTextColor1, ArtworkTextColor2: h.ArtworkTextColor2,
+		ArtworkTextColor3: h.ArtworkTextColor3, ArtworkTextColor4: h.ArtworkTextColor4, Resource: r,
+	}
+}
+
 // openSongCard opens a clicked song card's active job, downloaded place, or
-// parent album page when its URL carries an album id, else downloads it.
+// parent album page when its metadata or URL carries an album id, else downloads it.
 func (a *App) openSongCard(h client.SearchHit, mark store.MarkState, job string) {
 	switch mark {
 	case store.MarkActive:
@@ -1640,12 +1973,13 @@ func (a *App) openSongCard(h client.SearchHit, mark store.MarkState, job string)
 		a.openSongPlace(h, job)
 		return
 	}
+	albumID, sf := h.AlbumID, store.LinkStorefront(h.URL)
 	if u, err := ampapi.ParseURL(h.URL, "album"); err == nil && u.Type == ampapi.TypeAlbum && u.ID != "" {
-		a.OpenAlbum(client.SearchHit{
-			Type: "album", ID: u.ID, Name: firstNonEmptyStr(h.AlbumName, h.Name), ArtistName: h.ArtistName, ArtistID: h.ArtistID,
-			ArtworkURL: h.ArtworkURL, ArtworkBgColor: h.ArtworkBgColor, ArtworkTextColor1: h.ArtworkTextColor1,
-			ArtworkTextColor2: h.ArtworkTextColor2, ArtworkTextColor3: h.ArtworkTextColor3, ArtworkTextColor4: h.ArtworkTextColor4,
-		})
+		albumID = cmp.Or(albumID, u.ID)
+		sf = cmp.Or(u.Storefront, sf)
+	}
+	if albumID != "" {
+		a.OpenAlbum(a.songAlbumHit(h, albumID, sf, nil))
 		return
 	}
 	a.download(h)
@@ -1661,9 +1995,7 @@ func (a *App) openSongPlace(h client.SearchHit, job string) {
 	if r := a.Store.HitRecord(h); r != nil {
 		switch r.Kind {
 		case domain.ResourceAlbum:
-			a.OpenAlbum(client.SearchHit{Type: "album", ID: r.ID, Name: h.AlbumName, ArtistName: h.ArtistName, ArtistID: h.ArtistID, ArtworkURL: h.ArtworkURL,
-				ArtworkBgColor: h.ArtworkBgColor, ArtworkTextColor1: h.ArtworkTextColor1, ArtworkTextColor2: h.ArtworkTextColor2,
-				ArtworkTextColor3: h.ArtworkTextColor3, ArtworkTextColor4: h.ArtworkTextColor4, Resource: r})
+			a.OpenAlbum(a.songAlbumHit(h, r.ID, store.LinkStorefront(h.URL), r))
 		}
 	}
 }

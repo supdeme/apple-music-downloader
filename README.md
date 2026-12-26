@@ -63,9 +63,11 @@ Downloads require an active **Apple Music subscription**. The desktop app includ
 
 ## Highlights
 
-- **Music and videos.** Download lossless ALAC up to 24-bit/192 kHz, convert to FLAC, or choose Dolby Atmos or AAC. Music videos support HDR, Dolby Vision, and captions. [4K has additional requirements](#limits).
+- **Music and videos.** Download lossless ALAC up to 24-bit/192 kHz (with optional [remote lossless ALAC repair](docs/alac-repair-protocol.md)), convert to FLAC, or choose Dolby Atmos or AAC. Music videos support HDR, Dolby Vision, and captions. [4K has additional requirements](#limits).
 - **Artwork and lyrics.** Save cover art up to 5000 px or download animated artwork. Embed lyrics or save `.lrc` and `.ttml` files with word timing, translations, and romanization.
-- **Library organization.** Download songs, albums, playlists, artist catalogs, and stations. Use `isrc:` to find a specific recording. Preview custom [naming and tagging rules](docs/processing-rules.md) on tracks in your library.
+- **Library organization.** Download songs, albums, personal and catalog playlists, user-uploaded iCloud tracks, artist catalogs, and stations. Use `isrc:` to find a specific recording and preview custom [naming and tagging rules](docs/processing-rules.md) on tracks in your library.
+- **Cloud Library & cross-region transfer.** Upload local audio files, album folders, or downloaded albums to Apple Music iCloud Music Library, edit 14 cloud metadata fields, and transfer albums or playlists across storefronts.
+- **Song recognition & quick capture.** Identify tracks from clips, microphone, or system audio across Desktop and WebAssembly with synced playback, and queue background downloads from the macOS Share menu or `amdl://` deep links.
 - **Automatic sync.** With [library sync](docs/automation.md#library-sync) enabled, adding a song to your Apple Music library on your phone prompts AMDL to download the whole album.
 
 <table>
@@ -100,6 +102,17 @@ Downloads require an active **Apple Music subscription**. The desktop app includ
       </picture>
       <br>
       <sub>Widescreen music videos and sidebar playback</sub>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/desktop-recognize-dark.webp">
+        <source media="(prefers-color-scheme: light)" srcset="./docs/assets/desktop-recognize-light.webp">
+        <img src="./docs/assets/desktop-recognize-light.webp" width="100%" alt="AMDL Desktop Recognize screen showing YOASOBI’s アイドル matched via system audio with Hi-Res Lossless, Dolby Atmos, and alternate editions">
+      </picture>
+      <br>
+      <sub>Four-platform song recognition with Hi-Res catalog matching</sub>
     </td>
   </tr>
 </table>
@@ -217,7 +230,7 @@ While tracks download, AMDL verifies the audio and fetches artwork and lyrics in
 ## Architecture & verified performance
 
 <p align="center">
-  <img src="./docs/assets/architecture.svg" width="100%" alt="AMDL pure-Go architecture: four client surfaces talk over /api/v1 REST and SSE to a single zero-FFmpeg, zero-external-wrapper Go binary backed by SQLite Schema v15, adaptive 4-stream Range transfers, in-process amcore-hiro-go Apple Music provisioning and FairPlay decryption, and pure-Go progressive M4A muxing and verification">
+  <img src="./docs/assets/architecture.svg" width="100%" alt="AMDL pure-Go architecture: four client surfaces talk over /api/v1 REST and SSE to a single zero-FFmpeg, zero-external-wrapper Go binary backed by SQLite Schema v21, adaptive 4-stream Range transfers, in-process amcore-hiro-go Apple Music provisioning and FairPlay decryption, and pure-Go progressive M4A muxing and verification">
 </p>
 
 AMDL runs Apple Music provisioning, FairPlay key acquisition, and hardware-accelerated AES-128-CBC decryption natively in-process via [amcore-hiro-go](https://github.com/SyngUp/amcore-hiro-go) and streams samples directly into the pure-Go progressive M4A muxer so no whole-track plaintext ever touches disk. See [docs/architecture.md](docs/architecture.md) and [docs/download-pipeline.md](docs/download-pipeline.md) for the full track statechart, concurrency pools, and codec fallback chain.

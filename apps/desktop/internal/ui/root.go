@@ -2,6 +2,7 @@ package ui
 
 import (
 	"runtime"
+	"sync"
 	"time"
 
 	s "github.com/egoist/mygo/style"
@@ -45,6 +46,26 @@ func (a *App) WatchChrome(fn func()) {
 	})
 }
 
+var appsByContext sync.Map // map[*ui.Context]*App
+
+func bindWindowApp(c *ui.Context, a *App) {
+	if c == nil || a == nil {
+		return
+	}
+	appsByContext.Store(c, a)
+	ui.OnCleanup(func() {
+		appsByContext.Delete(c)
+	})
+}
+
+// windowApp resolves the main window for shared controls. Standalone
+// widgets and secondary panels need not have an App.
+func windowApp(c *ui.Context) *App {
+	v, _ := appsByContext.Load(c)
+	a, _ := v.(*App)
+	return a
+}
+
 // View builds the main window.
 func (a *App) View() {
 	a.ensureSignals()
@@ -53,7 +74,7 @@ func (a *App) View() {
 	}
 	c := ui.Current()
 	a.attachCtx(c)
-	bindContextTune(c, a)
+	bindWindowApp(c, a)
 	widgets.BindMotionScaler(c, a.tune.slowed)
 	a.syncTextsLocale()
 	winSize := c.Size()
@@ -87,6 +108,7 @@ func (a *App) View() {
 	ui.Watch(hidden.Get, func(h, _ bool) {
 		a.SetWindowHidden(h)
 	})
+	a.watchRecognizePlayback()
 
 	// Redirect away from Library if the last Apple Library account is disabled.
 	ui.Watch(func() bool {
@@ -679,7 +701,8 @@ func (a *App) toast() {
 		ui.Overlay(func() {
 			type toastKey struct {
 				text     string
-				err      bool
+				kind     store.NoticeKind
+				errKind  store.ErrorKind
 				dropping bool
 				dock     bool
 			}
@@ -694,17 +717,30 @@ func (a *App) toast() {
 				dropping := a.waited(a.dropping != "", a.dropSince)
 				n := a.Store.Notice
 				activeNotice := n.Text != "" && c.Now().Sub(n.At) < 4*time.Second
-				showErr := activeNotice && n.Error
+				kind := n.Kind
+				if n.Error {
+					kind = store.NoticeError
+				}
+				showErr := activeNotice && kind == store.NoticeError
 				showDropping := dropping && !showErr
 				text := n.Text
 				if showDropping {
 					text = locales.ToastLookingUpLink()
 				}
-				return toastKey{text: text, err: showErr, dropping: showDropping, dock: a.dockShown()}
+				errKind := store.ErrKindUnknown
+				if !showDropping && kind == store.NoticeError {
+					errKind = n.ErrKind
+				}
+				return toastKey{text: text, kind: kind, errKind: errKind, dropping: showDropping, dock: a.dockShown()}
 			}, func(tk toastKey) {
 				ic, col := icCheck, adaptiveInk.ToastOK
-				if tk.err {
+				switch tk.kind {
+				case store.NoticeError:
 					ic, col = icCross, adaptiveInk.ToastBad
+				case store.NoticeWarn:
+					ic, col = icWarn, adaptiveInk.ToastWarn
+				case store.NoticePending:
+					ic, col = icSync, adaptiveInk.ToastAccent
 				}
 				if tk.dropping {
 					ic, col = icLink, adaptiveInk.ToastAccent
@@ -737,6 +773,19 @@ func (a *App) toast() {
 						s.FontSize(12.5), s.FontWeight(600), s.TextColor(adaptiveInk.PillInk),
 						s.SingleLine(true), s.Ellipsis("…"), s.Shrink(1), s.MinWidth(0),
 					)
+					if tk.errKind == store.ErrKindAccount && !tk.dropping {
+						ui.ButtonBase().Key("toast-signin-action").Label(locales.ActionLogIn()).Style(
+							s.Padding(3, 9), s.Radius(radiusFull), s.NoShrink(true),
+							s.Background(adaptiveInk.Accent), s.Cursor(s.CursorPointer),
+							s.Hover(s.Background(adaptiveInk.Accent.Alpha(0.88))),
+						).OnClick(func() {
+							a.GoSettings("account")
+						}).Children(func() {
+							ui.Text(locales.ActionLogIn()).Style(
+								s.FontSize(11.5), s.FontWeight(600), s.TextColor(adaptiveInk.AccentInk), s.SingleLine(true),
+							)
+						})
+					}
 				})
 			})
 		})

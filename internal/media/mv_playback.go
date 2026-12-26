@@ -28,7 +28,46 @@ func (d *Downloader) liveProvider(ctx context.Context) drm.LiveProvider {
 	return nil
 }
 
+func (d *Downloader) mvPlaylistClient(ctx context.Context) *http.Client {
+	if fg := mvstream.HTTPClientFromContext(ctx); fg != nil {
+		return fg
+	}
+	if d != nil && d.routes != nil && !d.cfg.Simulate.Enabled {
+		return d.audioPlaylistClient()
+	}
+	if d != nil {
+		return d.hlsHTTPClient()
+	}
+	return nil
+}
+
+func validateEncryptedPlaylistURLs(pl hls.EncryptedMediaPlaylist, client *http.Client) error {
+	return validateEncryptedPlaylistURLsWithLoopback(pl, client, false)
+}
+
+func validateEncryptedPlaylistURLsWithLoopback(pl hls.EncryptedMediaPlaylist, client *http.Client, allowLoopback bool) error {
+	if strings.TrimSpace(pl.InitURI) != "" {
+		if err := validateMediaURLForClientWithLoopback(pl.InitURI, client, allowLoopback); err != nil {
+			return fmt.Errorf("mv init segment URL: %w", err)
+		}
+	}
+	for _, seg := range pl.Segments {
+		if strings.TrimSpace(seg.URI) != "" {
+			if err := validateMediaURLForClientWithLoopback(seg.URI, client, allowLoopback); err != nil {
+				return fmt.Errorf("mv segment URL: %w", err)
+			}
+		}
+		if strings.TrimSpace(seg.MapURI) != "" {
+			if err := validateMediaURLForClientWithLoopback(seg.MapURI, client, allowLoopback); err != nil {
+				return fmt.Errorf("mv map URL: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
 func (d *Downloader) fetchMVPlaylistText(ctx context.Context, rawURL string) (string, error) {
+	ctx = d.mediaURLContext(ctx)
 	if fg := mvstream.HTTPClientFromContext(ctx); fg != nil {
 		return downloadText(ctx, fg, rawURL)
 	}
@@ -38,7 +77,7 @@ func (d *Downloader) fetchMVPlaylistText(ctx context.Context, rawURL string) (st
 	if d != nil {
 		return downloadText(ctx, d.hlsHTTPClient(), rawURL, d.requestGate)
 	}
-	return downloadText(ctx, http.DefaultClient, rawURL)
+	return downloadText(ctx, nil, rawURL)
 }
 
 func (d *Downloader) loadMVMaster(ctx context.Context, id string, catalog *mvstream.Catalog) (mvstream.MasterData, error) {
@@ -54,7 +93,29 @@ func (d *Downloader) loadMVMaster(ctx context.Context, id string, catalog *mvstr
 		if err != nil {
 			return mvstream.MasterData{}, fmt.Errorf("mv webPlayback %s: %w", id, err)
 		}
-		body, err := d.fetchMVPlaylistText(ctx, vid.HLSPlaylistURL)
+		allowLoopback := d.allowsLoopbackMediaURLs()
+		if p, ok := live.(loopbackRemoteURLProvider); ok && p.AllowsLoopbackRemoteURLs() {
+			allowLoopback = true
+		}
+		playlistClient := d.mvPlaylistClient(ctx)
+		if err := validateMediaURLForClientWithLoopback(vid.HLSPlaylistURL, playlistClient, allowLoopback); err != nil {
+			return mvstream.MasterData{}, fmt.Errorf("mv webPlayback %s: %w", id, err)
+		}
+		if strings.TrimSpace(vid.KeyServerURL) != "" {
+			if err := validateMediaURLForClientWithLoopback(vid.KeyServerURL, playlistClient, allowLoopback); err != nil {
+				return mvstream.MasterData{}, fmt.Errorf("mv webPlayback %s keyServer: %w", id, err)
+			}
+		}
+		if strings.TrimSpace(vid.KeyCertURL) != "" {
+			if err := validateMediaURLForClientWithLoopback(vid.KeyCertURL, playlistClient, allowLoopback); err != nil {
+				return mvstream.MasterData{}, fmt.Errorf("mv webPlayback %s keyCert: %w", id, err)
+			}
+		}
+		fetchCtx := ctx
+		if allowLoopback {
+			fetchCtx = withAllowLoopbackMedia(ctx)
+		}
+		body, err := d.fetchMVPlaylistText(fetchCtx, vid.HLSPlaylistURL)
 		if err != nil {
 			return mvstream.MasterData{}, fmt.Errorf("mv master playlist: %w", err)
 		}
@@ -91,12 +152,20 @@ type mvPair struct {
 // mvRenditions is shared with downloads. A failed variant must not leave a
 // video key or device selection behind for the next candidate.
 func (d *Downloader) mvRenditions(ctx context.Context, id string, master mvstream.MasterData, v hls.VideoVariant, devices []drm.LoadedDevice, audio, audioGroup string, catalog *mvstream.Catalog, refresh bool) (mvPair, error) {
+	playlistClient := d.mvPlaylistClient(ctx)
 	fetch := func(uri string) (hls.EncryptedMediaPlaylist, error) {
 		body, err := d.fetchMVPlaylistText(ctx, uri)
 		if err != nil {
 			return hls.EncryptedMediaPlaylist{}, err
 		}
-		return hls.ParseEncryptedMediaPlaylist(body, uri)
+		pl, err := hls.ParseEncryptedMediaPlaylist(body, uri)
+		if err != nil {
+			return hls.EncryptedMediaPlaylist{}, err
+		}
+		if err := validateEncryptedPlaylistURLsWithLoopback(pl, playlistClient, d.allowsLoopbackMediaURLs()); err != nil {
+			return hls.EncryptedMediaPlaylist{}, err
+		}
+		return pl, nil
 	}
 	var (
 		r  hls.MediaRendition

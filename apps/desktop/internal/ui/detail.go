@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"math"
 	"path"
-	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -360,16 +360,61 @@ func specKnown(it domain.JobItem) bool {
 	return it.Codec != "" && (!strings.EqualFold(it.Codec, "alac") || it.BitDepth > 0 && it.SampleRate > 0)
 }
 
+// splitDisplayPath splits a backend file path into its parent directory and
+// base file name using the separator of the machine that wrote it, because a
+// remote backend's paths belong to its OS rather than this client's.
+func splitDisplayPath(p string) (dir, base string) {
+	if p == "" {
+		return "", ""
+	}
+	if strings.Contains(p, "/") && !strings.Contains(p, `\`) {
+		return path.Dir(p), path.Base(p)
+	}
+	if strings.Contains(p, `\`) {
+		trimmed := p
+		for len(trimmed) > 1 && strings.HasSuffix(trimmed, `\`) {
+			if (len(trimmed) == 3 && trimmed[1] == ':') || trimmed == `\\` {
+				break
+			}
+			trimmed = trimmed[:len(trimmed)-1]
+		}
+		idx := strings.LastIndexByte(trimmed, '\\')
+		if idx < 0 {
+			return ".", trimmed
+		}
+		base = trimmed[idx+1:]
+		dir = trimmed[:idx]
+		switch {
+		case dir == "":
+			dir = `\`
+		case len(dir) == 2 && dir[1] == ':':
+			dir += `\`
+		case dir == `\`:
+			dir = trimmed
+		}
+		return dir, base
+	}
+	return ".", p
+}
+
 // savedDir is the folder a job's tracks went to, from the first track's
 // output path, with the separator of the machine that wrote it: a remote
 // backend's paths are its own, not this computer's.
 func savedDir(j *store.Job) string {
 	for _, it := range j.Items {
 		if p := it.OutputPath; p != "" {
-			if strings.Contains(p, "/") && !strings.Contains(p, `\`) {
-				return path.Dir(p) + "/"
+			dir, _ := splitDisplayPath(p)
+			if dir == "" || dir == "." {
+				return ""
 			}
-			return filepath.Dir(p) + `\`
+			sep := `\`
+			if strings.Contains(p, "/") && !strings.Contains(p, `\`) {
+				sep = "/"
+			}
+			if strings.HasSuffix(dir, sep) {
+				return dir
+			}
+			return dir + sep
 		}
 	}
 	return ""
@@ -666,6 +711,9 @@ func (a *App) trackRow(initial domain.JobItem, r ui.ListRow, accent func() s.Col
 }
 
 func alacStateLabel(dmg *domain.ALACDamage) string {
+	if dmg.IsRemoteRepaired() {
+		return locales.TrackStateALACRepaired()
+	}
 	if dmg.HasEscapeDamage() {
 		return locales.TrackStateALACDamaged()
 	}
@@ -690,6 +738,12 @@ func formatALACDamageNote(dmg *domain.ALACDamage, sampleRate int) string {
 		if extra := n - limit; extra > 0 {
 			where += fmt.Sprintf(" +%d", extra)
 		}
+	}
+	if dmg.IsRemoteRepaired() {
+		if where != "" {
+			return locales.TrackALACRepairedNote(strconv.Itoa(n), where)
+		}
+		return locales.TrackALACRepairedNotePlain(strconv.Itoa(n))
 	}
 	if dmg.HasEscapeDamage() {
 		switch {
@@ -737,7 +791,7 @@ func formatCodecFallbackNote(fb *domain.CodecFallback) string {
 
 func trackWarningTooltip(dmg *domain.ALACDamage, sampleRate int, fb *domain.CodecFallback) string {
 	var parts []string
-	if dmg.HasDamage() {
+	if dmg.HasRecord() {
 		parts = append(parts, formatALACDamageNote(dmg, sampleRate))
 	}
 	if fb.HasFallback() {
@@ -838,6 +892,9 @@ func stateLabel(it *domain.JobItem) (ic *ui.SVG, text string, working bool) {
 	case domain.ItemTagging:
 		return icNote, locales.TrackStateTagging(), true
 	case domain.ItemSaving:
+		if strings.EqualFold(strings.TrimSpace(it.StatusMessage), "repairing ALAC") {
+			return icBolt, locales.TrackStateRepairingALAC(), true
+		}
 		return icNote, locales.TrackStateSaving(), true
 	}
 	return icNote, locales.TrackStateWorking(), true
@@ -854,6 +911,8 @@ func trackStateDisplay(it *domain.JobItem) trackStateDisp {
 	case domain.ItemCompleted:
 		if it.ALACDamage.HasDamage() {
 			return trackStateDisp{ic: icWarn, text: alacStateLabel(it.ALACDamage), col: adaptiveInk.Warn}
+		} else if it.ALACDamage.IsRemoteRepaired() {
+			return trackStateDisp{ic: icCheck, text: locales.TrackStateALACRepaired(), col: adaptiveInk.OK}
 		} else if it.CodecFallback.HasFallback() {
 			if it.CodecFallback.IsLossyDowngrade() {
 				return trackStateDisp{ic: icWarn, text: locales.TrackStateDowngraded(), col: adaptiveInk.Warn}
@@ -904,6 +963,7 @@ type activityEntry struct {
 }
 
 func (a *App) activity(jobID string, width func() float32) {
+	c := ui.Current()
 	st := a.activityListState(jobID)
 	curJob := func() *store.Job {
 		if j := a.Store.Detail(); j != nil && j.ID == jobID {
@@ -912,6 +972,7 @@ func (a *App) activity(jobID string, width func() float32) {
 		return a.Store.Job(jobID)
 	}
 	items := ui.NewMemoFunc(func() []activityEntry {
+		_ = c.Locale()
 		_ = a.sig.revActivity.Get()
 		_ = a.jobRev(jobID)
 		j := curJob()
@@ -925,6 +986,7 @@ func (a *App) activity(jobID string, width func() float32) {
 			if ek == 0 {
 				ek = -int64(n - i)
 			}
+			ev.Text = ev.Format(j)
 			out[i] = activityEntry{key: ek, ev: ev}
 		}
 		return out

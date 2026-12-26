@@ -25,7 +25,7 @@ func searchApp(t *testing.T) (*App, []client.SearchHit) {
 		albums = append(albums, client.SearchHit{Type: "album", ID: fmt.Sprint(100 + i), Name: fmt.Sprintf("Album %d", i), ArtistName: "Yorushika", TrackCount: 3,
 			URL: fmt.Sprintf("https://music.apple.com/cn/album/x/%d", 100+i)})
 	}
-	albums[0].Resource = &domain.ResourceMark{Kind: domain.ResourceAlbum, ID: "100", State: domain.RecordComplete, WantedAll: true}
+	albums[0].Resource = &domain.ResourceMark{Kind: domain.ResourceAlbum, ID: "100", State: domain.RecordComplete, TracksDone: 3, TracksWanted: 3, WantedAll: true}
 
 	s.Search.Result = &client.SearchResult{Albums: &client.HitGroup{Items: albums}}
 	s.Search.Status = store.SearchReady
@@ -108,7 +108,7 @@ func TestAlbumOpensFromSearchAndBackReturnsThere(t *testing.T) {
 		t.Fatalf("Back to search: screen %v text %q chosen %q", a.Screen, s.Omni.Text, a.searchSel)
 	}
 	tt.Frame()
-	if !tt.HasText("Album 29") || home.Y() != 400 {
+	if !tt.HasText("Album 19") || home.Y() != 400 {
 		t.Errorf("the results came back at %v, want 400: %q", home.Y(), tt.Texts())
 	}
 	if !tt.Focused("Paste links or search Apple Music") {

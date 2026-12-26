@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"amdl/internal/alacrepair"
 	"amdl/internal/applemusic"
 	"amdl/internal/config"
 	"amdl/internal/domain"
@@ -235,6 +236,7 @@ type trackOutput struct {
 func (d *Downloader) finalizeTrackOutput(ctx context.Context, backend mediaBackend, out trackOutput, set publishStage) error {
 	out.item.ALACDamage = nil
 	set(domain.ItemSaving, out.labels.saving, nil)
+	var pendingDamage *domain.ALACDamage
 	if d.cfg.Download.CheckIntegrity {
 		verifyStart := time.Now()
 		verifyDetail := "full"
@@ -244,9 +246,9 @@ func (d *Downloader) finalizeTrackOutput(ctx context.Context, backend mediaBacke
 		verifySpan := logging.BeginPerfSpan(ctx, d.logger, "verify", "codec", out.codec, "detail", verifyDetail)
 		alreadyRepairedInline := out.staged.inlineCheck != nil && out.staged.inlineCheck.verified && out.staged.inlineCheck.codec == "alac"
 		if out.staged.inlineCheck != nil && out.staged.inlineCheck.alacDamage.HasDamage() {
-			d.recordALACDamage(ctx, out, out.staged.inlineCheck.alacDamage)
+			pendingDamage = out.staged.inlineCheck.alacDamage.Clone()
 		} else if out.staged.inlineCheck != nil && out.staged.inlineCheck.repairedPackets > 0 {
-			d.recordALACDamage(ctx, out, &domain.ALACDamage{PatchedPackets: out.staged.inlineCheck.repairedPackets})
+			pendingDamage = &domain.ALACDamage{PatchedPackets: out.staged.inlineCheck.repairedPackets}
 		}
 		stopVerifyWatch := d.watchSlowStage(ctx, d.slowThresholds().Decrypt, domain.WaitDecryptSlow, "decrypt", "verifying audio integrity")
 		wantSampleRate := out.item.SampleRate == 0 && out.staged.sampleRate == 0
@@ -268,9 +270,13 @@ func (d *Downloader) finalizeTrackOutput(ctx context.Context, backend mediaBacke
 			// The repair re-verifies, so reaching the mark below still means
 			// the file passed a real check.
 			repairSpan := logging.BeginPerfSpan(ctx, d.logger, "alac_repair", "codec", out.codec)
-			if err := d.repairALACOutput(ctx, backend, out); err != nil {
+			repairedDmg, err := d.repairALACOutputCollect(ctx, backend, out)
+			if err != nil {
 				repairSpan.End("err", err.Error())
 				return err
+			}
+			if repairedDmg.HasDamage() {
+				pendingDamage = repairedDmg
 			}
 			repairSpan.End()
 		} else {
@@ -283,6 +289,76 @@ func (d *Downloader) finalizeTrackOutput(ctx context.Context, backend mediaBacke
 			out.timings.verify += time.Since(verifyStart)
 		}
 		set(domain.ItemSaving, out.labels.verified, markVerified)
+	}
+	// Attempt opt-in remote v2 bit-exact lossless repair before recording damage,
+	// writing AlacBroken tags, or transcoding ALAC to FLAC.
+	var remoteRepairedDmg *domain.ALACDamage
+	if pendingDamage.HasEscapeDamage() && out.codec == "alac" && out.staged.codec != "flac" && d.cfg.Download.ALACRepairRemoteActive() {
+		if rb, ok := backend.(interface {
+			repairALACRemote(context.Context, stagedFile, applemusic.Song, *domain.ALACDamage) (alacrepair.RepairOutcome, bool, error)
+		}); ok {
+			set(domain.ItemSaving, "repairing ALAC", nil)
+			d.recordALACRemoteAttempt(ctx, out, pendingDamage)
+			remoteStart := time.Now()
+			remoteSpan := logging.BeginPerfSpan(ctx, d.logger, "alac_remote_repair", "codec", out.codec)
+			outcome, fallbackConcealed, rErr := rb.repairALACRemote(ctx, out.staged, out.song, pendingDamage)
+			durMS := time.Since(remoteStart).Milliseconds()
+			if rErr == nil && outcome.Status == "matched" {
+				markMode := d.cfg.Download.EffectiveALACRepairRemoteMark()
+				viaHost := outcome.EndpointHost
+				if viaHost == "" {
+					viaHost = alacrepair.EndpointHost(d.cfg.Download.ALACRepairRemoteURL)
+				}
+				remoteSpan.End("outcome", "matched", "repaired_frames", outcome.RepairedFrames)
+				logging.FromContext(ctx, d.logger).Info("alac remote exact repair applied",
+					"item_id", out.item.ID, "adam_id", out.item.AdamID, "isrc", out.song.ISRC,
+					"repaired_frames", outcome.RepairedFrames, "mark", markMode, "via", viaHost,
+					"request_id", outcome.RequestID, "duration_ms", durMS)
+				repairedSnap := pendingDamage.Clone()
+				repairedSnap.Concealed = false
+				repairedSnap.RemoteRepaired = true
+				repairedSnap.RepairedAt = time.Now().UTC().Format(time.RFC3339)
+				repairedSnap.RepairedVia = viaHost
+				d.recordALACRemoteRepaired(ctx, out, repairedSnap, outcome, durMS)
+				if markMode == config.ALACRepairRemoteMarkRepaired {
+					remoteRepairedDmg = repairedSnap
+				}
+				pendingDamage = nil
+				out.staged.pcmLoudness = nil
+			} else {
+				errMsg := ""
+				if rErr != nil {
+					errMsg = rErr.Error()
+				}
+				remoteSpan.End("outcome", "fallback", "status", outcome.Status, "err", errMsg)
+				logging.FromContext(ctx, d.logger).Warn("alac remote repair unavailable; falling back to local policy",
+					"item_id", out.item.ID, "adam_id", out.item.AdamID, "isrc", out.song.ISRC,
+					"status", outcome.Status, "reason", outcome.Reason, "request_id", outcome.RequestID,
+					"fallback", d.cfg.Download.ALACEscapeRepair, "concealed", fallbackConcealed,
+					"duration_ms", durMS, "error", errMsg)
+				d.recordALACRemoteOutcome(ctx, out, pendingDamage, outcome, rErr, durMS)
+				if fallbackConcealed {
+					pendingDamage.Concealed = true
+					out.staged.pcmLoudness = nil
+				}
+			}
+		}
+	} else if out.codec == "alac" && out.staged.codec != "flac" && d.cfg.Download.ALACRepairRemoteActive() && d.cfg.Download.ALACEscapeRepair == config.ALACEscapeRepairConceal {
+		// Inline decrypt ran with skipALACRepair=true under remote+conceal.
+		// Normalize any non-escape terminator damage (oversize / dirty padding)
+		// that was skipped inline even when no escape frame was damaged.
+		if nb, ok := backend.(interface {
+			normalizeRemainingALACTerminators(context.Context, stagedFile) error
+		}); ok {
+			if err := nb.normalizeRemainingALACTerminators(ctx, out.staged); err != nil {
+				return fmt.Errorf("normalize ALAC terminators: %w", err)
+			}
+		}
+	}
+	if pendingDamage.HasDamage() {
+		d.recordALACDamage(ctx, out, pendingDamage)
+	} else if remoteRepairedDmg != nil {
+		out.item.ALACDamage = remoteRepairedDmg.Clone()
 	}
 	// AAC variants name no sample rate in the master playlist, so the staged
 	// file's own header fills it. When progressive muxing or verifyWithSampleRate
@@ -305,8 +381,13 @@ func (d *Downloader) finalizeTrackOutput(ctx context.Context, backend mediaBacke
 	}
 	if out.item.ALACDamage.HasDamage() {
 		out.staged.alacBroken = formatAlacBrokenTag(out.item.ALACDamage, out.item.BitDepth, out.item.SampleRate, time.Now().UTC())
+		out.staged.alacRepaired = ""
+	} else if out.item.ALACDamage.IsRemoteRepaired() {
+		out.staged.alacBroken = ""
+		out.staged.alacRepaired = formatAlacRepairedTag(out.item.ALACDamage, out.item.SampleRate, time.Now().UTC())
 	} else {
 		out.staged.alacBroken = ""
+		out.staged.alacRepaired = ""
 	}
 	if err := backend.mkdirAll(filepath.Dir(out.outPath)); err != nil {
 		return fmt.Errorf("create output directory: %w", err)
@@ -566,19 +647,159 @@ func (d *Downloader) recordALACDamage(ctx context.Context, out trackOutput, dmg 
 	})
 }
 
-// repairALACOutput is the ALAC integrity-repair fallback, run only when the
-// flattened file fails the decode check: patch, report, re-verify.
-func (d *Downloader) repairALACOutput(ctx context.Context, backend mediaBackend, out trackOutput) error {
+// recordALACRemoteAttempt emits an EventALACRepaired activity log entry right
+// before contacting the remote v2 repair endpoint during download so users see
+// live progress while the request is in flight.
+func (d *Downloader) recordALACRemoteAttempt(ctx context.Context, out trackOutput, dmg *domain.ALACDamage) {
+	if out.reporter == nil || dmg == nil {
+		return
+	}
+	extra := map[string]any{
+		"remote_stage":          "attempting",
+		"damaged_escape_frames": dmg.DamagedEscapeFrames,
+	}
+	if len(dmg.FrameIndices) > 0 {
+		extra["frame_indices"] = dmg.FrameIndices
+	}
+	if dmg.SamplesPerFrame > 0 {
+		extra["samples_per_frame"] = dmg.SamplesPerFrame
+	}
+	if sr := out.item.SampleRate; sr > 0 {
+		extra["sample_rate"] = sr
+	} else if out.staged.sampleRate > 0 {
+		extra["sample_rate"] = out.staged.sampleRate
+	}
+	if via := alacrepair.EndpointHost(d.cfg.Download.ALACRepairRemoteURL); via != "" {
+		extra["via"] = via
+	}
+	payload := domain.MarshalEventPayload(*out.item, extra)
+	_ = out.reporter.Event(ctx, domain.Event{
+		JobID:   out.job.ID,
+		ItemID:  out.item.ID,
+		Type:    domain.EventALACRepaired,
+		Phase:   out.codec,
+		Message: "requesting remote lossless ALAC repair",
+		Payload: payload,
+	})
+}
+
+// recordALACRemoteOutcome emits an EventALACRepaired activity log entry when
+// download-time remote ALAC repair fails or returns no verified match, before
+// local escape-repair fallback records the remaining damage.
+func (d *Downloader) recordALACRemoteOutcome(ctx context.Context, out trackOutput, dmg *domain.ALACDamage, outcome alacrepair.RepairOutcome, repairErr error, durMS int64) {
+	if out.reporter == nil {
+		return
+	}
+	stage := "no_match"
+	msg := "remote ALAC repair returned no verified match"
+	isNoMatch := repairErr == nil || errors.Is(repairErr, alacrepair.ErrMissingISRC) || errors.Is(repairErr, errALACRemoteNoMatch)
+	if !isNoMatch {
+		stage = "failed"
+		msg = repairErr.Error()
+	}
+	extra := map[string]any{
+		"remote_stage": stage,
+		"duration_ms":  durMS,
+	}
+	if dmg != nil && dmg.DamagedEscapeFrames > 0 {
+		extra["damaged_escape_frames"] = dmg.DamagedEscapeFrames
+	}
+	if outcome.Status != "" {
+		extra["status"] = outcome.Status
+	}
+	if outcome.Reason != "" {
+		extra["reason"] = outcome.Reason
+	}
+	if repairErr != nil {
+		extra["error"] = repairErr.Error()
+		if errors.Is(repairErr, alacrepair.ErrMissingISRC) && outcome.Status == "" {
+			extra["status"] = "missing_isrc"
+		}
+	}
+	if outcome.RequestID != "" {
+		extra["request_id"] = outcome.RequestID
+	}
+	if via := outcome.EndpointHost; via != "" {
+		extra["via"] = via
+	} else if via := alacrepair.EndpointHost(d.cfg.Download.ALACRepairRemoteURL); via != "" {
+		extra["via"] = via
+	}
+	if sr := out.item.SampleRate; sr > 0 {
+		extra["sample_rate"] = sr
+	} else if out.staged.sampleRate > 0 {
+		extra["sample_rate"] = out.staged.sampleRate
+	}
+	payload := domain.MarshalEventPayload(*out.item, extra)
+	_ = out.reporter.Event(ctx, domain.Event{
+		JobID:   out.job.ID,
+		ItemID:  out.item.ID,
+		Type:    domain.EventALACRepaired,
+		Phase:   out.codec,
+		Message: msg,
+		Payload: payload,
+	})
+}
+
+// recordALACRemoteRepaired emits an EventALACRepaired activity log entry when
+// remote v2 challenge-response verification restores damaged ALAC escape frames
+// losslessly during download (regardless of whether the mark mode keeps or
+// clears the persisted damage record).
+func (d *Downloader) recordALACRemoteRepaired(ctx context.Context, out trackOutput, dmg *domain.ALACDamage, outcome alacrepair.RepairOutcome, durMS int64) {
+	if out.reporter == nil || dmg == nil {
+		return
+	}
+	n := dmg.AffectedFrames()
+	if n <= 0 {
+		n = outcome.RepairedFrames
+	}
+	extra := map[string]any{
+		"remote_repaired":       true,
+		"damaged_escape_frames": n,
+		"duration_ms":           durMS,
+	}
+	if len(dmg.FrameIndices) > 0 {
+		extra["frame_indices"] = dmg.FrameIndices
+	}
+	if dmg.SamplesPerFrame > 0 {
+		extra["samples_per_frame"] = dmg.SamplesPerFrame
+	}
+	if outcome.RequestID != "" {
+		extra["request_id"] = outcome.RequestID
+	}
+	sr := out.item.SampleRate
+	if sr <= 0 {
+		sr = out.staged.sampleRate
+	}
+	if sr > 0 {
+		extra["sample_rate"] = sr
+	}
+	payload := domain.MarshalEventPayload(*out.item, extra)
+	_ = out.reporter.Event(ctx, domain.Event{
+		JobID:   out.job.ID,
+		ItemID:  out.item.ID,
+		Type:    domain.EventALACRepaired,
+		Phase:   out.codec,
+		Message: dmg.Summary(sr),
+		Payload: payload,
+	})
+}
+
+// repairALACOutputCollect is the ALAC integrity-repair fallback, run only when
+// the flattened file fails the decode check: patch, capture damage, re-verify.
+func (d *Downloader) repairALACOutputCollect(ctx context.Context, backend mediaBackend, out trackOutput) (*domain.ALACDamage, error) {
+	var captured *domain.ALACDamage
 	err := backend.repairALAC(ctx, out.staged, func(dmg *domain.ALACDamage) {
-		d.recordALACDamage(ctx, out, dmg)
+		if dmg.HasDamage() {
+			captured = dmg.Clone()
+		}
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := d.verifyStaged(ctx, backend, out); err != nil {
-		return fmt.Errorf("integrity check failed after alac repair: %w", err)
+		return nil, fmt.Errorf("integrity check failed after alac repair: %w", err)
 	}
-	return nil
+	return captured, nil
 }
 
 // verifyStaged runs pure-Go structural and bitstream integrity checks on the
@@ -739,7 +960,81 @@ func finalizeToOutputWithRenameSize(src, dst string, commitLimit *limits.Semapho
 	return commitToOutput(context.Background(), src, dst, commitLimit, rename, nil)
 }
 
+type commitFileOps struct {
+	chmodFile func(*os.File, os.FileMode) error
+	chmodPath func(string, os.FileMode) error
+	syncFile  func(*os.File) error
+}
+
+func (o commitFileOps) fchmod(f *os.File, mode os.FileMode) error {
+	if o.chmodFile != nil {
+		return o.chmodFile(f, mode)
+	}
+	return f.Chmod(mode)
+}
+
+func (o commitFileOps) chmod(path string, mode os.FileMode) error {
+	if o.chmodPath != nil {
+		return o.chmodPath(path, mode)
+	}
+	return os.Chmod(path, mode)
+}
+
+func (o commitFileOps) sync(f *os.File) error {
+	if o.syncFile != nil {
+		return o.syncFile(f)
+	}
+	return f.Sync()
+}
+
+// prepareStagedFileForRename sets mode 0644 (best-effort, ignoring non-fatal
+// filesystem chmod rejections on SMB/exFAT/FAT mounts) and fsyncs src before
+// same-FS rename so dst is never exposed un-fsynced or at 0600 and no
+// post-rename chmod can fail after dst is already committed.
+func prepareStagedFileForRename(src string, ops commitFileOps) error {
+	f, err := os.OpenFile(src, os.O_RDWR, 0)
+	if err != nil {
+		// Fall back to read-only open (e.g. non-regular test sources like
+		// /dev/stdin or read-only files); skip sync/chmod on non-regular
+		// files so EXDEV fallback paths keep working.
+		ro, roErr := os.Open(src)
+		if roErr != nil {
+			return err
+		}
+		defer ro.Close()
+		info, statErr := ro.Stat()
+		if statErr != nil || !info.Mode().IsRegular() {
+			return nil
+		}
+		if ops.fchmod(ro, 0o644) != nil {
+			_ = ops.chmod(src, 0o644)
+		}
+		return ops.sync(ro)
+	}
+	info, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		return statErr
+	}
+	if !info.Mode().IsRegular() {
+		return f.Close()
+	}
+	if ops.fchmod(f, 0o644) != nil {
+		_ = ops.chmod(src, 0o644)
+	}
+	syncErr := ops.sync(f)
+	closeErr := f.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
 func commitToOutput(ctx context.Context, src, dst string, commitLimit *limits.Semaphore, rename func(string, string) error, pressure *diskPressure) (int64, error) {
+	return commitToOutputWithOps(ctx, src, dst, commitLimit, rename, pressure, commitFileOps{})
+}
+
+func commitToOutputWithOps(ctx context.Context, src, dst string, commitLimit *limits.Semaphore, rename func(string, string) error, pressure *diskPressure, ops commitFileOps) (int64, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -752,6 +1047,9 @@ func commitToOutput(ctx context.Context, src, dst string, commitLimit *limits.Se
 				pressure.commit(wait, time.Since(start)-wait)
 			}
 		}()
+	}
+	if err := prepareStagedFileForRename(src, ops); err != nil {
+		return -1, err
 	}
 	if err := rename(src, dst); err != nil {
 		if !isCrossDeviceRenameError(err) {
@@ -767,19 +1065,14 @@ func commitToOutput(ctx context.Context, src, dst string, commitLimit *limits.Se
 			defer release()
 		}
 		recordCommit = true
-		written, chmodDone, err := copyIntoPlaceWithSize(src, dst)
+		written, _, err := copyIntoPlaceWithSizeOps(src, dst, ops)
 		if err != nil {
 			return -1, err
-		}
-		if !chmodDone {
-			if err := os.Chmod(dst, 0o644); err != nil {
-				return -1, err
-			}
 		}
 		return written, nil
 	}
 	recordCommit = true
-	return -1, os.Chmod(dst, 0o644)
+	return -1, nil
 }
 
 // copyIntoPlace materialises src at dst across a filesystem boundary: copy to a
@@ -803,15 +1096,24 @@ func copyIntoPlace(src, dst string) error {
 }
 
 func copyIntoPlaceWithSize(src, dst string) (written int64, chmodDone bool, err error) {
+	return copyIntoPlaceWithSizeOps(src, dst, commitFileOps{})
+}
+
+func copyIntoPlaceWithSizeOps(src, dst string, ops commitFileOps) (written int64, chmodDone bool, err error) {
 	staging, err := os.CreateTemp(filepath.Dir(dst), stagingPattern(dst))
 	if err != nil {
 		return 0, false, err
 	}
 	partPath := staging.Name()
-	written, chmodDone, err = copyFileToHandle(src, staging)
+	written, chmodDone, err = copyFileToHandleOps(src, staging, ops)
 	if err != nil {
 		_ = os.Remove(partPath)
 		return 0, false, err
+	}
+	if !chmodDone {
+		// Best-effort path chmod BEFORE rename so non-POSIX mounts (SMB/exFAT/FAT)
+		// never fail after dst is already committed.
+		chmodDone = ops.chmod(partPath, 0o644) == nil
 	}
 	if err := renameReplace(partPath, dst); err != nil {
 		_ = os.Remove(partPath)
@@ -861,7 +1163,7 @@ func isStagedPart(name, outName string) bool {
 	return strings.IndexFunc(middle, func(r rune) bool { return r < '0' || r > '9' }) < 0
 }
 
-func copyFileToHandle(src string, out *os.File) (written int64, chmodDone bool, err error) {
+func copyFileToHandleOps(src string, out *os.File, ops commitFileOps) (written int64, chmodDone bool, err error) {
 	in, err := os.Open(src)
 	if err != nil {
 		_ = out.Close()
@@ -875,8 +1177,8 @@ func copyFileToHandle(src string, out *os.File) (written int64, chmodDone bool, 
 	}
 	// Apply 0644 on the open handle (fchmod on Unix) before Sync+Close so
 	// cross-volume/SMB commits avoid path-based chmod reopen roundtrips.
-	chmodDone = out.Chmod(0o644) == nil
-	if err := out.Sync(); err != nil {
+	chmodDone = ops.fchmod(out, 0o644) == nil
+	if err := ops.sync(out); err != nil {
 		_ = out.Close()
 		return 0, false, err
 	}
@@ -930,7 +1232,9 @@ func removeStagedFileParts(outPath string) {
 
 // removeStagedFilePartsBatch drops crash-leftover "<name>.<digits>.part" and
 // legacy "<name>.part" files for every path in paths while calling os.ReadDir
-// at most once per unique parent directory.
+// at most once per unique parent directory. Callers MUST hold
+// processOutputLocks for every path in paths so live staging files of
+// concurrent writers are never swept.
 func removeStagedFilePartsBatch(paths []string) {
 	if len(paths) == 0 {
 		return
@@ -992,4 +1296,131 @@ func removeStagedParts(outPath string) {
 			}
 		}
 	}
+}
+
+func detachedCleanupCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		return context.WithTimeout(context.Background(), terminalWriteTimeout)
+	}
+	if ctx.Err() != nil {
+		return context.WithTimeout(context.WithoutCancel(ctx), terminalWriteTimeout)
+	}
+	return ctx, func() {}
+}
+
+func snapshotSupersededFile(path string) os.FileInfo {
+	if path == "" {
+		return nil
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil
+	}
+	return info
+}
+
+func sameSupersededFile(expected, cur os.FileInfo) bool {
+	return expected != nil && cur != nil &&
+		os.SameFile(expected, cur) &&
+		expected.Size() == cur.Size() &&
+		expected.ModTime().Equal(cur.ModTime())
+}
+
+// removeSupersededOutputPath safely removes an old file superseded by a
+// cross-extension replacement (for example .m4a -> .flac on Reset) along with
+// its crash-leftover .part staging files.
+//
+// It acquires processOutputLocks on both oldPath and newPath in canonical
+// lexicographic order so it can never AB-BA deadlock with concurrent two-path
+// operations (such as MigrateALACToFLAC or reverse cross-extension resets),
+// re-verifies that newPath still exists, does not alias oldPath, and oldPath
+// still matches expectedOld captured before committing newPath; only then does
+// it delete oldPath and sweep its staged .part files while holding oldPath's
+// output lock (honoring removeStagedFilePartsBatch's invariant and preserving
+// any concurrently-written replacement at oldPath).
+func removeSupersededOutputPath(ctx context.Context, oldPath string, expectedOld os.FileInfo, newPath string) error {
+	if oldPath == "" || newPath == "" || expectedOld == nil {
+		return nil
+	}
+	oldKey, err := canonicalOutputPath(oldPath)
+	if err != nil {
+		return err
+	}
+	newKey, err := canonicalOutputPath(newPath)
+	if err != nil {
+		return err
+	}
+	if oldKey == newKey {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	firstPath, secondPath := oldPath, newPath
+	if newKey < oldKey {
+		firstPath, secondPath = newPath, oldPath
+	}
+	releaseFirst, err := processOutputLocks.acquireContext(ctx, firstPath)
+	if err != nil {
+		return err
+	}
+	defer releaseFirst()
+	releaseSecond, err := processOutputLocks.acquireContext(ctx, secondPath)
+	if err != nil {
+		return err
+	}
+	defer releaseSecond()
+
+	newInfo, newErr := os.Lstat(newPath)
+	if newErr != nil {
+		return nil
+	}
+	oldInfo, oldErr := os.Lstat(oldPath)
+	if oldErr != nil {
+		return nil
+	}
+	if os.SameFile(oldInfo, newInfo) {
+		return nil
+	}
+	if !sameSupersededFile(expectedOld, oldInfo) {
+		return nil
+	}
+	_ = os.Remove(oldPath)
+	removeStagedFileParts(oldPath)
+	return nil
+}
+
+// finishSupersededOutput handles removal of a superseded file path after a
+// cross-extension replacement commits newPath. Record runs defer removal until
+// SlotDone commits the new path in amdl.db; standalone non-record runs release
+// any held output lease and remove oldPath under canonical sorted output locks.
+func (r *trackRun) finishSupersededOutput(ctx context.Context, oldPath string, expectedOld os.FileInfo, newPath string) {
+	if oldPath == "" || expectedOld == nil || r.d.cfg.Simulate.Enabled {
+		return
+	}
+	if r.slot != nil {
+		r.replaceOldPath = oldPath
+		r.replaceOldInfo = expectedOld
+		return
+	}
+	r.output.release()
+	cleanupCtx, cancel := detachedCleanupCtx(ctx)
+	defer cancel()
+	_ = removeSupersededOutputPath(cleanupCtx, oldPath, expectedOld, newPath)
+}
+
+// cleanupSupersededOutput removes a deferred superseded old path once SlotDone
+// has committed newPath to amdl.db.
+func (r *trackRun) cleanupSupersededOutput(ctx context.Context, newPath string) {
+	if r.replaceOldPath == "" {
+		return
+	}
+	oldPath := r.replaceOldPath
+	expectedOld := r.replaceOldInfo
+	r.replaceOldPath = ""
+	r.replaceOldInfo = nil
+	r.output.release()
+	cleanupCtx, cancel := detachedCleanupCtx(ctx)
+	defer cancel()
+	_ = removeSupersededOutputPath(cleanupCtx, oldPath, expectedOld, newPath)
 }

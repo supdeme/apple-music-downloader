@@ -13,6 +13,7 @@ import (
 
 	"github.com/SyngUp/amcore-hiro-go/recognize"
 
+	"amdl/internal/alacrepair"
 	"amdl/internal/cloudupload"
 	"amdl/internal/config"
 	"amdl/internal/db"
@@ -21,6 +22,7 @@ import (
 	"amdl/internal/jobs"
 	"amdl/internal/logging"
 	"amdl/internal/playerrpc"
+	"amdl/internal/upgrade"
 	"amdl/internal/usertoken"
 )
 
@@ -139,12 +141,14 @@ type Server struct {
 	readEvents func(ctx context.Context, jobID string, afterID int64, limit int) ([]domain.Event, error)
 	// probeCatalogProxy, probeMediaCDNIP, and probeRemoteWrapper override
 	// POST /config/test-network probes in tests; nil runs the live probes.
-	probeCatalogProxy  func(ctx context.Context, proxyURL *url.URL) NetworkTestResult
-	probeMediaCDNIP    func(ctx context.Context, ip string) NetworkTestResult
-	probeRemoteWrapper func(ctx context.Context, cfg config.WrapperConfig) NetworkTestResult
-	recognizeFn        func(ctx context.Context, sigs []recognize.EncodedSignature) (recognize.Match, error)
-	mediaCDNOpt        *mediaCDNOptimizer
-	mediaCDNAuto       *mediaCDNAuto
+	probeCatalogProxy       func(ctx context.Context, proxyURL *url.URL) NetworkTestResult
+	probeMediaCDNIP         func(ctx context.Context, ip string) NetworkTestResult
+	probeRemoteWrapper      func(ctx context.Context, cfg config.WrapperConfig) NetworkTestResult
+	probeALACRepairRemote   func(ctx context.Context, endpoint, token string) NetworkTestResult
+	alacRepairClientFactory func(cfg config.DownloadConfig) (*alacrepair.Client, error)
+	recognizeFn             func(ctx context.Context, sigs []recognize.EncodedSignature) (recognize.Match, error)
+	mediaCDNOpt             *mediaCDNOptimizer
+	mediaCDNAuto            *mediaCDNAuto
 	// storageProbeSem serializes POST /system/storage-probe runs while honoring
 	// request cancellation; storageCacheMu protects storageCache so polled
 	// GET /system never blocks on a running probe.
@@ -158,6 +162,16 @@ type Server struct {
 	// streams is cancelled by EndStreams; every SSE loop also watches it.
 	streams    context.Context
 	endStreams context.CancelFunc
+	// appleSyncWatch* deduplicates background SSE invalidation watchers for
+	// active Apple Music library sync passes and serializes registration with
+	// EndStreams so WaitGroup.Add never races with Wait.
+	appleSyncWatchMu     sync.Mutex
+	appleSyncWatchClosed bool
+	appleSyncWatchers    map[string]string
+	appleSyncWatchWG     sync.WaitGroup
+	// accountEnableWait bounds how long PATCH /accounts/{id} waits for a cold
+	// native token warm before returning; zero defaults to accountEnableTokenWait.
+	accountEnableWait time.Duration
 	// pendingUnlimitedInit tracks a newly added remote wrapper whose
 	// max_requests_per_second was left at the legacy default (5) so the first
 	// ready /status reporting tier="unlimited" can initialize it to 0 once.
@@ -224,15 +238,16 @@ func New(deps Deps) (*Server, error) {
 		runtimePressure: deps.RuntimePressure,
 		wrapper:         deps.Wrapper, quality: deps.Quality, librarySync: deps.LibrarySync, accounts: deps.Accounts, appleLibrary: deps.AppleLibrary,
 		catalog: deps.Catalog, accountStorefront: deps.AccountStorefront, tokens: deps.Tokens, console: deps.Console, wasmConsole: deps.WASMConsole, fontPack: deps.FontPack, hooks: deps.Hooks, rules: deps.Rules,
-		restart:         deps.Restart,
-		upgrades:        deps.Upgrades,
-		player:          deps.Player,
-		themes:          deps.Themes,
-		drm:             deps.DRM,
-		storageProbeSem: make(chan struct{}, 1),
-		mediaCDNOpt:     newMediaCDNOptimizer(),
-		mediaCDNAuto:    newMediaCDNAuto(),
-		artistCache:     newDiscographyCache(),
+		restart:           deps.Restart,
+		upgrades:          deps.Upgrades,
+		player:            deps.Player,
+		themes:            deps.Themes,
+		drm:               deps.DRM,
+		storageProbeSem:   make(chan struct{}, 1),
+		mediaCDNOpt:       newMediaCDNOptimizer(),
+		mediaCDNAuto:      newMediaCDNAuto(),
+		artistCache:       newDiscographyCache(),
+		appleSyncWatchers: make(map[string]string),
 	}
 	s.streams, s.endStreams = context.WithCancel(context.Background())
 	// logging.buffer_size is a restart key, so the snapshot read here is the
@@ -244,6 +259,27 @@ func New(deps Deps) (*Server, error) {
 		} else {
 			s.logStore = deps.Logging.Store
 		}
+	}
+	if hookable, ok := deps.Upgrades.(interface {
+		AddOnRunFinished(func(id string, summary upgrade.RunSummary))
+	}); ok {
+		hookable.AddOnRunFinished(func(toolID string, summary upgrade.RunSummary) {
+			if summary.Migrated == 0 && summary.Synced == 0 && len(summary.AffectedRefs()) == 0 {
+				return
+			}
+			if !summary.RecordChangesEmitted() {
+				if refs := summary.AffectedRefs(); len(refs) > 0 {
+					if evs, err := deps.Store.AddRecordChanges(context.Background(), refs); err != nil {
+						s.logger.Warn("broadcast upgrade record changes failed", "tool", toolID, "count", len(refs), "error", err)
+					} else {
+						for _, ev := range evs {
+							deps.Hub.Publish(ev)
+						}
+					}
+				}
+			}
+			deps.Hub.Invalidate(domain.StateDownloads, domain.StateLibrary, domain.StateStats)
+		})
 	}
 	return s, nil
 }
@@ -365,6 +401,7 @@ func (s *Server) routes() []route {
 		{http.MethodPost, "/api/v1/quality", h(s.queryQuality)},
 		{http.MethodPost, "/api/v1/lookup", h(s.lookupLink)},
 		{http.MethodGet, "/api/v1/search", h(s.search)},
+		{http.MethodGet, "/api/v1/search/suggestions", h(s.searchSuggestions)},
 		{http.MethodPost, "/api/v1/recognize", h(s.recognizeSignatures)},
 		{http.MethodGet, "/api/v1/artists/{artist_id}/albums", h(s.artistAlbums)},
 		{http.MethodGet, "/api/v1/albums/{album_id}", h(s.getAlbum)},
@@ -384,10 +421,12 @@ func (s *Server) routes() []route {
 		{http.MethodGet, "/api/v1/library/check", h(s.getCheck)},
 		{http.MethodPost, "/api/v1/library/check", h(s.startCheck)},
 		{http.MethodGet, "/api/v1/library/pending", h(s.listPending)},
+		{http.MethodGet, "/api/v1/library/pending/{pending_id}", h(s.getPending)},
 		{http.MethodDelete, "/api/v1/library/pending/{pending_id}", h(s.deletePending)},
 		{http.MethodPost, "/api/v1/library/pending/{pending_id}/retry", h(s.retryPending)},
 		{http.MethodPost, "/api/v1/library/{kind}/{id}/download", h(s.downloadRecord)},
 		{http.MethodPost, "/api/v1/library/{kind}/{id}/reset", h(s.resetRecord)},
+		{http.MethodPost, "/api/v1/library/{kind}/{id}/repair-alac", h(s.repairRecordALAC)},
 		{http.MethodPost, "/api/v1/library/{kind}/{id}/pause", h(s.pauseRecord)},
 		{http.MethodPost, "/api/v1/library/{kind}/{id}/resume", h(s.resumeRecord)},
 		{http.MethodDelete, "/api/v1/library/{kind}/{id}", h(s.deleteRecord)},

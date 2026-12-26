@@ -2,12 +2,15 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"math"
+	"net/http"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"amdl/apps/desktop/locales"
 	"amdl/internal/client"
 	"amdl/internal/domain"
 	"amdl/internal/progress"
@@ -41,6 +44,8 @@ type Job struct {
 	rate           progress.Rate
 	seq            int
 	snapshotCursor int64
+	stateCursor    int64
+	itemsCursor    int64
 	// speed is the figure ShownSpeed shows, taken at speedAt.
 	speed   float64
 	speedAt time.Time
@@ -93,10 +98,47 @@ type Activity struct {
 	// id is the event's, which orders the log and keeps an event that
 	// comes again, from a replay, from showing twice.
 	id int64
+	// event holds the raw structured event so Format re-renders the line in
+	// the active UI locale whenever the user switches languages.
+	event    domain.Event
+	hasEvent bool
 }
 
 // ID returns the event's stable sequence number (0 for synthetic entries).
 func (a Activity) ID() int64 { return a.id }
+
+// Format renders the activity line in the current UI locale when backed by a
+// structured event, falling back to Text for synthetic entries.
+func (a Activity) Format(j *Job) string {
+	if a.hasEvent && j != nil {
+		if text, _, ok := describe(j, a.event); ok {
+			return text
+		}
+	}
+	return a.Text
+}
+
+// RefreshActivityLocale re-formats cached activity texts on all known jobs in
+// the active UI locale and marks activity dirty.
+func (s *Store) RefreshActivityLocale() {
+	changed := false
+	for _, j := range s.byID {
+		for i := range j.Activity {
+			if j.Activity[i].hasEvent {
+				if text, kind, ok := describe(j, j.Activity[i].event); ok {
+					if j.Activity[i].Text != text || j.Activity[i].Kind != kind {
+						j.Activity[i].Text = text
+						j.Activity[i].Kind = kind
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	if changed {
+		s.markDirty(DirtyActivity)
+	}
+}
 
 // ActivityKind colors an activity line.
 type ActivityKind int
@@ -391,20 +433,191 @@ func (j *Job) recompute(now time.Time) {
 	j.finishRecompute(now)
 }
 
+// ApplyRecoverySnapshot applies an out-of-band recovery snapshot only when its
+// EventCursor is not older than the latest overview feed cursor already
+// consumed, while preserving any per-job detail/SSE updates ahead of the
+// snapshot cursor.
+func (s *Store) ApplyRecoverySnapshot(l client.DownloadList) bool {
+	return s.applySnapshot(l, false, true)
+}
+
 // ApplySnapshot replaces the job list with l, as the feed's first message
 // does; tests use it to seed the store. Following a backend, the store is
 // Loaded once the queue's lists and counts are read too, so the queue's
-// first frame shows them.
+// first frame shows them. Under the same backend/DB, cursor-bearing snapshots
+// older than s.feedCursor (once an overview snapshot has been received) are
+// ignored, while newer snapshots preserve any individual job whose stateCursor
+// is ahead of l.EventCursor. A cursorless ApplySnapshot (EventCursor == 0)
+// acts as a direct test seed and replaces the list cleanly.
 func (s *Store) ApplySnapshot(l client.DownloadList) {
+	_ = s.applySnapshot(l, false, false)
+}
+
+func (s *Store) applySnapshot(l client.DownloadList, allowCursorReset, fromFeed bool) bool {
+	enforceCursor := fromFeed || l.EventCursor > 0
+	if !allowCursorReset && enforceCursor && s.snapshotIn && s.feedCursor > 0 && l.EventCursor < s.feedCursor {
+		return false
+	}
 	s.beginNotifyBatch()
 	defer s.endNotifyBatch()
+	recovery := s.snapshotIn
 	defer func() {
 		s.snapshotIn = true
 		if s.client != nil {
-			s.OpenQueue(TabAll)
+			if recovery {
+				s.reconcileRecordsAfterSnapshot()
+			} else {
+				s.OpenQueue(TabAll)
+			}
 		}
 		s.noteLoaded()
 	}()
+	s.snapshotSeq++
+	preserveNewer := !allowCursorReset && enforceCursor
+	if allowCursorReset {
+		// Confirmed database replacement: fence out every in-flight HTTP
+		// callback from the old DB, drop stale tombstones/cursors/followers/
+		// caches/resource marks, and clear in-flight UI flags whose old-epoch
+		// callbacks will be dropped.
+		s.dbEpoch++
+		s.completeSnapshotSeq = 0
+		s.completeSnapCursor = 0
+		s.clearDeletedJobs()
+		clear(s.Records.marks)
+		clear(s.Records.releaseTracks)
+		clear(s.Records.staleMarks)
+		clear(s.Records.eventCursor)
+		clear(s.Records.gone)
+		for id, cancel := range s.followers {
+			cancel()
+			delete(s.followers, id)
+			delete(s.histories, id)
+		}
+		clear(s.tracksRead)
+		s.Queue.countBusy, s.Queue.countAgain = false, false
+		for t := range s.Queue.tabs {
+			s.Queue.tabs[t].busy = false
+			s.Queue.tabs[t].again = false
+			s.Queue.tabs[t].More = PageIdle
+			s.Queue.tabs[t].moreGen++
+		}
+		s.Omni.Submitting = false
+		for _, link := range s.Omni.Links {
+			if link != nil {
+				if link.cancel != nil {
+					link.cancel()
+					link.cancel = nil
+				}
+				link.lookingUp = false
+				link.Lookup.Resource = nil
+			}
+		}
+		for _, link := range s.Omni.cache {
+			if link != nil && link.cancel != nil {
+				link.cancel()
+				link.cancel = nil
+				link.lookingUp = false
+			}
+		}
+		clear(s.Omni.cache)
+		s.Search.stopReads()
+		if s.Search.Status == SearchLoading {
+			s.Search.Status = SearchIdle
+			s.Search.Result = nil
+			s.Search.want = ""
+			s.Search.Term = ""
+			s.Search.key = ""
+			s.Search.Stale = false
+		}
+		s.Search.More = nil
+		if s.Search.cache != nil {
+			s.Search.cache.dropIf(func(string) bool { return true })
+		}
+		if s.Search.emptyProbed != nil {
+			s.Search.emptyProbed.dropIf(func(string) bool { return true })
+		}
+		stripSearchResultResources(s.Search.Result)
+		s.Search.Artist.stopRead()
+		if s.Search.Artist.Switching && s.Search.Artist.LoadedInclude != "" {
+			s.Search.Artist.Include = s.Search.Artist.LoadedInclude
+			s.Search.Artist.Switching = false
+			s.Search.Artist.key = ""
+		} else if s.Search.Artist.Status == SearchLoading && s.Search.Artist.ID != "" && s.Search.Artist.LoadedInclude == "" {
+			s.Search.Artist.Status = SearchFailed
+			s.Search.Artist.Err = locales.StoreNotConnected()
+			s.Search.Artist.ErrKind = ErrKindUnreachable
+			s.Search.Artist.Switching = false
+			s.Search.Artist.key = ""
+		} else if s.Search.Artist.Status == SearchLoading {
+			s.Search.Artist.Status = SearchIdle
+			s.Search.Artist.Include = ""
+			s.Search.Artist.Switching = false
+			s.Search.Artist.key = ""
+		} else {
+			s.Search.Artist.Switching = false
+			s.Search.Artist.key = ""
+		}
+		s.Search.Artist.More = PageIdle
+		if s.Search.Artist.cache != nil {
+			s.Search.Artist.cache.dropIf(func(string) bool { return true })
+		}
+		stripHitGroupResources(&s.Search.Artist.Albums)
+		s.Search.Album.stopRead()
+		if s.Search.Album.Status == SearchLoading && s.Search.Album.ID != "" {
+			s.Search.Album.Status = SearchFailed
+			s.Search.Album.Err = locales.StoreNotConnected()
+		} else if s.Search.Album.Status == SearchLoading {
+			s.Search.Album.Status = SearchIdle
+		}
+		if s.Search.Album.cache != nil {
+			s.Search.Album.cache.dropIf(func(string) bool { return true })
+		}
+		s.Search.Album.Hit.Resource = nil
+		s.Search.Album.Album.Resource = nil
+		clear(s.Search.Album.items)
+		clear(s.Search.Album.read)
+		s.Search.Album.Run.Key = ""
+		clear(s.Search.Starting)
+		clear(s.Search.sent)
+		clear(s.Search.gone)
+		clear(s.Search.songWatch)
+		s.Library.stopRead()
+		s.Library.syncPolling = false
+		if s.Library.Bulk.Open && s.Library.Bulk.Submitting {
+			// Visible dialog is the active submit: keep Bulk.inFlight,
+			// Bulk.Submitting, and Bulk.gen intact so the in-flight POST blocks
+			// duplicate submits and cleanly dismisses this dialog upon return.
+			s.Library.Bulk.Loading = false
+			s.Library.Bulk.Preview = nil
+		} else if s.Library.Bulk.Open {
+			// Visible dialog is a preview (with or without an earlier submit
+			// still inFlight in the background): invalidate old-DB preview,
+			// surface disconnect + Retry, and bump gen so the returning old
+			// submit only clears inFlight without dismissing this dialog.
+			s.Library.Bulk.gen++
+			s.Library.Bulk.Loading = false
+			s.Library.Bulk.Submitting = false
+			s.Library.Bulk.Preview = nil
+			s.Library.Bulk.Err = locales.StoreNotConnected()
+		}
+		clear(s.Library.Added)
+		clear(s.Library.Marks)
+		clear(s.Library.Kept)
+		clear(s.Library.appleRead)
+		clear(s.Library.appleReadMarkGen)
+		for i := range s.Library.Apple.Items {
+			s.Library.Apple.Items[i].Resource = nil
+		}
+		s.Library.songReading = nil
+		s.move = nil
+		s.submittedBeforeSnap = nil
+		s.markDirty(DirtySearch | DirtyArtist | DirtyAlbum | DirtyOmni | DirtyLibrary)
+	} else if !enforceCursor {
+		s.clearDeletedJobs()
+	}
+	if allowCursorReset || l.EventCursor > s.feedCursor {
+		s.feedCursor = l.EventCursor
+	}
 	s.Counts = l.StatusCounts
 	keep := map[string]*Job{}
 	s.Jobs = s.Jobs[:0]
@@ -412,15 +625,69 @@ func (s *Store) ApplySnapshot(l client.DownloadList) {
 		j := s.byID[dj.ID]
 		if j == nil {
 			j = &Job{}
+		} else if preserveNewer && j.stateCursor > l.EventCursor {
+			if dj.Status != j.Status {
+				subStatusCount(&s.Counts, dj.Status)
+				addStatusCount(&s.Counts, j.Status)
+			}
+			j.seq = s.nextSeq
+			s.nextSeq++
+			keep[j.ID] = j
+			s.Jobs = append(s.Jobs, j)
+			continue
 		}
 		j.Job = dj
 		j.seq = s.nextSeq
 		s.nextSeq++
+		j.stateCursor = l.EventCursor
+		if allowCursorReset {
+			j.snapshotCursor = 0
+			j.itemsCursor = 0
+		}
 		j.saveTerminalCounts(dj)
 		s.pruneStaleTerminalItems(j, dj)
 		j.recompute(s.now())
 		keep[j.ID] = j
 		s.Jobs = append(s.Jobs, j)
+	}
+	// An older snapshot can arrive after a successful submit. Keep that
+	// row (and its open detail) until the stream catches up. A later
+	// snapshot, or an explicit deletion, is authoritative again.
+	for id := range s.submittedBeforeSnap {
+		if keep[id] != nil {
+			continue
+		}
+		if j := s.byID[id]; j != nil && !j.RecordOnly {
+			keep[id] = j
+			s.Jobs = append(s.Jobs, j)
+			addStatusCount(&s.Counts, j.Status)
+		}
+	}
+	s.submittedBeforeSnap = nil
+	total := max(l.Total, l.StatusCounts.Total)
+	var truncated bool
+	if total > 0 {
+		truncated = total > len(l.Downloads)
+	} else {
+		truncated = len(l.Downloads) >= client.SnapshotLimit
+	}
+	// On a non-truncated snapshot, l.Downloads lists every job that existed at
+	// l.EventCursor, so any absent job with stateCursor > l.EventCursor was
+	// created strictly after l.EventCursor and is not yet counted in
+	// l.StatusCounts. On a truncated snapshot (>SnapshotLimit jobs),
+	// l.StatusCounts already includes out-of-window older jobs, so we must not
+	// re-add them to s.Counts (open out-of-window DetailID is preserved below).
+	if preserveNewer && !truncated {
+		for id, j := range s.byID {
+			if keep[id] != nil || j == nil || j.RecordOnly {
+				continue
+			}
+			if j.stateCursor > l.EventCursor {
+				keep[id] = j
+				s.Jobs = append(s.Jobs, j)
+				addStatusCount(&s.Counts, j.Status)
+			}
+		}
 	}
 	s.sortJobs()
 	for id, cancel := range s.followers {
@@ -431,13 +698,29 @@ func (s *Store) ApplySnapshot(l client.DownloadList) {
 		}
 	}
 	var promotedDetail *Job
+	var verifyOutOfWindowDetail string
 	if s.DetailID != "" && keep[s.DetailID] == nil {
-		if cur := s.byID[s.DetailID]; cur != nil && cur.RecordOnly {
-			if real := s.LastRun(domain.ResourceRef{Kind: cur.ResourceKind, ID: cur.ResourceID}); real != nil {
-				promotedDetail = real
-			} else {
+		if cur := s.byID[s.DetailID]; cur != nil {
+			if cur.RecordOnly {
+				if real := s.LastRun(domain.ResourceRef{Kind: cur.ResourceKind, ID: cur.ResourceID}); real != nil {
+					promotedDetail = real
+				} else {
+					keep[s.DetailID] = cur
+				}
+			} else if truncated {
+				// Paginated snapshots only hold SnapshotLimit (200) runs; absence
+				// from a truncated window does not prove the open detail was deleted.
 				keep[s.DetailID] = cur
+				if recovery {
+					verifyOutOfWindowDetail = s.DetailID
+				}
 			}
+		}
+	}
+	if !truncated && enforceCursor && !allowCursorReset {
+		s.completeSnapshotSeq = s.snapshotSeq
+		if l.EventCursor > s.completeSnapCursor {
+			s.completeSnapCursor = l.EventCursor
 		}
 	}
 	s.byID = keep
@@ -445,8 +728,14 @@ func (s *Store) ApplySnapshot(l client.DownloadList) {
 	s.notifyBatch.snapshot(keep, s.Count(TabActive), s.notified)
 	if promotedDetail != nil {
 		s.promoteRecordDetail(promotedDetail)
-	} else if s.DetailID != "" && keep[s.DetailID] == nil {
+	} else if s.DetailID != "" && keep[s.DetailID] == nil && !truncated {
+		oldDetailID := s.DetailID
 		s.DetailID = ""
+		if cancel := s.followers[oldDetailID]; cancel != nil {
+			cancel()
+			delete(s.followers, oldDetailID)
+			delete(s.histories, oldDetailID)
+		}
 	}
 	for id := range s.Selection {
 		if keep[id] == nil {
@@ -461,6 +750,36 @@ func (s *Store) ApplySnapshot(l client.DownloadList) {
 			s.follow(j, false)
 		}
 	}
+	if verifyOutOfWindowDetail != "" && s.client != nil {
+		s.verifyOpenDetailAfterRecovery(verifyOutOfWindowDetail)
+	}
+	return true
+}
+
+// verifyOpenDetailAfterRecovery reconciles an open detail that fell outside a
+// truncated recovery snapshot window, removing it cleanly if the server now
+// answers 404 or updating it if still present.
+func (s *Store) verifyOpenDetailAfterRecovery(id string) {
+	c, ctx, epoch, snapSeq := s.client, s.ctx, s.dbEpoch, s.snapshotSeq
+	if c == nil || id == "" {
+		return
+	}
+	go func() {
+		d, err := c.Download(ctx, id)
+		s.postEpoch(ctx, epoch, func() {
+			if s.snapshotSeq != snapSeq || s.isJobDeleted(id) {
+				return
+			}
+			if err != nil {
+				var apiErr *client.APIError
+				if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+					s.remove(id)
+				}
+				return
+			}
+			s.applyDetailFrom(id, d, snapSeq)
+		})
+	}()
 }
 
 // ApplyMessage applies one decoded download feed SSE message (used by tests to
@@ -481,33 +800,71 @@ func (s *Store) applyDecodedMessage(dm decodedFeedMsg) {
 	s.beginNotifyBatch()
 	defer s.endNotifyBatch()
 	m := dm.msg
+	staleFeed := m.EventID > 0 && s.feedCursor > 0 && m.EventID < s.feedCursor
+	if m.EventID > s.feedCursor {
+		s.feedCursor = m.EventID
+	}
+	staleUpsert := m.Type == "download_upserted" && m.Job != nil && m.EventID > 0 &&
+		s.byID[m.Job.ID] != nil && s.byID[m.Job.ID].stateCursor > m.EventID
 	countsChanged := false
-	if s.Counts != m.StatusCounts {
-		runningOrQueuedChanged := s.Counts.Running != m.StatusCounts.Running || s.Counts.Queued != m.StatusCounts.Queued
-		s.Counts = m.StatusCounts
-		countsChanged = true
-		// The final count can arrive on a deletion of an unseen run.
-		s.batch.resetIfIdle(s.Count(TabActive))
-		s.markDirty(DirtyJobs | DirtyJobStatus | DirtySummary | DirtyQueue)
-		if runningOrQueuedChanged && (!s.Server.Read.IsZero() || s.Server.System != nil) {
-			s.markServerDomainsDirty(DomainSystem)
-			s.markDirty(DirtyServer)
+	if !staleFeed {
+		nextCounts := m.StatusCounts
+		if staleUpsert {
+			cur := s.byID[m.Job.ID]
+			if cur.Status != m.Job.Status {
+				subStatusCount(&nextCounts, m.Job.Status)
+				addStatusCount(&nextCounts, cur.Status)
+			}
+		}
+		if s.Counts != nextCounts {
+			runningOrQueuedChanged := s.Counts.Running != nextCounts.Running || s.Counts.Queued != nextCounts.Queued
+			s.Counts = nextCounts
+			countsChanged = true
+			// The final count can arrive on a deletion of an unseen run.
+			s.batch.resetIfIdle(s.Count(TabActive))
+			s.markDirty(DirtyJobs | DirtyJobStatus | DirtySummary | DirtyQueue)
+			if runningOrQueuedChanged && (!s.Server.Read.IsZero() || s.Server.System != nil) {
+				s.markServerDomainsDirty(DomainSystem)
+				s.markDirty(DirtyServer)
+			}
 		}
 	}
 	switch m.Type {
 	case "download_upserted":
-		if m.Job != nil {
-			s.upsert(*m.Job)
+		if m.Job != nil && !staleFeed && !staleUpsert {
+			if j := s.upsert(*m.Job); j != nil && m.EventID > j.stateCursor {
+				j.stateCursor = m.EventID
+			}
 		}
 	case "download_deleted":
 		s.remove(m.JobID)
 	case "resource_updated":
 		if dm.hasRec {
+			ref := dm.rec.Ref
+			if m.EventID > 0 && (staleFeed || m.EventID < s.Records.eventCursor[ref]) {
+				break
+			}
+			if m.EventID > s.Records.eventCursor[ref] {
+				if s.Records.eventCursor == nil {
+					s.Records.eventCursor = map[domain.ResourceRef]int64{}
+				}
+				s.Records.eventCursor[ref] = m.EventID
+			}
 			s.applyDecodedResource(dm.rec)
 		}
 	case "resource_deleted":
 		if m.ResourceKind != "" && m.ResourceID != "" {
-			s.forgetRecord(domain.ResourceRef{Kind: m.ResourceKind, ID: m.ResourceID})
+			ref := domain.ResourceRef{Kind: m.ResourceKind, ID: m.ResourceID}
+			if m.EventID > 0 && (staleFeed || m.EventID < s.Records.eventCursor[ref]) {
+				break
+			}
+			if m.EventID > s.Records.eventCursor[ref] {
+				if s.Records.eventCursor == nil {
+					s.Records.eventCursor = map[domain.ResourceRef]int64{}
+				}
+				s.Records.eventCursor[ref] = m.EventID
+			}
+			s.forgetRecord(ref)
 		}
 	case "state_invalidated":
 		if m.Invalidation != nil {
@@ -525,17 +882,28 @@ func (s *Store) upsert(dj domain.Job) *Job {
 }
 
 func isStaleNonTerminalUpdate(cur, next domain.Job) bool {
-	if !cur.Status.IsTerminal() || next.Status.IsTerminal() {
+	if cur.Status.IsTerminal() && !next.Status.IsTerminal() {
+		if !cur.UpdatedAt.IsZero() && !next.UpdatedAt.IsZero() && !next.UpdatedAt.After(cur.UpdatedAt) {
+			return true
+		}
+		if cur.FinishedAt != nil && !next.UpdatedAt.IsZero() && !next.UpdatedAt.After(*cur.FinishedAt) {
+			return true
+		}
+		if next.Status == domain.JobRunning && cur.StartedAt != nil && next.StartedAt != nil && next.StartedAt.Equal(*cur.StartedAt) {
+			return true
+		}
+		if next.Status == domain.JobQueued && next.UpdatedAt.IsZero() && (!cur.UpdatedAt.IsZero() || cur.FinishedAt != nil) {
+			return true
+		}
 		return false
 	}
-	if !cur.UpdatedAt.IsZero() && !next.UpdatedAt.IsZero() && !next.UpdatedAt.After(cur.UpdatedAt) {
-		return true
-	}
-	if cur.FinishedAt != nil && !next.UpdatedAt.IsZero() && !next.UpdatedAt.After(*cur.FinishedAt) {
-		return true
-	}
-	if next.Status == domain.JobRunning && cur.StartedAt != nil && next.StartedAt != nil && next.StartedAt.Equal(*cur.StartedAt) {
-		return true
+	if cur.Status == domain.JobRunning && next.Status == domain.JobQueued {
+		if !cur.UpdatedAt.IsZero() && !next.UpdatedAt.IsZero() && !next.UpdatedAt.After(cur.UpdatedAt) {
+			return true
+		}
+		if cur.StartedAt != nil && next.StartedAt == nil && (next.UpdatedAt.IsZero() || !next.UpdatedAt.After(cur.UpdatedAt)) {
+			return true
+		}
 	}
 	return false
 }
@@ -569,6 +937,14 @@ func upsertAffectsStructure(old, next domain.Job) bool {
 }
 
 func (s *Store) upsertWith(dj domain.Job, fromDetail bool) *Job {
+	j, _ := s.upsertChecked(dj, fromDetail)
+	return j
+}
+
+func (s *Store) upsertChecked(dj domain.Job, fromDetail bool) (*Job, bool) {
+	if dj.ID != "" && s.isJobDeleted(dj.ID) {
+		return nil, false
+	}
 	j := s.byID[dj.ID]
 	structural := false
 	var prevUpdatedAt time.Time
@@ -583,7 +959,7 @@ func (s *Store) upsertWith(dj domain.Job, fromDetail bool) *Job {
 		structural = true
 	} else {
 		if isStaleNonTerminalUpdate(j.Job, dj) {
-			return j
+			return j, false
 		}
 		old := j.Job
 		prevUpdatedAt = old.UpdatedAt
@@ -611,7 +987,7 @@ func (s *Store) upsertWith(dj domain.Job, fromDetail bool) *Job {
 		s.unfollowUnlessNeeded(j.ID)
 	}
 	s.Queue.runFeedWith(s, j, false, hadPrev, prevUpdatedAt)
-	return j
+	return j, true
 }
 
 // promoteRecordDetail hands off an open synthetic RecordOnly music-video
@@ -662,6 +1038,7 @@ func (s *Store) pruneStaleTerminalItems(j *Job, dj domain.Job) bool {
 		return false
 	}
 	j.Items = nil
+	j.itemsCursor = 0
 	j.hot = nil
 	j.itemIdx = nil
 	j.finScratch = nil
@@ -719,17 +1096,132 @@ func (s *Store) noteStatus(j *Job, fromDetail bool) {
 	s.flushNotifyBatchIfIdle()
 }
 
+// acceptJob handles a run returned by a write, never an older feed row.
+// It reports whether the returned job was accepted (not rejected as a stale
+// non-terminal snapshot behind a newer/terminal state already in the store).
+func (s *Store) acceptJob(j domain.Job) (*Job, bool) {
+	return s.acceptJobSince(j, 0)
+}
+
+// acceptJobSince is acceptJob fenced against any deletion recorded after
+// sinceDelSeq (captured when the write request was initiated). A brand-new
+// write started strictly after a prior deletion (e.g. a reused ID in tests)
+// clears the older tombstone, whereas any delayed response from before the
+// deletion is rejected.
+func (s *Store) acceptJobSince(j domain.Job, sinceDelSeq uint64) (*Job, bool) {
+	if j.ID != "" && s.isJobDeletedSince(j.ID, sinceDelSeq) {
+		return nil, false
+	}
+	prev := s.byID[j.ID]
+	if prev != nil && isStaleNonTerminalUpdate(prev.Job, j) {
+		return prev, false
+	}
+	if j.ID != "" && s.deletedJobs != nil {
+		delete(s.deletedJobs, j.ID)
+	}
+	hadPrev := prev != nil
+	var prevStatus domain.JobStatus
+	if hadPrev {
+		prevStatus = prev.Status
+	}
+	if s.submittedBeforeSnap != nil && j.ID != "" {
+		s.submittedBeforeSnap[j.ID] = struct{}{}
+	}
+	if !hadPrev {
+		addStatusCount(&s.Counts, j.Status)
+		s.markDirty(DirtyJobs | DirtyJobStatus | DirtySummary | DirtyQueue)
+	} else if prevStatus != j.Status {
+		subStatusCount(&s.Counts, prevStatus)
+		addStatusCount(&s.Counts, j.Status)
+		s.markDirty(DirtyJobs | DirtyJobStatus | DirtySummary | DirtyQueue)
+	}
+	cur, accepted := s.upsertChecked(j, false)
+	if !accepted {
+		// Defensive rollback if upsertChecked ever rejects after pre-check.
+		if !hadPrev {
+			subStatusCount(&s.Counts, j.Status)
+		} else if prevStatus != j.Status {
+			subStatusCount(&s.Counts, j.Status)
+			addStatusCount(&s.Counts, prevStatus)
+		}
+		return cur, false
+	}
+	return cur, true
+}
+
+func addStatusCount(c *domain.JobStatusCounts, status domain.JobStatus) {
+	c.Total++
+	switch status {
+	case domain.JobQueued:
+		c.Queued++
+	case domain.JobRunning:
+		c.Running++
+	case domain.JobCompleted:
+		c.Completed++
+	case domain.JobFailed:
+		c.Failed++
+	case domain.JobCancelled:
+		c.Cancelled++
+	}
+}
+
+func subStatusCount(c *domain.JobStatusCounts, status domain.JobStatus) {
+	if c.Total > 0 {
+		c.Total--
+	}
+	switch status {
+	case domain.JobQueued:
+		if c.Queued > 0 {
+			c.Queued--
+		}
+	case domain.JobRunning:
+		if c.Running > 0 {
+			c.Running--
+		}
+	case domain.JobCompleted:
+		if c.Completed > 0 {
+			c.Completed--
+		}
+	case domain.JobFailed:
+		if c.Failed > 0 {
+			c.Failed--
+		}
+	case domain.JobCancelled:
+		if c.Cancelled > 0 {
+			c.Cancelled--
+		}
+	}
+}
+
 func (s *Store) remove(id string) {
+	s.markJobDeleted(id)
+	delete(s.submittedBeforeSnap, id)
 	j := s.byID[id]
 	if j == nil {
-		s.Queue.runGone(s, id)
+		s.Queue.invalidateStationReads(s)
+		s.batch.forget(id)
+		s.batch.resetIfIdle(s.Count(TabActive))
+		if !s.Queue.runGone(s, id) && s.Queue.open {
+			s.Queue.count(s)
+		}
 		s.notifyBatch.remove(id)
 		s.flushNotifyBatchIfIdle()
 		return
 	}
+	if j.ResourceID == "" {
+		s.Queue.invalidateStationReads(s)
+	}
 	s.Queue.runFeed(s, j, true)
 	delete(s.byID, id)
-	delete(s.batch.active, id)
+	if j.ResourceKind != "" && j.ResourceID != "" {
+		ref := domain.ResourceRef{Kind: j.ResourceKind, ID: j.ResourceID}
+		if m, ok := s.Records.marks[ref]; ok && m.ActiveJobID == id {
+			m.ActiveJobID = ""
+			s.Records.marks[ref] = m
+			s.markRecordDirty(ref)
+		}
+	}
+	s.batch.forget(id)
 	s.batch.resetIfIdle(s.Count(TabActive))
 	s.notifyBatch.remove(id)
 	s.Search.gone[id] = true
@@ -768,18 +1260,48 @@ func (s *Store) sortJobs() {
 }
 
 func (s *Store) applyDetail(id string, d client.DownloadDetail) {
+	s.applyDetailFrom(id, d, s.snapshotSeq)
+}
+
+func (s *Store) applyDetailFrom(id string, d client.DownloadDetail, startedSnapSeq uint64) {
+	if (id != "" && s.isJobDeleted(id)) || (d.Job.ID != "" && s.isJobDeleted(d.Job.ID)) {
+		return
+	}
+	if s.byID[id] == nil {
+		if s.completeSnapshotSeq > startedSnapSeq {
+			return
+		}
+		if d.EventCursor > 0 && s.completeSnapCursor > 0 && d.EventCursor <= s.completeSnapCursor {
+			return
+		}
+	}
 	s.beginNotifyBatch()
 	defer s.endNotifyBatch()
 	j := s.byID[id]
+	staleJob := j != nil && d.EventCursor > 0 && j.stateCursor > d.EventCursor
+	staleItems := j != nil && d.EventCursor > 0 && j.itemsCursor > d.EventCursor && len(j.Items) > 0
 	if j == nil {
 		j = s.upsertWith(d.Job, true)
-	} else if !isStaleNonTerminalUpdate(j.Job, d.Job) {
+		if j == nil {
+			return
+		}
+	} else if !staleJob && !isStaleNonTerminalUpdate(j.Job, d.Job) {
 		j.Job = d.Job
 	}
-	j.Items = append(j.Items[:0], d.Items...)
-	sort.SliceStable(j.Items, func(a, b int) bool { return j.Items[a].Index < j.Items[b].Index })
-	j.Hooks = d.Hooks
-	j.snapshotCursor = d.EventCursor
+	if !staleItems {
+		j.Items = append(j.Items[:0], d.Items...)
+		sort.SliceStable(j.Items, func(a, b int) bool { return j.Items[a].Index < j.Items[b].Index })
+		j.Hooks = d.Hooks
+		if d.EventCursor > j.snapshotCursor {
+			j.snapshotCursor = d.EventCursor
+		}
+		if d.EventCursor > j.itemsCursor {
+			j.itemsCursor = d.EventCursor
+		}
+	}
+	if d.EventCursor > j.stateCursor {
+		j.stateCursor = d.EventCursor
+	}
 	j.rebuildHot()
 	j.finishRecompute(s.now())
 	s.noteStatus(j, true)
@@ -822,8 +1344,9 @@ func decodeJobEvent(id string, e domain.Event) decodedJobEvent {
 		return de
 	}
 	switch e.Type {
-	case domain.EventJobQueued, domain.EventJobStarted, domain.EventJobRecovered,
-		domain.EventResolvedInput, domain.EventJobFinished, domain.EventJobFailed, domain.EventJobCancelled:
+	case domain.EventJobQueued, domain.EventJobStarted, domain.EventJobRetried,
+		domain.EventJobRecovered, domain.EventJobMoved, domain.EventResolvedInput,
+		domain.EventJobFinished, domain.EventJobFailed, domain.EventJobCancelled:
 		var dj domain.Job
 		if json.Unmarshal(e.Payload, &dj) == nil && dj.ID == id {
 			de.job = &dj
@@ -857,20 +1380,30 @@ func (s *Store) applyDecodedEvents(id string, batch []decodedJobEvent) {
 	var now time.Time
 	itemsMutated := false
 	metaChanged := false
+	hookFileUpdated := false
 	prevPhase := j.Phase()
 	for _, de := range batch {
 		e := de.ev
 		if text, kind, ok := describe(j, e); ok {
-			if j.logActivity(Activity{At: e.CreatedAt, Text: text, Kind: kind, id: e.ID}) {
+			if j.logActivity(Activity{At: e.CreatedAt, Text: text, Kind: kind, id: e.ID, event: e, hasEvent: true}) {
 				s.markDirty(DirtyActivity)
 			}
 		}
 		if e.ID <= j.snapshotCursor || len(e.Payload) == 0 {
 			continue // history older than the snapshot the store holds
 		}
+		if e.Type == domain.EventHookFileUpdated {
+			hookFileUpdated = true
+		}
 		if e.ItemID != "" {
 			if de.item == nil {
 				continue
+			}
+			if e.ID > j.stateCursor {
+				j.stateCursor = e.ID
+			}
+			if e.ID > j.itemsCursor {
+				j.itemsCursor = e.ID
 			}
 			added, meta := j.applyItemHot(*de.item)
 			if j.Status == domain.JobRunning {
@@ -887,6 +1420,12 @@ func (s *Store) applyDecodedEvents(id string, batch []decodedJobEvent) {
 			continue
 		}
 		if de.job != nil {
+			if e.ID > 0 && j.stateCursor > e.ID {
+				continue
+			}
+			if e.ID > j.stateCursor {
+				j.stateCursor = e.ID
+			}
 			if now.IsZero() {
 				now = s.now()
 			}
@@ -918,6 +1457,11 @@ func (s *Store) applyDecodedEvents(id string, batch []decodedJobEvent) {
 			s.bumpJobs()
 		}
 	}
+	if hookFileUpdated {
+		if p := &s.Search.Album; p.ID != "" && ((j.ResourceID != "" && p.Kind() == j.ResourceKind && p.ID == j.ResourceID) || id == s.DetailID) {
+			s.invalidateAlbumRun()
+		}
+	}
 }
 
 func itemStatusIsTerminal(st domain.ItemStatus) bool {
@@ -940,7 +1484,8 @@ func itemMetaChanged(prev, next domain.JobItem) bool {
 		return true
 	}
 	if prev.ALACDamage.HasDamage() != next.ALACDamage.HasDamage() ||
-		prev.ALACDamage.HasEscapeDamage() != next.ALACDamage.HasEscapeDamage() {
+		prev.ALACDamage.HasEscapeDamage() != next.ALACDamage.HasEscapeDamage() ||
+		prev.ALACDamage.IsRemoteRepaired() != next.ALACDamage.IsRemoteRepaired() {
 		return true
 	}
 	if prev.CodecFallback.HasFallback() != next.CodecFallback.HasFallback() ||
@@ -987,7 +1532,13 @@ func (s *Store) Count(t Tab) int {
 	c := s.Counts
 	switch t {
 	case TabActive:
-		return c.Queued + c.Running
+		localActive := 0
+		for _, j := range s.Jobs {
+			if j.Status == domain.JobQueued || j.Status == domain.JobRunning {
+				localActive++
+			}
+		}
+		return max(c.Queued+c.Running, localActive)
 	case TabDone:
 		return c.Completed
 	case TabFailed:

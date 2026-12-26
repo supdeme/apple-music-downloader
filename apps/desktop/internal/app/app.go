@@ -25,6 +25,7 @@ import (
 	"amdl/apps/desktop/internal/mode"
 	"amdl/apps/desktop/internal/motion"
 	"amdl/apps/desktop/internal/setup"
+	"amdl/apps/desktop/internal/shareext"
 	"amdl/apps/desktop/internal/shell"
 	"amdl/apps/desktop/internal/store"
 	appui "amdl/apps/desktop/internal/ui"
@@ -156,6 +157,9 @@ type App struct {
 	// cliStatus is the cached desktop-bundled `amdl` CLI install status.
 	cliStatus cliinstall.Status
 	cliBusy   bool
+	// shareExtStatus is the cached macOS Share Extension PlugInKit state.
+	shareExtStatus shareext.Status
+	shareExtBusy   bool
 	// fontPack manages the optional IBM Plex Sans SC/JP pack on Linux/Windows
 	// and /wasm/ browser console sessions.
 	fontPack fontPackHost
@@ -178,6 +182,14 @@ type App struct {
 
 // Run runs the app until it quits.
 func Run(opts Options) error {
+	switch {
+	case opts.BrowserStandalone:
+		buildinfo.SetApp("browser-standalone")
+	case opts.BrowserConsole || runtime.GOOS == "js":
+		buildinfo.SetApp("web")
+	default:
+		buildinfo.SetApp("desktop")
+	}
 	shotW, shotH, err := parseShotSize(opts.Size)
 	if err != nil {
 		return err
@@ -301,6 +313,7 @@ func (a *App) initView() error {
 		Dirs:                  dirs,
 		Act:                   a,
 		PickImageFile:         a.pickImageFile,
+		PickCoverImageFile:    a.pickCoverImageFile,
 		PickDRMFile:           a.pickDRMFile,
 		PickAudioFiles:        a.pickAudioFiles,
 		PickAudioFolder:       a.pickAudioFolder,
@@ -473,12 +486,16 @@ func (a *App) currentReleaseVersion() string {
 }
 
 func (a *App) mainWindowOptions(winW, winH int) mygo.WindowOptions {
+	return a.mainWindowOptionsFor(winW, winH, minHeadedWidth, minHeadedHeight)
+}
+
+func (a *App) mainWindowOptionsFor(winW, winH, minW, minH int) mygo.WindowOptions {
 	return mygo.WindowOptions{
 		Title:           "AMDL",
 		Width:           winW,
 		Height:          winH,
-		MinWidth:        minHeadedWidth,
-		MinHeight:       minHeadedHeight,
+		MinWidth:        minW,
+		MinHeight:       minH,
 		StateKey:        "main",
 		TitleBarStyle:   mygo.TitleBarHidden,
 		Vibrancy:        vibrancy(),
@@ -493,6 +510,35 @@ func (a *App) mainWindowOptions(winW, winH int) mygo.WindowOptions {
 	}
 }
 
+// clampWindowSizeToWorkArea ensures initial window dimensions and minimum size
+// hints never overflow a short or narrow display's usable work area.
+func clampWindowSizeToWorkArea(w, h, minW, minH int, area mygo.Rectangle) (outW, outH, effMinW, effMinH int) {
+	outW, outH, effMinW, effMinH = w, h, minW, minH
+	if area.Width > 0 {
+		if effMinW > area.Width {
+			effMinW = area.Width
+		}
+		if outW > area.Width {
+			outW = area.Width
+		}
+		if outW < effMinW {
+			outW = effMinW
+		}
+	}
+	if area.Height > 0 {
+		if effMinH > area.Height {
+			effMinH = area.Height
+		}
+		if outH > area.Height {
+			outH = area.Height
+		}
+		if outH < effMinH {
+			outH = effMinH
+		}
+	}
+	return outW, outH, effMinW, effMinH
+}
+
 func (a *App) ready() {
 	if err := a.initView(); err != nil {
 		mygo.Dialog.Error(locales.AppCannotStart(), err.Error())
@@ -504,10 +550,14 @@ func (a *App) ready() {
 	}
 	mygo.Theme.SetSource(a.appearance)
 	winW, winH := defaultShotWidth, defaultShotHeight
+	minW, minH := minHeadedWidth, minHeadedHeight
 	if a.opts.Shots != "" {
 		winW, winH = a.shotW, a.shotH
+	} else if runtime.GOOS != "js" {
+		area := mygo.Screen.PrimaryDisplay().WorkArea
+		winW, winH, minW, minH = clampWindowSizeToWorkArea(winW, winH, minW, minH, area)
 	}
-	a.win = mygo.NewWindow(a.mainWindowOptions(winW, winH))
+	a.win = mygo.NewWindow(a.mainWindowOptionsFor(winW, winH, minW, minH))
 	keepOnScreen(a.win)
 	a.stopSafeArea = a.watchWebSafeArea()
 	mygo.Theme.OnUpdated(func() {
@@ -574,6 +624,7 @@ func (a *App) ready() {
 		if a.shell != nil {
 			a.shell.ClearNotifications()
 		}
+		a.refreshShareExtensionStatus()
 	})
 	mygo.App.OnActivate(func(hasVisibleWindows bool) {
 		a.handleActivate(hasVisibleWindows, a.ShowWindow)
@@ -613,6 +664,7 @@ func (a *App) ready() {
 	}
 	a.stopBrowserDeepLinks = a.watchBrowserDeepLinks()
 	a.drainPendingDeepLink()
+	a.initShareExtension()
 }
 
 // load reads the app's directories and settings, with the command line's
@@ -671,8 +723,14 @@ func keepOnScreen(w *mygo.Window) {
 	if d.Width == 0 || d.Height == 0 {
 		return
 	}
-	x := min(max(b.X, d.X), d.X+max(d.Width-b.Width, 0))
-	y := min(max(b.Y, d.Y), d.Y+max(d.Height-b.Height, 0))
+	width, height := b.Width, b.Height
+	if width > d.Width || height > d.Height {
+		width = min(width, d.Width)
+		height = min(height, d.Height)
+		w.SetSize(width, height)
+	}
+	x := min(max(b.X, d.X), d.X+max(d.Width-width, 0))
+	y := min(max(b.Y, d.Y), d.Y+max(d.Height-height, 0))
 	if x != b.X || y != b.Y {
 		w.SetPosition(x, y)
 	}
@@ -1090,6 +1148,9 @@ func (a *App) quit() {
 		return
 	}
 	a.quitting = true
+	if a.view != nil {
+		a.view.ShutdownRecognition()
+	}
 	if a.stopSafeArea != nil {
 		a.stopSafeArea()
 		a.stopSafeArea = nil

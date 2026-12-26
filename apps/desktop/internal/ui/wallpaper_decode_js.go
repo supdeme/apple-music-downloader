@@ -3,6 +3,8 @@
 package ui
 
 import (
+	"crypto/sha256"
+
 	"github.com/egoist/mygo/ui"
 
 	"amdl/apps/desktop/internal/browserimage"
@@ -10,9 +12,12 @@ import (
 
 const wallpaperMaxSideJS = 1920
 
-// Keep only a thumbnail while blur is on. The user can still turn it off
-// later, at which point the full image is decoded from the retained bytes.
+// Keep only a thumbnail while blur is on. If the user later lowers blur to 0,
+// ensureFull re-fetches the image on demand instead of pinning raw bytes in RAM.
 func decodeWallpaperEntry(raw []byte, needFull bool) (*wallpaperEntry, error) {
+	if err := validateWallpaperDimensions(raw); err != nil {
+		return nil, err
+	}
 	limit := wallpaperSmallSide
 	if needFull {
 		limit = wallpaperMaxSideJS
@@ -27,20 +32,28 @@ func decodeWallpaperEntry(raw []byte, needFull bool) (*wallpaperEntry, error) {
 		return decodeWallpaperEntryGo(raw, needFull)
 	}
 	sw, sh := small.Rect.Dx(), small.Rect.Dy()
-	entry := &wallpaperEntry{small: rgbaBytesToFloatRGB(small.Pix, sw, sh), sw: sw, sh: sh, loaded: true}
+	entry := &wallpaperEntry{
+		small:     rgbaBytesToFloatRGB(small.Pix, sw, sh),
+		sw:        sw,
+		sh:        sh,
+		rawDigest: sha256.Sum256(raw),
+		hasDigest: true,
+		loaded:    true,
+	}
 	if needFull {
 		full, err := ib.Fit(wallpaperMaxSideJS)
 		if err != nil {
 			return decodeWallpaperEntryGo(raw, true)
 		}
 		entry.bmp = ui.NewBitmap(full)
-	} else {
-		entry.raw = raw
 	}
 	return entry, nil
 }
 
 func decodeWallpaperFull(raw []byte) (*ui.Bitmap, error) {
+	if err := validateWallpaperDimensions(raw); err != nil {
+		return nil, err
+	}
 	ib, err := browserimage.Decode(raw, wallpaperMaxSideJS)
 	if err != nil {
 		return decodeWallpaperFullGo(raw)

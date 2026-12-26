@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/SyngUp/amcore-hiro-go/ampapi"
@@ -61,7 +62,7 @@ type Playback struct {
 	SongMotion                        func(ctx context.Context, storefront, songID string) string
 	TrackStreams                      func(ctx context.Context, t listening.Track) ([]playerstate.TrackStream, error)
 	SwitchStream                      func(playerstate.StreamSwitch)
-	SwitchingStream                   *ui.Signal[string]
+	SwitchingStream                   *ui.Signal[playerstate.StreamSwitch]
 	badgeQuality                      *ui.Signal[qualityKey]
 	qualityMenu                       *ui.Signal[string]
 	lyricSizeRev                      *ui.Signal[uint64]
@@ -86,7 +87,11 @@ type Playback struct {
 	Video                             *ui.Signal[*ui.VideoPlayer]
 	NextVideo                         *ui.Signal[*ui.VideoPlayer]
 	VideoSwitching, VideoSwitchFailed *ui.Signal[bool]
+	VideoErrorDetail                  *ui.Signal[string]
+	VideoSwitchError                  *ui.Signal[string]
 	VideoFloating                     *ui.Signal[bool]
+	qualityOpen                       *ui.Signal[bool]
+	onMiniSeekPress                   func()
 	ToggleVideoWindow                 func()
 	VideoQuality                      *ui.Signal[string]
 	VideoFallbackReason               *ui.Signal[string]
@@ -116,13 +121,13 @@ func NewPlayback() *Playback {
 	return &Playback{
 		Available:  ui.NewSignal(false),
 		Inspecting: ui.NewSignal(false), Details: ui.NewSignal[*playerstate.Details](nil),
-		State:  ui.NewSignalFunc(listening.Status{}, nil),
+		State:  ui.NewSignalFunc(listening.Status{}, equalPlaybackState),
 		status: ui.NewSignalFunc(listening.Status{}, equalPlaybackStatus), current: ui.NewSignalFunc(listening.Track{}, listening.Track.Equal),
 		playing: ui.NewSignal(false), expanded: ui.NewSignal(false), present: ui.NewSignal(false), pane: ui.NewSignal(lyricsPane), paneChosen: ui.NewSignal(false), lastDeckPane: lyricsPane,
 		Lines: ui.NewSignalFunc([]listening.Line(nil), nil), order: ui.NewSignalFunc([]listening.Track(nil), func(a, b []listening.Track) bool {
 			return slices.EqualFunc(a, b, listening.Track.Equal)
 		}),
-		RemoteSource: ui.NewSignal(false), slowConnection: ui.NewSignal(false), SwitchingStream: ui.NewSignal(""),
+		RemoteSource: ui.NewSignal(false), slowConnection: ui.NewSignal(false), SwitchingStream: ui.NewSignal(playerstate.StreamSwitch{}),
 		badgeQuality: ui.NewSignal(qualityKey{}), qualityMenu: ui.NewSignal(""), lyricSizeRev: ui.NewSignal(uint64(0)), subtitleOffsetRev: ui.NewSignal(uint64(0)),
 		streamsCache:        map[string][]playerstate.TrackStream{},
 		streamsSig:          ui.NewSignalFunc([]playerstate.TrackStream(nil), nil),
@@ -133,7 +138,10 @@ func NewPlayback() *Playback {
 		NextVideo:           ui.NewSignal[*ui.VideoPlayer](nil),
 		VideoSwitching:      ui.NewSignal(false),
 		VideoSwitchFailed:   ui.NewSignal(false),
+		VideoErrorDetail:    ui.NewSignal(""),
+		VideoSwitchError:    ui.NewSignal(""),
 		VideoFloating:       ui.NewSignal(false),
+		qualityOpen:         ui.NewSignal(false),
 		VideoQuality:        ui.NewSignal(""),
 		VideoFallbackReason: ui.NewSignal(""),
 		VideoQualities:      ui.NewSignalFunc([]string(nil), slices.Equal),
@@ -160,6 +168,14 @@ func equalPlaybackStatus(a, b listening.Status) bool {
 		a.Details == b.Details && slices.Equal(a.Order, b.Order)
 }
 
+func equalPlaybackState(a, b listening.Status) bool {
+	return equalPlaybackStatus(a, b) &&
+		a.Position == b.Position &&
+		a.Buffered == b.Buffered &&
+		a.Starved == b.Starved &&
+		a.FailureDetail == b.FailureDetail
+}
+
 func (p *Playback) setState(st listening.Status) {
 	p.State.Set(st)
 	p.status.Set(st)
@@ -178,6 +194,13 @@ func (p *Playback) mainVideo() *ui.VideoPlayer {
 // Playing includes the pending transport intent during a track change.
 func (p *Playback) Playing() bool            { return p.playing.Get() }
 func (p *Playback) Current() listening.Track { return p.current.Get() }
+
+// BeforeMute returns the last non-zero volume remembered before muting.
+func (p *Playback) BeforeMute() float64 { return p.beforeMute }
+
+func (p *Playback) ClearSwitchingStream() {
+	p.SwitchingStream.Set(playerstate.StreamSwitch{})
+}
 
 // Expand opens the fullscreen Now Playing overlay.
 func (p *Playback) Expand() {
@@ -274,7 +297,7 @@ func (p *Playback) Restore(snap listening.Snapshot) bool {
 	}
 	p.order.Set(display)
 	p.Lines.Set(nil)
-	p.SwitchingStream.Set("")
+	p.ClearSwitchingStream()
 	p.playing.Set(false)
 	p.clearSlowConnection()
 	p.applyStatus(st)
@@ -305,7 +328,7 @@ func (p *Playback) RememberStream(target playerstate.StreamSwitch) bool {
 		return false
 	}
 	occ := st.Index
-	if listening.ValidOrder(p.slots, len(p.original)) {
+	if st.Shuffle && listening.ValidOrder(p.slots, len(p.original)) {
 		occ = p.slots[st.Index]
 	}
 	if occ < 0 || occ >= len(p.original) || p.original[occ].ID != st.ID {
@@ -342,24 +365,19 @@ func (p *Playback) PreferredStream() playerstate.StreamSwitch {
 }
 
 // DormantStart builds the queue and Start parameters needed to materialize a
-// live playback session from a restored dormant queue at displayIndex and pos.
+// live playback session from a restored dormant or failed queue at displayIndex
+// and pos.
 func (p *Playback) DormantStart(displayIndex int, pos time.Duration) ([]listening.Track, listening.Start, bool) {
 	q := p.original
-	if len(q) == 0 {
+	if displayIndex < 0 || displayIndex >= len(q) {
 		return nil, listening.Start{}, false
 	}
 	st := p.State.Peek()
-	order := p.slots
-	if !listening.ValidOrder(order, len(q)) {
-		order = make([]int, len(q))
-		for i := range order {
-			order[i] = i
-		}
+	hasShuffleOrder := st.Shuffle && listening.ValidOrder(p.slots, len(q))
+	occ := displayIndex
+	if hasShuffleOrder {
+		occ = p.slots[displayIndex]
 	}
-	if displayIndex < 0 || displayIndex >= len(order) {
-		return nil, listening.Start{}, false
-	}
-	occ := order[displayIndex]
 	t := q[occ]
 	start := listening.Start{
 		Index:           occ,
@@ -372,8 +390,8 @@ func (p *Playback) DormantStart(displayIndex int, pos time.Duration) ([]listenin
 		Account:         t.Account,
 		Storefront:      t.Storefront,
 	}
-	if st.Shuffle {
-		start.Order = slices.Clone(order)
+	if hasShuffleOrder {
+		start.Order = slices.Clone(p.slots)
 	}
 	return slices.Clone(q), start, true
 }
@@ -487,7 +505,7 @@ func (p *Playback) PreviewSelection(cmd listening.Command) {
 		return
 	}
 	p.playing.Set(true)
-	p.SwitchingStream.Set("")
+	p.ClearSwitchingStream()
 	p.clearSlowConnection()
 	p.applyStatus(listening.Status{SelectionID: cmd.SelectionID, ID: q[i].ID, Index: i, Loading: true,
 		Volume: st.Volume, Shuffle: st.Shuffle, Repeat: st.Repeat})
@@ -542,6 +560,13 @@ func (p *Playback) applyStatus(st listening.Status) {
 	if st.Codec != "" || st.ID == "" || st.Failure != "" {
 		p.badgeQuality.Set(qualityKey{st.Codec, st.Signal.BitDepth, st.Signal.SampleRate, st.Signal.Bitrate})
 	}
+	// Reset overlay presentation whenever playback becomes inactive so a
+	// subsequent Begin starts in the mini player instead of snapping fullscreen.
+	if track.ID == "" && !st.Loading {
+		p.expanded.Set(false)
+		p.present.Set(false)
+		p.clearSlowConnection()
+	}
 	p.setState(st)
 }
 
@@ -571,7 +596,7 @@ func (p *Playback) Clear() {
 	p.pane.Set(lyricsPane)
 	p.paneChosen.Set(false)
 	p.lastDeckPane = lyricsPane
-	p.SwitchingStream.Set("")
+	p.ClearSwitchingStream()
 	if p.streamsCancel != nil {
 		p.streamsCancel()
 		p.streamsCancel = nil
@@ -736,7 +761,12 @@ func (p *Playback) playFrom(i int) {
 		switch p.State.Peek().Failure {
 		case "account", "session":
 			// A closed session or stale account binding cannot accept playAt.
-			p.play(q, i)
+			if p.Play == nil {
+				return
+			}
+			if orig, start, ok := p.DormantStart(i, 0); ok {
+				p.Play(orig, start)
+			}
 		default:
 			p.Send("playAt", float64(i))
 		}
@@ -1120,14 +1150,20 @@ func (a *App) canPlaySong(h client.SearchHit) bool {
 }
 
 func (a *App) playSong(h client.SearchHit, account string) {
-	a.playSongSynced(h, account, player.SyncAnchor{})
+	a.playSongSynced(h, account, "", player.SyncAnchor{})
 }
 
-func (a *App) playSongSynced(h client.SearchHit, account string, anchor player.SyncAnchor) {
+// A recognized track can carry a storefront separately from its catalog link.
+// Keep the original URL intact for album and library resolution.
+func (a *App) songStorefront(h client.SearchHit, account, fallback string) string {
+	return firstNonEmptyStr(a.Store.PlaybackStorefront(h.URL, account), strings.ToLower(strings.TrimSpace(fallback)), a.Store.SearchRegion())
+}
+
+func (a *App) playSongSynced(h client.SearchHit, account, fallback string, anchor player.SyncAnchor) {
 	isVideo := h.Type == "music-video"
 	t := listening.Track{ID: h.ID, Title: h.Name, Artist: h.ArtistName, ArtistID: h.ArtistID, ArtistCredits: ampCredits(h.ArtistCredits), Album: h.AlbumName,
 		Cover: h.ArtworkURL, Background: h.ArtworkBgColor, Account: account,
-		Storefront: firstNonEmptyStr(a.Store.PlaybackStorefront(h.URL, account), a.Store.SearchRegion()),
+		Storefront: a.songStorefront(h, account, fallback),
 		Duration:   time.Duration(h.DurationMS) * time.Millisecond, IsVideo: isVideo,
 		Atmos: listening.AtmosHintFromTraits(h.AudioTraits)}
 	t.AlbumID = songAlbumID(h.AlbumID, h.ID, h.URL)
@@ -1154,15 +1190,52 @@ func (a *App) playerNumber(number ui.Element, id string, index int, item string,
 	a.playerNumberWithKind(number, id, index, item, false, playable)
 }
 
+// matchesTrack reports whether the currently playing track corresponds to
+// (id, entry). When playback was started without a container occurrence key
+// (e.g. single song from Search or Recognize), it matches by catalog track ID
+// on the first occurrence; when cur.Entry is set, it matches strictly by Entry
+// so duplicate tracks in playlists stay distinct.
+func (p *Playback) matchesTrack(id, entry string, firstOccurrence bool) bool {
+	if p == nil || id == "" {
+		return false
+	}
+	cur := p.Current()
+	if cur.ID != id {
+		return false
+	}
+	if entry == "" {
+		return true
+	}
+	if cur.Entry == "" {
+		return firstOccurrence
+	}
+	return cur.Entry == entry
+}
+
+func (a *App) isFirstAlbumTrackOccurrence(trackIdx int, id string) bool {
+	tracks := a.Store.Search.Album.Album.Tracks
+	if trackIdx <= 0 || trackIdx >= len(tracks) {
+		return true
+	}
+	for i := range trackIdx {
+		if tracks[i].ID == id {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *App) playerNumberWithKind(number ui.Element, id string, index int, item string, isVideo bool, playable func() bool) {
 	p := a.Player
 	if p == nil || !isPlayableSongID(id) {
 		return
 	}
 	entry := item
+	firstOccurrence := true
 	play := func() { a.playJob(item) }
 	if item == "" {
 		entry = albumEntry(a.Store.Search.Album.ID, index)
+		firstOccurrence = a.isFirstAlbumTrackOccurrence(index, id)
 		play = func() { a.playAlbum(index) }
 	}
 	canPlay := func() bool {
@@ -1174,13 +1247,17 @@ func (a *App) playerNumberWithKind(number ui.Element, id string, index int, item
 	}
 	number.Style(s.When(canPlay, s.GroupHover(s.Opacity(0)), s.GroupFocusWithin(s.Opacity(0))),
 		s.When(func() bool { return canPlay() && a.isTouch() }, s.Opacity(0)),
-		s.When(func() bool { return canPlay() && p.Current().ID == id && p.Current().Entry == entry }, s.Opacity(0)))
-	ui.Show(canPlay, func() { a.playerEntry(id, entry, nil, play) })
+		s.When(func() bool { return canPlay() && p.matchesTrack(id, entry, firstOccurrence) }, s.Opacity(0)))
+	ui.Show(canPlay, func() { a.playerEntryWithOccurrence(id, entry, firstOccurrence, nil, play) })
 }
 
 func (a *App) playerEntry(id, entry string, sleeve func() s.Transform, play func()) {
+	a.playerEntryWithOccurrence(id, entry, true, sleeve, play)
+}
+
+func (a *App) playerEntryWithOccurrence(id, entry string, firstOccurrence bool, sleeve func() s.Transform, play func()) {
 	p := a.Player
-	current := func() bool { return p.Current().ID == id && (entry == "" || p.Current().Entry == entry) }
+	current := func() bool { return p.matchesTrack(id, entry, firstOccurrence) }
 	playing := func() bool { return current() && p.playing.Get() }
 	b := ui.ButtonBase().Key("play-"+id).Style(s.Position(s.Absolute), s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
 		s.Opacity(0), s.GroupHover(s.Opacity(1)), s.GroupFocusWithin(s.Opacity(1)),

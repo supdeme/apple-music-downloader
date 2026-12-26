@@ -88,7 +88,7 @@ func (r *trackRun) runCodec(ctx context.Context, codecs []string, index int, las
 			return
 		}
 		operation := codecName
-		if isNonRetryableError(failure.Err) {
+		if isNonRetryableError(failure.Err) && !isLocalStorageFatalError(failure.Err) {
 			operation = "select " + operation
 		}
 		d.setRetryFailure(ctx, r.reporter, item, "download", operation, failure)
@@ -116,8 +116,10 @@ func (r *trackRun) runCodec(ctx context.Context, codecs []string, index int, las
 	// Decrypt phase: decrypt, remux, verify, tag and commit the bytes fetched
 	// above. A retry re-runs only this phase.
 	replaceOldPath := ""
+	var replaceOldInfo os.FileInfo
 	if r.target.replace && r.target.fixedPath != "" && filepath.Clean(r.target.fixedPath) != filepath.Clean(attempt.outPath) {
 		replaceOldPath = r.target.fixedPath
+		replaceOldInfo = r.target.fixedPathInfo
 	}
 	_, decryptAttempts, decryptErr := retryValue(ctx, maxAttempts, retryBackoff, func(n int) (struct{}, error) {
 		item.ALACDamage = nil
@@ -126,7 +128,7 @@ func (r *trackRun) runCodec(ctx context.Context, codecs []string, index int, las
 		awaitEnrich := func(waitCtx context.Context) (trackLyrics, []byte, error) {
 			return r.awaitEnrichWithPause(waitCtx, attempt.enhanced.pauseNetWait)
 		}
-		return struct{}{}, d.downloadEnhancedCodec(ctx, r.job, item, r.song, codec, awaitEnrich, attempt.outPath, attempt.enhanced, &attempt.keys, r.reporter, set, &r.timings)
+		return struct{}{}, d.downloadEnhancedCodecWithBackend(ctx, r.media, r.job, item, r.song, codec, awaitEnrich, attempt.outPath, attempt.enhanced, &attempt.keys, r.reporter, set, &r.timings)
 	}, func(failure retryFailure) {
 		discardFailedOutput()
 		d.setRetryFailure(ctx, r.reporter, item, "decrypt", codecName, failure)
@@ -153,16 +155,9 @@ func (r *trackRun) runCodec(ctx context.Context, codecs []string, index int, las
 	}
 	// When a Reset retargeted an existing file to a different container
 	// extension (for example .m4a -> .flac), defer removal for record runs until
-	// SlotDone commits the new path in amdl.db; remove immediately only for
-	// standalone non-record runs.
-	if replaceOldPath != "" && !d.cfg.Simulate.Enabled {
-		if r.slot != nil {
-			r.replaceOldPath = replaceOldPath
-		} else {
-			_ = os.Remove(replaceOldPath)
-			removeStagedFileParts(replaceOldPath)
-		}
-	}
+	// SlotDone commits the new path in amdl.db; remove under canonical sorted
+	// output locks for standalone non-record runs.
+	r.finishSupersededOutput(ctx, replaceOldPath, replaceOldInfo, attempt.outPath)
 
 	outCodec := firstNonEmpty(item.Codec, codec)
 	outCodecName := strings.ToUpper(outCodec)
@@ -260,6 +255,12 @@ func (r *trackRun) fetch(ctx context.Context, attempt *codecAttempt, n, attempts
 			item.Codec = prevCodec
 		}
 	}
+	preDir := filepath.Dir(r.target.outputPath(d.cfg, r.song, attempt.codec, ""))
+	if checker, ok := r.media.(outputDirChecker); ok {
+		if err := checker.checkOutputDir(preDir); err != nil {
+			return err
+		}
+	}
 	d.setItemAttempt(ctx, r.reporter, item, "download", n, attempts, fmt.Sprintf("Selecting %s (%d/%d)", codecName, n, attempts))
 	selectStart := time.Now()
 	selectSpan := logging.BeginPerfSpan(ctx, d.logger, "select_stream", "codec", attempt.codec)
@@ -275,6 +276,13 @@ func (r *trackRun) fetch(ctx context.Context, attempt *codecAttempt, n, attempts
 	if skip, err := r.claimOutput(ctx, attempt.outPath, quality); skip || err != nil {
 		attempt.skipped = skip
 		return err
+	}
+	if outDir := filepath.Dir(attempt.outPath); outDir != preDir {
+		if checker, ok := r.media.(outputDirChecker); ok {
+			if err := checker.checkOutputDir(outDir); err != nil {
+				return err
+			}
+		}
 	}
 	r.startEnrich(ctx)
 	selected.reserve = headReserveSpec{

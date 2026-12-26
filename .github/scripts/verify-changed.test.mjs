@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
+import { parseArgs as parseGpuVisualDiffArgs } from './gpu-visual-diff.mjs';
+import * as verifyChanged from './verify-changed.mjs';
 import {
   buildGpuVisualDiffArgs,
   buildPackageGraph,
@@ -12,12 +15,15 @@ import {
   computeWorkingTreeUiGpuFingerprint,
   DEFAULT_GPU_DIFF_MIN_COVERAGE,
   DEFAULT_GPU_DIFF_MIN_STMTS,
+  DESKTOP_UI_PKG,
+  DESKTOP_UI_TEST_SHARDS,
   gitBlobSha1,
   isUiGpuStampFile,
   needsWaitExample,
   parseGoListJson,
   parseGpuDiffAllowList,
   parseGpuVisualDiffSummary,
+  planGoTestInvocations,
   planVerification,
 } from './verify-changed.mjs';
 
@@ -35,11 +41,14 @@ const SAMPLE_GRAPH = buildPackageGraph([
   { ImportPath: 'amdl/internal/server', Imports: ['amdl/internal/media'], TestGoFiles: ['server_test.go'] },
   { ImportPath: 'amdl/internal/capability', Imports: [], TestGoFiles: ['capability_test.go'] },
   { ImportPath: 'amdl/internal/themes', Imports: [], TestGoFiles: ['themes_test.go'] },
+  { ImportPath: 'amdl/apps/desktop/internal/brand', Imports: [], TestGoFiles: ['brand_test.go'] },
+  { ImportPath: 'amdl/apps/desktop/internal/shell', Imports: ['amdl/apps/desktop/internal/brand'], TestGoFiles: ['shell_test.go'] },
   { ImportPath: 'amdl/apps/desktop/internal/updater', Imports: [], TestGoFiles: ['updater_test.go'] },
   { ImportPath: 'amdl/apps/desktop/internal/listening', Imports: ['amdl/internal/server'], TestGoFiles: ['listening_test.go'] },
-  { ImportPath: 'amdl/apps/desktop/internal/ui', Imports: ['amdl/apps/desktop/internal/listening', 'amdl/apps/desktop/internal/updater', 'amdl/internal/themes'], TestGoFiles: ['ui_test.go'] },
+  { ImportPath: 'amdl/apps/desktop/internal/ui', Imports: ['amdl/apps/desktop/internal/brand', 'amdl/apps/desktop/internal/shell', 'amdl/apps/desktop/internal/listening', 'amdl/apps/desktop/internal/updater', 'amdl/internal/themes'], TestGoFiles: ['ui_test.go'] },
   { ImportPath: 'amdl/apps/desktop/internal/golden', Imports: ['amdl/apps/desktop/internal/ui'], TestGoFiles: ['golden_test.go'] },
   { ImportPath: 'amdl/apps/desktop/internal/app', Imports: ['amdl/apps/desktop/internal/ui'], TestGoFiles: ['app_test.go'] },
+  { ImportPath: 'amdl/apps/desktop/web/build', Imports: [], TestGoFiles: ['main_test.go'] },
   { ImportPath: 'amdl/apps/desktop', Imports: ['amdl/apps/desktop/internal/app'], TestGoFiles: ['main_test.go'] },
   { ImportPath: 'amdl/apps/desktop/locales', Imports: [], TestGoFiles: ['locales_test.go'] },
   { ImportPath: 'amdl/tools/repocheck', Imports: [], TestGoFiles: ['arch_test.go'] },
@@ -50,6 +59,7 @@ const FAKE_GLOBS = {
   '.github/scripts/*.test.mjs': ['.github/scripts/changed-paths.test.mjs', '.github/scripts/verify-changed.test.mjs'],
   '.claude/hooks/*.test.mjs': ['.claude/hooks/guard-commands.test.mjs'],
   'apps/desktop/*.test.mjs': ['apps/desktop/mygo.config.test.mjs'],
+  'apps/desktop/web/build/*.test.mjs': ['apps/desktop/web/build/boot.test.mjs', 'apps/desktop/web/build/browser_fs.test.mjs'],
   'apps/console/jstest/*.test.mjs': ['apps/console/jstest/route.test.mjs'],
   'apps/site/*.test.mjs': ['apps/site/build.test.mjs'],
   'deploy/install/*.test.mjs': ['deploy/install/install.test.mjs'],
@@ -134,9 +144,11 @@ test('desktop non-UI edits (updater) skip executing ui/golden while keeping desk
   assert.deepEqual(plan.testCompileOnlyPkgs, ['./apps/desktop/internal/golden', './apps/desktop/internal/ui']);
 });
 
-test('desktop UI, theme, and locale edits execute heavy UI/golden tests and skip backend cross-OS vet', () => {
+test('desktop UI, brand, theme, and locale edits execute heavy UI/golden tests and skip backend cross-OS vet', () => {
   for (const file of [
     'apps/desktop/internal/ui/flight_parts.go',
+    'apps/desktop/internal/brand/brand.go',
+    'apps/desktop/internal/brand/assets/mark-dark.png',
     'apps/desktop/internal/app/gpu_motion_test.go',
     'apps/desktop/internal/app/preview.go',
     'apps/desktop/locales/en.json',
@@ -152,6 +164,14 @@ test('desktop UI, theme, and locale edits execute heavy UI/golden tests and skip
       assert.ok(plan.testRunPkgs.includes('./apps/desktop/internal/golden'), file);
     }
     assert.deepEqual(plan.testCompileOnlyPkgs, [], file);
+  }
+});
+
+test('desktop web build edits run apps/desktop/web/build Node tests in scoped mode', () => {
+  for (const file of ['apps/desktop/web/build/main.go', 'apps/desktop/web/build/page/browser-fs.js']) {
+    const plan = planVerification([file], SAMPLE_GRAPH, { resolveGlob });
+    assert.equal(plan.mode, 'scoped', file);
+    assert.deepEqual(plan.nodeTestFiles, ['apps/desktop/web/build/boot.test.mjs', 'apps/desktop/web/build/browser_fs.test.mjs'], file);
   }
 });
 
@@ -171,6 +191,7 @@ test('site checks follow the shared screenshots, downloads and demo origin', () 
 test('global build/gate files and unknown change sets fall back to full make verify', () => {
   assert.equal(planVerification(['go.mod'], SAMPLE_GRAPH, { resolveGlob }).mode, 'full');
   assert.equal(planVerification(['Makefile'], SAMPLE_GRAPH, { resolveGlob }).mode, 'full');
+  assert.match(planVerification(['scripts/ui-preview.sh'], SAMPLE_GRAPH, { resolveGlob }).reason, /global build\/gate file/);
   for (const file of ['scripts/verify-changed.mjs', 'scripts/ci-gate.mjs', 'scripts/windows-tests.mjs',
     'scripts/resolve-release-gates.mjs', 'workflows/release.yml', 'actions/go/action.yml']) {
     assert.equal(planVerification([`.github/${file}`], SAMPLE_GRAPH, { resolveGlob }).mode, 'full', file);
@@ -306,4 +327,405 @@ test('parseGpuDiffAllowList accepts scoped scene IDs/tags and rejects blanket de
   for (const bad of ['desktop', 'DESKTOP', 'all', '*', 'screen', 'action', 'settings-auto', 'roundtrip', 'core', 'album-detail-1280,screen']) {
     assert.throws(() => parseGpuDiffAllowList(bad), /blanket pattern/);
   }
+});
+
+test('parseGpuDiffMinCoverage and buildGpuVisualDiffArgs enforce valid bounds and real gpu-visual-diff CLI flags', () => {
+  const { parseGpuDiffMinCoverage } = verifyChanged;
+  assert.equal(typeof parseGpuDiffMinCoverage, 'function');
+  assert.deepEqual(parseGpuDiffMinCoverage(undefined), { value: DEFAULT_GPU_DIFF_MIN_COVERAGE, degraded: false });
+  assert.deepEqual(parseGpuDiffMinCoverage(' 35 '), { value: 35, degraded: false });
+  assert.deepEqual(parseGpuDiffMinCoverage('0', { allowZero: true }), { value: 0, degraded: true });
+  assert.throws(() => parseGpuDiffMinCoverage('0', { allowZero: false }), /AMDL_GPU_DIFF_MIN_COV=0/);
+  for (const bad of ['abc', '   ', '-5', '0.5', '101', '20%']) {
+    assert.throws(() => parseGpuDiffMinCoverage(bad, { allowZero: true }), /Invalid AMDL_GPU_DIFF_MIN_COV/, bad);
+  }
+  for (const bad of [Number.NaN, -5, 0.5, 101, 'abc']) {
+    assert.throws(() => buildGpuVisualDiffArgs('/tmp/gpu-visual-diff.mjs', { baseRef: 'origin/main', minDiffCoverage: bad }), /minDiffCoverage/i);
+  }
+  const args = buildGpuVisualDiffArgs('/tmp/gpu-visual-diff.mjs', {
+    baseRef: 'origin/main', allowDesktopDiff: ['album-detail-1280'], outDir: '/tmp/amdl-diff-receipt',
+  });
+  const parsed = parseGpuVisualDiffArgs(args.slice(1));
+  assert.equal(parsed.scenes, 'desktop');
+  assert.equal(parsed.base, 'origin/main');
+  assert.equal(parsed.strictDesktop, true);
+  assert.deepEqual(parsed.ignore, ['album-detail-1280']);
+  assert.equal(parsed.out, path.resolve('/tmp/amdl-diff-receipt'));
+});
+
+test('parseCliArgs and runPlan validate and propagate --base across --gpu, --gpu-auto, full, scoped, and Makefile', async () => {
+  const { parseCliArgs, runPlan } = verifyChanged;
+  assert.equal(typeof parseCliArgs, 'function');
+  assert.equal(typeof runPlan, 'function');
+  assert.deepEqual(parseCliArgs(['--gpu', '--base', 'feat/base']), { mode: 'gpu', base: 'feat/base', dryRun: false, all: false, files: null });
+  assert.deepEqual(parseCliArgs(['--base=main', '--gpu-auto']), { mode: 'gpu-auto', base: 'main', dryRun: false, all: false, files: null });
+  for (const bad of [['--base'], ['--base', ''], ['--base', '--dry-run'], ['--gpu', '--unknown'], ['--gpu', '--dry-run'], ['--gpu', '--gpu-auto']]) {
+    assert.throws(() => parseCliArgs(bad), JSON.stringify(bad));
+  }
+
+  const fullCalls = [];
+  assert.equal(await runPlan({ mode: 'full', reason: 'test', files: ['go.mod'] }, {
+    baseRef: 'feat/base',
+    runCmd: async (label, cmd, args) => { fullCalls.push({ label, cmd, args }); return { label, code: 0, ms: 1, output: '' }; },
+  }), 0);
+  assert.deepEqual(fullCalls, [{ label: 'make verify', cmd: 'make', args: ['verify', 'VERIFY_BASE=feat/base'] }]);
+
+  const gpuCalls = [];
+  const scopedPlan = {
+    mode: 'scoped', reason: 'ui', files: [], fmtFiles: [], vetHostPkgs: [], vetCrossOS: false, vetWasm: false,
+    mygoVet: false, i18nCheck: false, gpuVisual: true, lintPkgs: [], lintWorkflows: false, lintShellFiles: [],
+    lintReleaseNotes: false, testRunPkgs: [], testCompileOnlyPkgs: [], nodeTestFiles: [], nodeTestEnv: {},
+  };
+  assert.equal(await runPlan(scopedPlan, {
+    baseRef: 'feat/base',
+    verifyGpu: async (required, { baseRef }) => {
+      gpuCalls.push({ required, opts: { baseRef } });
+      return 0;
+    },
+  }), 0);
+  assert.deepEqual(gpuCalls, [{ required: false, opts: { baseRef: 'feat/base' } }]);
+
+  const scriptPath = fileURLToPath(new URL('./verify-changed.mjs', import.meta.url));
+  assert.notEqual(spawnSync(process.execPath, [scriptPath, '--gpu', '--unknown-flag'], { encoding: 'utf8' }).status, 0);
+  if (process.platform !== 'win32') {
+    const repoRoot = path.resolve(path.dirname(scriptPath), '../..');
+    for (const [target, flag] of [['verify', '--gpu-auto'], ['verify-gpu', '--gpu']]) {
+      const dry = spawnSync('make', ['-n', target, 'VERIFY_BASE=feat/custom'], { cwd: repoRoot, encoding: 'utf8' });
+      assert.equal(dry.status, 0, dry.stderr);
+      assert.match(dry.stdout, new RegExp(`verify-changed\\.mjs ${flag} --base "feat/custom"`));
+    }
+  }
+});
+
+test('runPlan annotates final summary when --gpu-auto skipped or degraded, and stays clean on verified pass', async () => {
+  const { runPlan, runVerifyGpu } = verifyChanged;
+  const scopedPlan = {
+    mode: 'scoped', reason: 'ui', files: [], fmtFiles: [], vetHostPkgs: [], vetCrossOS: false, vetWasm: false,
+    mygoVet: false, i18nCheck: false, gpuVisual: true, lintPkgs: [], lintWorkflows: false, lintShellFiles: [],
+    lintReleaseNotes: false, testRunPkgs: [], testCompileOnlyPkgs: [], nodeTestFiles: [], nodeTestEnv: {},
+  };
+  const captureRunPlan = async (verifyGpu) => {
+    const lines = [];
+    const origLog = console.log;
+    console.log = (...a) => lines.push(a.join(' '));
+    try {
+      const code = await runPlan(scopedPlan, { verifyGpu });
+      return { code, lines };
+    } finally {
+      console.log = origLog;
+    }
+  };
+
+  // Skipped via AMDL_SKIP_GPU_BANDING=1 keeps exit 0 (intentional policy) but marks the final line unstamped.
+  const skipped = await captureRunPlan((req, opts) => runVerifyGpu(req, {
+    ...opts,
+    env: { ...process.env, AMDL_SKIP_GPU_TESTS: '', AMDL_SKIP_GPU_BANDING: '1' },
+    log: () => {},
+    error: () => {},
+  }));
+  assert.equal(skipped.code, 0);
+  assert.match(skipped.lines.at(-1) || '', /verify-changed: passed in .*GPU skipped, unstamped/);
+
+  // Normal verified pass keeps clean final summary without degraded/unstamped tag.
+  const clean = await captureRunPlan(async () => 0);
+  assert.equal(clean.code, 0);
+  assert.match(clean.lines.at(-1) || '', /^verify-changed: passed in \d+\.\d{2}s$/);
+});
+
+test('a self-only receipt without a base cannot stamp an automatic or strict run', async (t) => {
+  const cwd = mkdtempSync(path.join(os.tmpdir(), 'amdl-no-base-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const { runPlan, runVerifyGpu } = verifyChanged;
+  const scopedPlan = {
+    mode: 'scoped', reason: 'ui', files: [], fmtFiles: [], vetHostPkgs: [], vetCrossOS: false, vetWasm: false,
+    mygoVet: false, i18nCheck: false, gpuVisual: true, lintPkgs: [], lintWorkflows: false, lintShellFiles: [],
+    lintReleaseNotes: false, testRunPkgs: [], testCompileOnlyPkgs: [], nodeTestFiles: [], nodeTestEnv: {},
+  };
+  const selfOnlyDoc = {
+    mode: 'self-only', baseLabel: 'none (self-only)', baseSha: null, baseFallback: null,
+    strictMode: false, scenesFilter: 'desktop',
+    counts: { total: 4, pass: 4, new: 0, ignored: 0, changed: 0, fail: 0 },
+    scenes: ['screen', 'action', 'roundtrip', 'settings-auto'].map((kind, i) => ({
+      id: `s-${i}`, group: 'desktop', kind, status: 'PASS', issues: [],
+    })),
+    coverage: { totalStmts: 100, coveredStmts: 80, pct: 80, changedLines: null },
+    diffCovGate: { failed: false, reason: null }, ignoreBypassError: null, manifestIssues: [],
+  };
+  const makeSelfOnlyRunner = () => async (label, _cmd, args) => {
+    if (label === 'gpu-motion') {
+      return {
+        label, code: 0, ms: 5,
+        output: [
+          JSON.stringify({ Action: 'output', Test: 'TestGPUMotion', Output: 'gpu-renderer: Vulkan (NVIDIA GeForce RTX 5080)\n' }),
+          JSON.stringify({ Action: 'pass', Test: 'TestGPUMotion' }),
+        ].join('\n') + '\n',
+      };
+    }
+    if (label === 'gpu-banding') {
+      const outDir = args[args.indexOf('--out') + 1];
+      const ids = Array.from({ length: 8 }, (_, i) => `banding-s${i}`);
+      mkdirSync(outDir, { recursive: true });
+      writeFileSync(path.join(outDir, 'manifest.json'), JSON.stringify({ scenes: ids.map((id) => ({ id })) }));
+      for (const id of ids) {
+        mkdirSync(path.join(outDir, id, 'lint-artifacts'), { recursive: true });
+        writeFileSync(path.join(outDir, id, 'meta.json'), JSON.stringify({ scene_id: id, frames: 1, renderer: 'Vulkan (NVIDIA GeForce RTX 5080)' }));
+        writeFileSync(path.join(outDir, id, 'lint-artifacts', 'report.json'), JSON.stringify({ frameCount: 1, status: 'PASS' }));
+      }
+      return {
+        label, code: 0, ms: 5,
+        output: [
+          ...ids.map((id) => `preview [OK] ${id} | 2560x1600 @2x | 1f @ 60fps | trigger=F0 click=none | Vulkan (NVIDIA GeForce RTX 5080) | 10ms`),
+          ...ids.flatMap((id) => [`=== motion-lint: ${id} ===`, 'motion-lint [PASS] PASS: ok']),
+          'ui-preview [DONE] total=10ms (lint_failures=0)',
+        ].join('\n') + '\n',
+      };
+    }
+    if (label === 'gpu-visual-diff') {
+      const outDir = args[args.indexOf('--out') + 1];
+      mkdirSync(outDir, { recursive: true });
+      writeFileSync(path.join(outDir, 'summary.json'), JSON.stringify(selfOnlyDoc));
+      return {
+        label, code: 0, ms: 5,
+        output: 'gpu-visual-diff (self-only) · Base: none (self-only)\n  Scenes:  total=4 (PASS=4, NEW=0, IGNORED=0, CHANGED=0, FAIL=0)\n',
+      };
+    }
+    throw new Error(`unexpected ${label}`);
+  };
+  const lines = [];
+  const origLog = console.log;
+  console.log = (...a) => lines.push(a.join(' '));
+  let code;
+  try {
+    code = await runPlan(scopedPlan, {
+      verifyGpu: (req, opts) => runVerifyGpu(req, {
+        ...opts,
+        cwd, baseRef: null,
+        cacheDir: null,
+        env: { ...process.env, AMDL_SKIP_GPU_TESTS: '', AMDL_SKIP_GPU_BANDING: '', AMDL_GPU_DIFF_MIN_COV: '' },
+        hasLocalGpuEnv: () => ({ ok: true }),
+        requireDiffReceipt: true,
+        runCmd: makeSelfOnlyRunner(),
+        log: () => {},
+        error: () => {},
+      }),
+    });
+  } finally {
+    console.log = origLog;
+  }
+  assert.equal(code, 0, 'no-base --gpu-auto self-only with real summary.json must exit 0 unstamped');
+  assert.match(lines.at(-1) || '', /verify-changed: passed in .*GPU degraded, unstamped/);
+
+  const strictNoBase = await runVerifyGpu(true, {
+    cwd, baseRef: null,
+    cacheDir: null,
+    env: { ...process.env, AMDL_SKIP_GPU_TESTS: '', AMDL_SKIP_GPU_BANDING: '', AMDL_GPU_DIFF_MIN_COV: '' },
+    hasLocalGpuEnv: () => ({ ok: true }),
+    requireDiffReceipt: true,
+    runCmd: makeSelfOnlyRunner(),
+    log: () => {},
+    error: () => {},
+  });
+  assert.equal(strictNoBase, 1);
+});
+
+test('desktop UI 4-way test shards are pairwise disjoint, catch-all complete, and synced across scripts', () => {
+  assert.equal(DESKTOP_UI_PKG, './apps/desktop/internal/ui');
+  assert.equal(DESKTOP_UI_TEST_SHARDS.length, 4);
+  const runShards = DESKTOP_UI_TEST_SHARDS.slice(0, 3);
+  const skipShard = DESKTOP_UI_TEST_SHARDS[3];
+  for (const s of runShards) assert.equal(s.flag, '-run');
+  assert.equal(skipShard.flag, '-skip');
+
+  const matchShard = (shard, name) => {
+    const re = new RegExp(shard.pattern);
+    return shard.flag === '-run' ? re.test(name) : !re.test(name);
+  };
+
+  const expectedOwner = new Map([
+    // Shard 1: ^Test(GPUDiffSettings|Settings(Narrow|Wheel|Scroll)|Rule|RemoteWrapper)
+    ['TestGPUDiffSettings', 'ui-1'],
+    ['TestGPUDiffSettingsLayout', 'ui-1'],
+    ['TestGPUDiffSettingsThemeAndLocale', 'ui-1'],
+    ['TestSettingsNarrowAndTabletRowLayout', 'ui-1'],
+    ['TestSettingsWheelTailAndNavTraversal', 'ui-1'],
+    ['TestSettingsScrollBurstDuringOpen', 'ui-1'],
+    ['TestRulePromptFollowsAppLanguage', 'ui-1'],
+    ['TestRemoteWrapperDrawerRevealAndLocales', 'ui-1'],
+    // Shard 2: ^TestGPUDiff[^S]
+    ['TestGPUDiffInventory', 'ui-2'],
+    ['TestGPUDiffDesktopScenes', 'ui-2'],
+    ['TestGPUDiff_extra', 'ui-2'],
+    // Shard 3: ^Test(GPUVisual|[A-FH-N])
+    ['TestGPUVisual', 'ui-3'],
+    ['TestGPUVisualHome', 'ui-3'],
+    ['TestAlbum', 'ui-3'],
+    ['TestDownload', 'ui-3'],
+    ['TestHome', 'ui-3'],
+    ['TestNew', 'ui-3'],
+    // Shard 4: catch-all -skip union of Shards 1-3 (keeps GPU-backed TransitionGate & SettingsNav in GPU shard 4)
+    ['TestTransitionGateAlbumOpenMidFlightMatrix', 'ui-4'],
+    ['TestSettingsNavEdgeFadeAndTailCue', 'ui-4'],
+    ['TestGPUDiff', 'ui-4'],
+    ['TestGPUDiffS', 'ui-4'],
+    ['TestGPUDiffSomething', 'ui-4'],
+    ['TestGPUMotion', 'ui-4'],
+    ['TestGrid', 'ui-4'],
+    ['TestOpen', 'ui-4'],
+    ['TestQueue', 'ui-4'],
+    ['TestZebra', 'ui-4'],
+    ['Test_under', 'ui-4'],
+    ['Test', 'ui-4'],
+    ['Example', 'ui-4'],
+    ['ExampleApp', 'ui-4'],
+    ['FuzzSeed', 'ui-4'],
+  ]);
+
+  for (const [name, owner] of expectedOwner.entries()) {
+    const matched = DESKTOP_UI_TEST_SHARDS.filter((s) => matchShard(s, name)).map((s) => s.name);
+    assert.deepEqual(matched, [owner], `expected ${name} to match only ${owner}, got ${matched.join(', ')}`);
+  }
+
+  // Verify test-ui-split.sh and cover-ui.sh stay locked to the exact same 4 patterns.
+  for (const rel of ['./test-ui-split.sh', './cover-ui.sh']) {
+    const src = readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
+    const [s1, s2, s3, s4] = DESKTOP_UI_TEST_SHARDS.map((s) => s.pattern);
+    assert.ok(src.includes(`shard1='${s1}'`), `${rel} missing shard1='${s1}'`);
+    assert.ok(src.includes(`shard2='${s2}'`), `${rel} missing shard2='${s2}'`);
+    assert.ok(src.includes(`shard3='${s3}'`), `${rel} missing shard3='${s3}'`);
+    assert.ok(src.includes(`shard4_skip='${s4}'`), `${rel} missing shard4_skip='${s4}'`);
+  }
+});
+
+test('planGoTestInvocations and runPlan execute 4 UI shards in parallel, replay deterministically, honor TEST_UI_SPLIT=0, and propagate failures', async () => {
+  const { runPlan } = verifyChanged;
+  const pkgs = ['./apps/desktop/internal/golden', './apps/desktop/internal/ui', './tools/repocheck'];
+
+  // Pure planning helper checks.
+  assert.deepEqual(planGoTestInvocations([]), []);
+  const unsplitNoUi = planGoTestInvocations(['./internal/api', './tools/repocheck'], { goBin: 'go', buildFlags: ['-trimpath'], splitUi: true });
+  assert.deepEqual(unsplitNoUi, [{
+    label: 'go test',
+    cmd: 'go',
+    args: ['test', '-trimpath', './internal/api', './tools/repocheck'],
+    capture: false,
+  }]);
+
+  const unsplitOptOut = planGoTestInvocations(pkgs, { goBin: 'go', buildFlags: ['-trimpath'], splitUi: false });
+  assert.deepEqual(unsplitOptOut, [{
+    label: 'go test',
+    cmd: 'go',
+    args: ['test', '-trimpath', ...pkgs],
+    capture: false,
+  }]);
+
+  const uiOnlySharded = planGoTestInvocations([DESKTOP_UI_PKG], { goBin: 'go', buildFlags: ['-trimpath'], splitUi: true });
+  assert.deepEqual(uiOnlySharded.map((i) => i.label), [
+    'go test (ui-1)',
+    'go test (ui-2)',
+    'go test (ui-3)',
+    'go test (ui-4)',
+  ]);
+
+  const sharded = planGoTestInvocations(pkgs, { goBin: 'go', buildFlags: ['-trimpath'], splitUi: true });
+  assert.equal(sharded.length, 5);
+  assert.deepEqual(sharded.map((i) => i.label), [
+    'go test (non-ui)',
+    'go test (ui-1)',
+    'go test (ui-2)',
+    'go test (ui-3)',
+    'go test (ui-4)',
+  ]);
+  assert.deepEqual(sharded[0].args, ['test', '-trimpath', './apps/desktop/internal/golden', './tools/repocheck']);
+  for (let idx = 0; idx < DESKTOP_UI_TEST_SHARDS.length; idx++) {
+    const s = DESKTOP_UI_TEST_SHARDS[idx];
+    assert.deepEqual(sharded[idx + 1].args, ['test', '-trimpath', `${s.flag}=${s.pattern}`, DESKTOP_UI_PKG]);
+    assert.equal(sharded[idx + 1].capture, true);
+  }
+
+  const baseScopedPlan = {
+    mode: 'scoped', reason: 'ui', files: [], fmtFiles: [], vetHostPkgs: [], vetCrossOS: false, vetWasm: false,
+    mygoVet: false, i18nCheck: false, gpuVisual: false, lintPkgs: [], lintWorkflows: false, lintShellFiles: [],
+    lintReleaseNotes: false, testRunPkgs: pkgs, testCompileOnlyPkgs: [], nodeTestFiles: [], nodeTestEnv: {},
+  };
+
+  // 1. Parallel execution + out-of-order completion still replays output in deterministic planned order.
+  const started = [];
+  const resolvers = new Map();
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const outChunks = [];
+  const runPromise = runPlan(baseScopedPlan, {
+    env: { ...process.env, TEST_UI_SPLIT: '1' },
+    writeOut: (s) => outChunks.push(s),
+    writeErr: () => {},
+    runCmd: (label, cmd, args, opts) => {
+      started.push({ label, cmd, args, capture: opts?.capture });
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      return new Promise((resolve) => {
+        resolvers.set(label, (code, output) => {
+          inFlight--;
+          resolve({ label, code, ms: 5, output });
+        });
+      });
+    },
+  });
+
+  // Wait one microtask so all Promise.all children start before resolving any.
+  await Promise.resolve();
+  assert.equal(started.length, 5, 'all 5 go test processes must start in parallel');
+  assert.equal(maxInFlight, 5, 'all 5 go test processes must run concurrently');
+
+  // Complete in reverse order to prove replay order is deterministic (non-ui, ui-1..ui-4).
+  for (const label of ['go test (ui-4)', 'go test (ui-3)', 'go test (ui-2)', 'go test (ui-1)', 'go test (non-ui)']) {
+    resolvers.get(label)(0, `out:${label}`);
+  }
+  assert.equal(await runPromise, 0);
+  assert.deepEqual(outChunks, [
+    'out:go test (non-ui)\n',
+    'out:go test (ui-1)\n',
+    'out:go test (ui-2)\n',
+    'out:go test (ui-3)\n',
+    'out:go test (ui-4)\n',
+  ]);
+
+  // 2. TEST_UI_SPLIT=0 falls back to a single unsplit go test invocation.
+  const optOutCalls = [];
+  const optOutCode = await runPlan(baseScopedPlan, {
+    env: { ...process.env, TEST_UI_SPLIT: '0' },
+    runCmd: async (label, cmd, args, opts) => {
+      optOutCalls.push({ label, cmd, args, capture: opts?.capture });
+      return { label, code: 0, ms: 10, output: '' };
+    },
+  });
+  assert.equal(optOutCode, 0);
+  assert.equal(optOutCalls.length, 1);
+  assert.equal(optOutCalls[0].label, 'go test');
+  assert.deepEqual(optOutCalls[0].args.slice(-pkgs.length), pkgs);
+  assert.equal(optOutCalls[0].capture, undefined);
+
+  // 3. Shard failure propagates non-zero exit code after replaying all outputs and skips later steps.
+  const failOut = [];
+  const failErr = [];
+  let gpuRan = false;
+  const failCode = await runPlan({ ...baseScopedPlan, gpuVisual: true }, {
+    env: { ...process.env, TEST_UI_SPLIT: '1' },
+    writeOut: (s) => failOut.push(s),
+    writeErr: (s) => failErr.push(s),
+    verifyGpu: async () => { gpuRan = true; return 0; },
+    runCmd: async (label) => {
+      if (label === 'go test (ui-2)') return { label, code: 2, ms: 4, output: '--- FAIL: TestGPUDiffInventory\n' };
+      if (label === 'go test (ui-4)') return { label, code: 1, ms: 4, output: '' };
+      return { label, code: 0, ms: 4, output: `ok ${label}\n` };
+    },
+  });
+  assert.equal(failCode, 2);
+  assert.equal(gpuRan, false, 'failed go test shard must abort before verifyGpu');
+  assert.deepEqual(failOut, [
+    'ok go test (non-ui)\n',
+    'ok go test (ui-1)\n',
+    '--- FAIL: TestGPUDiffInventory\n',
+    'ok go test (ui-3)\n',
+  ]);
+  assert.deepEqual(failErr, ['FAIL go test (ui-4) (exit 1)\n']);
 });

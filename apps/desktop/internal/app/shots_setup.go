@@ -11,6 +11,7 @@ import (
 	"amdl/apps/desktop/internal/cliinstall"
 	"amdl/apps/desktop/internal/mode"
 	"amdl/apps/desktop/internal/setup"
+	"amdl/apps/desktop/internal/shareext"
 	"amdl/apps/desktop/internal/store"
 	appui "amdl/apps/desktop/internal/ui"
 	"amdl/apps/desktop/locales"
@@ -59,6 +60,11 @@ func (shotActions) CLIStatus() cliinstall.Status {
 }
 func (shotActions) InstallCLI(bool, func(cliinstall.Status, string)) {}
 func (shotActions) UninstallCLI(func(cliinstall.Status, string))     {}
+func (shotActions) ShareExtensionStatus() shareext.Status {
+	return shareext.Status{State: shareext.StateUnavailable}
+}
+func (shotActions) SetShareExtensionEnabled(bool, func(shareext.Status, string)) {}
+func (shotActions) OpenShareExtensionSettings()                                  {}
 func (shotActions) FontPackStatus() fontpack.Status {
 	return fontpack.Status{State: fontpack.StateUnavailable}
 }
@@ -109,16 +115,23 @@ var setupStages = []setupStage{
 		})
 	}},
 	{name: "00b-welcome-1", settings: standalone, show: mode.Standalone, stage: func(v *appui.App, _ *setup.Setup, _ *ui.Tester) {
-		v.AppVersion = "v2.7.0"
-		v.Settings.LastSeenVersion = "2.6"
-		v.Settings.DismissUpgrade("m4a-tag-padding-notice")
+		v.AppVersion = "v2.8.0"
+		v.Settings.LastSeenVersion = "2.7"
 		v.OpenReleaseWelcome(false, true)
 	}},
 	{name: "00b-welcome-2", settings: standalone, show: mode.Standalone, stage: func(v *appui.App, _ *setup.Setup, tt *ui.Tester) {
-		v.AppVersion = "v2.7.0"
-		v.Settings.LastSeenVersion = "2.6"
-		v.Settings.DismissUpgrade("m4a-tag-padding-notice")
+		v.AppVersion = "v2.8.0"
+		v.Settings.LastSeenVersion = "2.7"
 		v.OpenReleaseWelcome(false, true)
+		tt.Frame()
+		_ = tt.Click(locales.UpgradeStepNext())
+	}},
+	{name: "00b-welcome-3", settings: standalone, show: mode.Standalone, stage: func(v *appui.App, _ *setup.Setup, tt *ui.Tester) {
+		v.AppVersion = "v2.8.0"
+		v.Settings.LastSeenVersion = "2.7"
+		v.OpenReleaseWelcome(false, true)
+		tt.Frame()
+		_ = tt.Click(locales.UpgradeStepNext())
 		tt.Frame()
 		_ = tt.Click(locales.UpgradeStepNext())
 	}},

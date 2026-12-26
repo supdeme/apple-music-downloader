@@ -40,6 +40,12 @@ type FaststartTool struct {
 
 func (t *FaststartTool) ID() string         { return ToolIDFaststartM4A }
 func (t *FaststartTool) MinVersion() string { return "2.5.0" }
+func (t *FaststartTool) EffectiveDownloadsDir() string {
+	if t == nil || t.DownloadsDir == nil {
+		return ""
+	}
+	return t.DownloadsDir()
+}
 func (t *FaststartTool) DefaultOptions() Options {
 	return Options{
 		Scope:           ScopeDB,
@@ -256,6 +262,7 @@ func (t *FaststartTool) Run(ctx context.Context, opts Options, onProgress func(R
 		bytesDone   int64
 		stopOnSpace atomic.Bool
 		fatalErr    error
+		seenRefs    = map[domain.ResourceRef]bool{}
 	)
 
 	emit := func(current string) {
@@ -297,9 +304,13 @@ func (t *FaststartTool) Run(ctx context.Context, opts Options, onProgress func(R
 					FreeSpaceFn:     t.FreeSpaceFn,
 				})
 				if merr == nil && res.Migrated && t.Store != nil && len(item.cand.files) > 0 {
+					// The file was already atomically rewritten on disk; detach
+					// cancellation so concurrent Cancel cannot leave DB file_size
+					// and remaining-work counts out of sync with disk.
+					dbCtx := context.WithoutCancel(ctx)
 					now := time.Now().UTC()
 					for _, file := range item.cand.files {
-						if err := t.Store.UpdateFileSize(ctx, file, res.NewSize, now); err != nil {
+						if err := t.Store.UpdateFileSize(dbCtx, file, res.NewSize, now); err != nil {
 							merr = err
 							break
 						}
@@ -324,11 +335,19 @@ func (t *FaststartTool) Run(ctx context.Context, opts Options, onProgress func(R
 				case res.Migrated:
 					item.migrated = true
 					summary.Migrated++
+					summary.migratedSourceBytes += item.size
 					probe.Actionable--
 					probe.Compliant++
 					probe.EstimatedBytes -= item.size
 					if item.paddingOnly {
 						probe.MetadataPadding--
+					}
+					for _, f := range item.cand.files {
+						ref := domain.ResourceRef{Kind: f.Key.OwnerKind, ID: f.Key.OwnerID}
+						if ref.Kind != "" && ref.ID != "" && !seenRefs[ref] {
+							seenRefs[ref] = true
+							summary.affectedRefs = append(summary.affectedRefs, ref)
+						}
 					}
 					summary.BytesWritten += res.NewSize
 					bytesDone += item.size

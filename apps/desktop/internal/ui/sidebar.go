@@ -339,7 +339,10 @@ func (a *App) serverState() serverStatus {
 	default:
 		st.host, st.word, st.tone = locales.SidebarNotConnected(), locales.SidebarSetUp(), toneBad
 	}
-	issue := activeAccountIssue(a.Store.Server.Accounts)
+	sv := &a.Store.Server
+	issue := activeAccountIssue(sv.Accounts)
+	allDisabled := allLocalAccountsDisabled(sv.Accounts, sv.Wrapper)
+	signedOut := sv.Wrapper != nil && sv.Wrapper.Ready && !sv.Wrapper.LoggedIn
 	switch {
 	case st.tone == toneBad:
 	case a.Act.StartErr() != "":
@@ -350,13 +353,19 @@ func (a *App) serverState() serverStatus {
 		st.word, st.tone = locales.SidebarOffline(), toneBad
 	case a.Store.Conn.Phase == client.Connecting:
 		st.word, st.tone = locales.SidebarConnecting(), toneWait
+	case sv.Health == nil && sv.HealthErr != "":
+		st.word, st.tone = locales.StatusUnreachable(), toneBad
 	case issue == accountIssueLocked:
 		st.word, st.tone = locales.SidebarAccountLocked(), toneWait
 	case issue == accountIssueDeviceLimit:
 		st.word, st.tone = locales.SidebarAccountDeviceLimit(), toneWait
 	case issue == accountIssueNeedsLogin:
 		st.word, st.tone = locales.SidebarAccountNeedsLogin(), toneWait
-	case a.Store.Server.Health != nil && a.Store.Server.Health.Status != "ok":
+	case allDisabled:
+		st.word, st.tone = locales.SidebarAccountDisabled(), toneWait
+	case signedOut:
+		st.word, st.tone = locales.StatusSignedOut(), toneWait
+	case sv.Health != nil && sv.Health.Status != "ok":
 		st.word, st.tone = locales.SidebarCheck(), toneWait
 	}
 	st.fg, st.soft = adaptiveInk.OK, adaptiveInk.OKSoft
@@ -413,7 +422,12 @@ func (a *App) updateSlot() {
 			return uk
 		})
 		ui.Box().Key("update-slot-wrap").Style(
-			style.Padding(0, 0, 8, 0),
+			style.Dynamic(func() style.Attr {
+				if a.sidebarCompact() {
+					return style.Padding(0, 0, 6, 0)
+				}
+				return style.Padding(0, 0, 8, 0)
+			}),
 			a.revealMotion(),
 		).Children(func() {
 			ui.DynamicOn(func() updateKey {
@@ -429,7 +443,7 @@ func (a *App) updateSlot() {
 				if uk.breaking {
 					softBg, badgeBg, iconFg, subFg, ic = adaptiveInk.BadSoft, adaptiveInk.Bad, adaptiveInk.Raise, adaptiveInk.Bad, icWarn
 				}
-				card := ui.ButtonBase().Key("update-prompt").Style(style.Padding(9, 10), style.Gap(10), style.Radius(radiusControl), style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer)).Label(uk.title)
+				card := ui.ButtonBase().Key("update-prompt").Style(a.sidebarCardPadding(), style.Gap(10), style.Radius(radiusControl), style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer)).Label(uk.title)
 				paintSideFill(card, softBg, adaptiveInk.Track)
 				card.OnClick(func() {
 					if uk.demo {
@@ -523,21 +537,32 @@ func (a *App) classicConsoleSlot() {
 // opens Settings at the connection, and shows selected while Settings is
 // up, as the sidebar's way there.
 func (a *App) serverCard() {
-	stateFn := func() serverStatus {
+	stateMemo := ui.NewMemo(func() serverStatus {
 		_ = a.sig.revConn.Get()
 		_ = a.sig.revServer.Get()
 		_ = a.sig.appRuntime.Get()
 		return a.serverState()
-	}
-	card := ui.ButtonBase().Key("server").Style(style.Padding(9, 10), style.Gap(10), style.Radius(radiusControl), style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer)).
-		Label(locales.SidebarConnectionSettings())
+	})
+	stateFn := stateMemo.Get
+	card := ui.ButtonBase().Key("server").Style(a.sidebarCardPadding(), style.Gap(10), style.Radius(radiusControl), style.Align(style.Center), style.Justify(style.Start), style.Cursor(style.CursorPointer)).
+		Label(locales.SidebarConnectionSettings()).
+		Value(func() string {
+			st := stateFn()
+			if st.host == "" {
+				return st.word
+			}
+			return st.host + " · " + st.word
+		})
 	paintSideFill(card, adaptiveInk.Wash, adaptiveInk.Track)
 	card.OnClick(func() {
-		if activeAccountIssue(a.Store.Server.Accounts) != accountIssueNone {
+		sv := &a.Store.Server
+		if activeAccountIssue(sv.Accounts) != accountIssueNone ||
+			allLocalAccountsDisabled(sv.Accounts, sv.Wrapper) ||
+			(sv.Wrapper != nil && sv.Wrapper.Ready && !sv.Wrapper.LoggedIn) {
 			a.GoSettings("account")
 			return
 		}
-		a.GoSettings("")
+		a.GoSettings("connection")
 	})
 	card.OnHover(func(in bool) {
 		if in {
@@ -577,6 +602,24 @@ func hostOf(u string) string {
 		u = u[i+3:]
 	}
 	return strings.TrimSuffix(u, "/")
+}
+
+// sidebarCompact reports when the window is near its 560 DIP minimum height
+// so the footer cards (connection, update, maintenance) trim vertical padding
+// and keep the worst-case 5-nav + mini-player + 4-card stack inside 560 DIP
+// across taller DirectWrite and CJK fonts without altering taller windows.
+func (a *App) sidebarCompact() bool {
+	h := a.winHeight()
+	return h > 0 && h < 600
+}
+
+func (a *App) sidebarCardPadding() style.Attr {
+	return style.Dynamic(func() style.Attr {
+		if a.sidebarCompact() {
+			return style.Padding(5, 10)
+		}
+		return style.Padding(9, 10)
+	})
 }
 
 // nowHeight is the height of the card of the job downloading now, and

@@ -2,13 +2,14 @@ package ui
 
 import (
 	"fmt"
-	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"amdl/apps/desktop/internal/mode"
+	"amdl/apps/desktop/internal/shareext"
 	"amdl/apps/desktop/locales"
 	"amdl/internal/buildinfo"
 	"amdl/internal/client"
@@ -35,9 +36,6 @@ func (a *App) currentUpgradeTitle() string {
 	return locales.SetupUpgradeTitle(upgradeDisplayVersion(a.currentReleaseVersion()))
 }
 
-// This is a one-time release note, not a second backend migration tool.
-const tagPaddingNotice = "m4a-tag-padding-notice"
-
 func (a *App) supportsTagPadding() bool {
 	if a.Settings.Mode != mode.Remote {
 		return true
@@ -57,12 +55,6 @@ func (a *App) alreadyOfferedFaststart() bool {
 		t != nil && (t.Dismissed || t.PaddingOnly() || t.LastRun != nil && t.LastRun.Migrated > 0)
 }
 
-func (a *App) showTagPaddingNotice() bool {
-	return a.supportsTagPadding() && a.alreadyOfferedFaststart() &&
-		!a.Settings.UpgradeDismissed(tagPaddingNotice) &&
-		!slices.Contains(a.su.upgradeStages, upgradeStageFaststart)
-}
-
 // markReleaseWelcomeSeen persists LastSeenVersion (and clears any pending
 // relaunch welcome flag) once the user completes or skips the welcome stage.
 func (a *App) markReleaseWelcomeSeen() {
@@ -72,9 +64,6 @@ func (a *App) markReleaseWelcomeSeen() {
 	ver := a.currentReleaseVersion()
 	next := a.Settings
 	next.MarkReleaseWelcomeSeen(ver)
-	if a.showTagPaddingNotice() || a.supportsTagPadding() && slices.Contains(a.su.upgradeStages, upgradeStageFaststart) {
-		next.DismissUpgrade(tagPaddingNotice)
-	}
 	if next == a.Settings {
 		return
 	}
@@ -98,10 +87,11 @@ func (a *App) OpenWASMConsoleWelcome(first bool) {
 }
 
 // OpenUpgradeToolGuide opens ScreenSetup on a specific backend migration tool
-// (e.g. client.UpgradeToolFaststartM4A or client.UpgradeToolALACToFLAC).
+// (e.g. client.UpgradeToolFaststartM4A, client.UpgradeToolALACToFLAC, or
+// client.UpgradeToolALACRepair).
 func (a *App) OpenUpgradeToolGuide(toolID string, first bool) {
 	stage := upgradePipelineStage(toolID)
-	if stage != upgradeStageFaststart && stage != upgradeStageALACToFLAC {
+	if stage != upgradeStageFaststart && stage != upgradeStageALACToFLAC && stage != upgradeStageALACRepair {
 		stage = upgradeStageFaststart
 	}
 	a.openUpgradeStages(nil, []upgradePipelineStage{stage}, first)
@@ -120,7 +110,7 @@ func (a *App) OpenReleaseUpgrade(includeWelcome bool, legacy *mode.LegacyWrapper
 		stages = append(stages, upgradeStageFaststart)
 	}
 	if includeWelcome {
-		stages = append(stages, upgradeStageWelcome, upgradeStageChanges)
+		stages = append(stages, upgradeStageWelcome, upgradeStageALACInfo, upgradeStageChanges)
 	}
 	a.openUpgradeStages(legacy, stages, first)
 	if includeWelcome {
@@ -152,20 +142,22 @@ func (a *App) openUpgradeStages(legacy *mode.LegacyWrapper, stages []upgradePipe
 		back = ScreenHome
 	}
 	scope := client.UpgradeScopeDB
+	upgradeDir := ""
 	preserveMtime := true
 	coverMode := client.UpgradeCoverModeAllJPEG
 	step := 0
 	hasTools := false
 	for _, st := range stages {
-		if st == upgradeStageFaststart || st == upgradeStageALACToFLAC {
+		if st == upgradeStageFaststart || st == upgradeStageALACToFLAC || st == upgradeStageALACRepair {
 			hasTools = true
 		}
 	}
-	if stages[0] == upgradeStageFaststart || stages[0] == upgradeStageALACToFLAC {
+	if stages[0] == upgradeStageFaststart || stages[0] == upgradeStageALACToFLAC || stages[0] == upgradeStageALACRepair {
 		if tool := a.Store.Upgrades.Tool(string(stages[0])); tool != nil {
 			if tool.Options.Scope == client.UpgradeScopeDir {
 				scope = client.UpgradeScopeDir
 			}
+			upgradeDir = tool.Options.Dir
 			if tool.Options.PreserveModTime != nil {
 				preserveMtime = *tool.Options.PreserveModTime
 			}
@@ -187,12 +179,15 @@ func (a *App) openUpgradeStages(legacy *mode.LegacyWrapper, stages []upgradePipe
 		back:             back,
 		mode:             modeKind,
 		serverAddr:       a.Settings.RemoteURL,
+		rwSeq:            f.rwSeq + 1,
 		upgrade:          legacy,
 		upgradeStages:    stages,
 		upgradeStageIdx:  0,
+		upgradeSession:   f.upgradeSession + 1,
 		upgradeTools:     hasTools,
 		upgradeStep:      step,
 		upgradeScope:     scope,
+		upgradeDir:       upgradeDir,
 		upgradeMtime:     preserveMtime,
 		upgradeCoverMode: coverMode,
 	}
@@ -202,14 +197,14 @@ func (a *App) openUpgradeStages(legacy *mode.LegacyWrapper, stages []upgradePipe
 	f.ensureSignals()
 	f.syncSignals()
 	a.Store.CloseDetail()
-	a.Screen = ScreenSetup
+	a.setScreen(ScreenSetup)
 	a.Sync()
 	if hasTools && !a.Store.Upgrades.Loaded && !a.Store.Upgrades.Loading {
 		a.Store.LoadUpgrades(nil)
 	}
-	// If the user opened an opt-in tool (like alac-to-flac-v1) that has never
-	// been scanned yet and is idle, kick off a fast read-only scan immediately.
-	if stages[0] == upgradeStageALACToFLAC || (stages[0] == upgradeStageFaststart && !first) {
+	// If the user opened an opt-in tool (like alac-to-flac-v1 or alac-remote-repair-v1)
+	// that has never been scanned yet and is idle, kick off a fast read-only scan immediately.
+	if stages[0] == upgradeStageALACToFLAC || stages[0] == upgradeStageALACRepair || (stages[0] == upgradeStageFaststart && !first) {
 		if tool := a.Store.Upgrades.Tool(string(stages[0])); tool != nil && tool.State == client.UpgradeStateIdle && tool.Probe == nil && !a.Store.Upgrades.HasActive() {
 			a.Store.ScanUpgrade(tool.ID, a.currentUpgradeOptionsFor(tool.ID))
 		}
@@ -227,7 +222,7 @@ func (a *App) OpenUpgradeGuide(first bool) {
 }
 
 func isWelcomePipelineStage(stage upgradePipelineStage) bool {
-	return stage == upgradeStageWelcome || stage == upgradeStageChanges
+	return stage == upgradeStageWelcome || stage == upgradeStageALACInfo || stage == upgradeStageChanges
 }
 
 // setupUpgradePipeline renders the unified multi-version upgrade pipeline:
@@ -255,6 +250,8 @@ func (a *App) setupUpgradePipeline() {
 			a.setupToolPipelineStage(client.UpgradeToolFaststartM4A)
 		case upgradeStageALACToFLAC:
 			a.setupToolPipelineStage(client.UpgradeToolALACToFLAC)
+		case upgradeStageALACRepair:
+			a.setupToolPipelineStage(client.UpgradeToolALACRepair)
 		}
 	})
 }
@@ -277,11 +274,11 @@ func (a *App) finishWelcomeToSettings(section string) {
 	a.goSettingsAllowed(section)
 }
 
-func (a *App) welcomeOpenMVSettingsButton(key string) {
-	button(buttonPlain, locales.UpgradeWelcomeOpenMVSettings(), icVideo).Key(key).Style(
+func (a *App) welcomeOpenQualitySettingsButton(key string) {
+	button(buttonPlain, locales.UpgradeWelcomeOpenQualitySettings(), icShield).Key(key).Style(
 		style.Height(26), style.Padding(0, 10), style.NoShrink(true),
 	).OnClick(func() {
-		a.finishWelcomeToSettings("music_video")
+		a.finishWelcomeToSettings("quality")
 	})
 }
 
@@ -289,21 +286,30 @@ func (a *App) setupWelcomePipelineStage() {
 	f := &a.su
 	f.ensureSignals()
 
-	notchOn := ui.NewSignal(a.Settings.NotchPlayer)
+	readShareExt := func() shareext.Status {
+		if a.Act == nil {
+			return shareext.Status{State: shareext.StateUnavailable}
+		}
+		return a.Act.ShareExtensionStatus()
+	}
+	shareExtOn := ui.NewSignal(readShareExt().Enabled())
+	shareExtErr := ui.NewSignal("")
+	var shareExtBusy bool
 	ui.WatchFunc(func() bool {
 		_ = a.sig.revSettingsForm.Get()
 		_ = a.sig.appRuntime.Get()
-		return a.Settings.NotchPlayer
+		return readShareExt().Enabled()
 	}, func(on, _ bool) {
-		notchOn.Set(on)
+		if !shareExtBusy {
+			shareExtOn.Set(on)
+		}
 	}, nil)
 
 	type welcomeKey struct {
-		stage  upgradePipelineStage
-		idx    int
-		step   int
-		notice bool
-		notch  bool
+		stage    upgradePipelineStage
+		idx      int
+		step     int
+		shareExt bool
 	}
 	ui.Box().Style(
 		style.Width(style.Fill),
@@ -318,8 +324,8 @@ func (a *App) setupWelcomePipelineStage() {
 		ui.DynamicOn(func() welcomeKey {
 			_ = a.sig.revSetup.Get()
 			_ = a.sig.revServer.Get()
-			notchAvail := a.Player != nil && a.Player.NotchAvailable
-			return welcomeKey{a.currentUpgradeStage(), f.upgradeStageIdx, f.upgradeStep, a.showTagPaddingNotice(), notchAvail}
+			_ = a.sig.appRuntime.Get()
+			return welcomeKey{a.currentUpgradeStage(), f.upgradeStageIdx, f.upgradeStep, readShareExt().Available()}
 		}, func(key welcomeKey) {
 			kicker := a.upgradeStageKicker()
 			if key.stage == upgradeStageWelcome {
@@ -334,38 +340,49 @@ func (a *App) setupWelcomePipelineStage() {
 				return
 			}
 
+			if key.stage == upgradeStageALACInfo {
+				ui.Column().Key("welcome-alac-info-stage").Style(style.Width(style.Fill), style.Gap(12)).Children(func() {
+					upgradePipelineHeader(false, kicker, locales.UpgradeWelcomeALACPageTitle(), "")
+					upgradeWelcomeALACFlowDiagram()
+					upgradeAiryFactListCompact(welcomeALACPrincipleFacts(), 10, 0)
+					ui.Box().Style(style.Width(style.Fill), style.Height(1), style.Background(adaptiveInk.Line))
+					upgradeAiryFactListCompact(welcomeALACLimitFacts(), 10, 0)
+				})
+				return
+			}
+
 			ui.Column().Key("welcome-changes-stage").Style(style.Width(style.Fill), style.Gap(14)).Children(func() {
 				upgradePipelineHeader(false, kicker, locales.UpgradeWelcomeChangesTitle(), "")
 
-				// 1. Optional 4K/HDR/Atmos Music Video DRM quick link
+				// 1. Optional remote v2 lossless ALAC repair quick link
 				ui.Row().Style(style.Width(style.Fill), style.Gap(16), style.Align(style.Start)).Children(func() {
 					iconWell(34, adaptiveInk.AccentSoft, style.Margin(3, 0, 0, 0)).Children(func() {
-						ui.Icon(icVideo).Style(style.FontSize(16), style.TextColor(adaptiveInk.Accent))
+						ui.Icon(icShield).Style(style.FontSize(16), style.TextColor(adaptiveInk.Accent))
 					})
 					ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(2)).Children(func() {
 						ui.Row().Style(style.Width(style.Fill), style.Gap(12), style.Align(style.Center)).Children(func() {
-							ui.Text(locales.UpgradeWelcomeMVDRMTitle()).Style(
+							ui.Text(locales.UpgradeWelcomeALACRepairTitle()).Style(
 								style.FontSize(14), style.FontWeight(600), style.TextColor(adaptiveInk.Fg),
 								style.Grow(1), style.Shrink(1), style.MinWidth(0),
 							)
-							a.welcomeOpenMVSettingsButton("welcome-open-mv-settings-btn")
+							a.welcomeOpenQualitySettingsButton("welcome-open-quality-settings-btn")
 						})
-						ui.Text(locales.UpgradeWelcomeMVDRMBody()).Style(style.FontSize(13), style.TextColor(adaptiveInk.Muted), style.LineHeight(1.55))
+						ui.Text(locales.UpgradeWelcomeALACRepairBody()).Style(style.FontSize(13), style.TextColor(adaptiveInk.Muted), style.LineHeight(1.55))
 					})
 				})
 
-				// 2. macOS-only Notch mini player quick toggle (hidden on Linux/Windows/Wasm)
-				if key.notch {
+				// 2. macOS-only Share Extension quick toggle (hidden on Linux/Windows/Wasm)
+				if key.shareExt {
 					ui.Box().Style(style.Width(style.Fill), style.Height(1), style.Background(adaptiveInk.Line))
 					ui.Row().Style(style.Width(style.Fill), style.Gap(16), style.Align(style.Start)).Children(func() {
 						iconWellFn(34, func() style.Color {
-							if notchOn.Get() {
+							if shareExtOn.Get() {
 								return adaptiveInk.OKSoft
 							}
 							return adaptiveInk.Wash
 						}, style.Margin(1, 0, 0, 0)).Children(func() {
-							ui.Icon(icNote).Style(style.FontSize(16), style.TextColor(func() style.Color {
-								if notchOn.Get() {
+							ui.Icon(icLink).Style(style.FontSize(16), style.TextColor(func() style.Color {
+								if shareExtOn.Get() {
 									return adaptiveInk.OK
 								}
 								return adaptiveInk.Muted
@@ -373,30 +390,49 @@ func (a *App) setupWelcomePipelineStage() {
 						})
 						ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(2)).Children(func() {
 							ui.Row().Style(style.Width(style.Fill), style.Gap(12), style.Align(style.Center)).Children(func() {
-								ui.Text(locales.UpgradeWelcomeNotchTitle()).Style(
+								ui.Text(locales.SettingsShareExtTitle()).Style(
 									style.FontSize(14), style.FontWeight(600), style.TextColor(adaptiveInk.Fg),
 									style.Grow(1), style.Shrink(1), style.MinWidth(0),
 								)
-								toggle("welcome-notch-player", notchOn, locales.UpgradeWelcomeNotchTitle()).
+								toggle("welcome-share-extension", shareExtOn, locales.SettingsShareExtTitle()).
 									Style(style.NoShrink(true)).
 									OnChange(func() {
-										on := notchOn.Peek()
-										a.changePlayback(func(next *mode.Settings) {
-											next.NotchPlayer = on
-											if on {
-												next.NotchGreeted = true
+										if a.Act == nil || shareExtBusy {
+											shareExtOn.Set(readShareExt().Enabled())
+											return
+										}
+										want := shareExtOn.Peek()
+										shareExtBusy = true
+										shareExtErr.Set("")
+										a.Act.SetShareExtensionEnabled(want, func(next shareext.Status, errMsg string) {
+											shareExtBusy = false
+											if errMsg != "" {
+												shareExtErr.Set(errMsg)
+												shareExtOn.Set(readShareExt().Enabled())
+											} else {
+												shareExtErr.Set("")
+												shareExtOn.Set(next.Enabled())
 											}
+											a.Sync()
 										})
 									})
 							})
-							ui.Text(locales.UpgradeWelcomeNotchBody()).Style(style.FontSize(13), style.TextColor(adaptiveInk.Muted), style.LineHeight(1.55))
+							ui.Text(locales.UpgradeWelcomeShareExtBody()).Style(style.FontSize(13), style.TextColor(adaptiveInk.Muted), style.LineHeight(1.55))
+							ui.Show(func() bool { return shareExtErr.Get() != "" }, func() {
+								ui.Row().Style(style.Padding(2, 0, 0, 0)).Children(func() {
+									ui.Text(func() string { return shareExtErr.Get() }).Style(
+										style.FontSize(11.5), style.TextColor(adaptiveInk.Bad), style.LineHeight(1.4),
+										style.SingleLine(true), style.Ellipsis("…"),
+									)
+								})
+							})
 						})
 					})
 				}
 
 				ui.Box().Style(style.Width(style.Fill), style.Height(1), style.Background(adaptiveInk.Line))
 
-				// 3. Automatic SQLite v17 migration & backup note
+				// 3. Automatic SQLite v21 upgrade & remote backend rate-limit note
 				upgradeAiryFactListCompact([]upgradeAiryFact{
 					{
 						Icon:  icDisk,
@@ -405,22 +441,6 @@ func (a *App) setupWelcomePipelineStage() {
 						Tone:  "ok",
 					},
 				}, 12, 0)
-
-				if key.notice {
-					ui.Box().Style(style.Width(style.Fill), style.Height(1), style.Background(adaptiveInk.Line))
-					sep := " · "
-					if locales.Current() == "ja" {
-						sep = "・"
-					}
-					upgradeAiryFactListCompact([]upgradeAiryFact{
-						{
-							Icon:  icBolt,
-							Title: locales.UpgradeTagTitle() + sep + locales.UpgradeTagOptional(),
-							Body:  locales.UpgradeTagNotice(),
-							Tone:  "accent",
-						},
-					}, 12, 0)
-				}
 			})
 		})
 	})
@@ -437,7 +457,7 @@ func (a *App) setupWelcomePipelineStage() {
 		return footerKey{a.currentUpgradeStage(), f.upgradeStep, f.upgradeStageIdx+1 < len(f.upgradeStages), canBack}
 	}, func(fk footerKey) {
 		switch fk.stage {
-		case upgradeStageWelcome:
+		case upgradeStageWelcome, upgradeStageALACInfo:
 			a.upgradePipelineFooter(
 				fk.canBack, false, func() { a.stepUpgradePipelineBack() },
 				"", false, nil,
@@ -564,13 +584,14 @@ func (a *App) setupLegacyPipelineStage() {
 				return
 			}
 			a.Act.SkipLegacyWrapper()
+			f.upgradeErr = ""
 			if f.upgradeStageIdx+1 < len(f.upgradeStages) {
 				a.advanceUpgradeStage()
 				return
 			}
 			f.upgrade = nil
-			f.upgradeErr = ""
 			f.upgradeStages = nil
+			f.upgradeSession++
 			a.leaveSetup(ScreenHome)
 		}
 		if nk.step == 0 {
@@ -594,8 +615,7 @@ func (a *App) setupLegacyPipelineStage() {
 				if f.upgradeBusy {
 					return
 				}
-				f.upgradeStep = 0
-				a.Sync()
+				a.stepUpgradePipelineBack()
 			},
 			skipLbl, nk.busy, onSkip,
 			label, nk.busy, func() {
@@ -664,6 +684,23 @@ func (a *App) primaryUpgradeTool() *client.UpgradeTool {
 	return a.upgradeTool(client.UpgradeToolFaststartM4A)
 }
 
+// upgradeToolState normalizes tool state for display and CTA gating when
+// loading/polling upgrades fails or completes without the requested tool.
+func (a *App) upgradeToolState(toolID string) (st string, stalled bool) {
+	t := a.upgradeTool(toolID)
+	if a.Store != nil && !a.Store.Upgrades.Loading && !a.Store.Upgrades.Busy && a.Store.Upgrades.Err != "" &&
+		(t == nil || (t.State == client.UpgradeStateScanning && !a.Store.Upgrades.Polling())) {
+		return client.UpgradeStateFailed, true
+	}
+	if t != nil {
+		return t.State, false
+	}
+	if a.Store != nil && a.Store.Upgrades.Loaded && !a.Store.Upgrades.Loading {
+		return client.UpgradeStateIdle, false
+	}
+	return client.UpgradeStateScanning, false
+}
+
 type setupFootItem struct {
 	key     string
 	label   string
@@ -690,8 +727,10 @@ func (a *App) LeaveUpgradeGuide() {
 
 func (a *App) leaveUpgradeGuide() {
 	a.su.upgrade = nil
+	a.su.upgradeErr = ""
 	a.su.upgradeStages = nil
 	a.su.upgradeStageIdx = 0
+	a.su.upgradeSession++
 	a.su.upgradeWelcomeFlow = false
 	a.su.upgradeTools = false
 	a.su.upgradeStep = 0
@@ -710,6 +749,7 @@ func (a *App) setupToolPipelineStage(toolID string) {
 	f := &a.su
 	f.ensureSignals()
 	isFLAC := toolID == client.UpgradeToolALACToFLAC
+	isALACRepair := toolID == client.UpgradeToolALACRepair
 
 	type bodyKey struct {
 		toolID       string
@@ -723,10 +763,7 @@ func (a *App) setupToolPipelineStage(toolID string) {
 	ui.DynamicOn(func() bodyKey {
 		_ = a.sig.revSetup.Get()
 		_ = a.sig.revServer.Get()
-		st := client.UpgradeStateIdle
-		if t := a.upgradeTool(toolID); t != nil {
-			st = t.State
-		}
+		st, stalled := a.upgradeToolState(toolID)
 		phase := "wizard"
 		if st == client.UpgradeStateRunning {
 			phase = client.UpgradeStateRunning
@@ -739,8 +776,8 @@ func (a *App) setupToolPipelineStage(toolID string) {
 			locked:       a.upgradeWizardLocked(),
 			phase:        phase,
 			paddingOnly:  a.upgradeTool(toolID).PaddingOnly(),
-			legacyServer: !isFLAC && !a.supportsTagPadding(),
-			scanning:     f.upgradeStep == 0 && st == client.UpgradeStateScanning,
+			legacyServer: !isFLAC && !isALACRepair && !a.supportsTagPadding(),
+			scanning:     f.upgradeStep == 0 && st == client.UpgradeStateScanning && !stalled,
 		}
 	}, func(bk bodyKey) {
 		kicker := a.upgradeStageKicker()
@@ -748,6 +785,8 @@ func (a *App) setupToolPipelineStage(toolID string) {
 			title, sub := locales.UpgradeGuideRunningTitle(), locales.UpgradeGuideRunningSubtitle()
 			if isFLAC {
 				title, sub = locales.UpgradeFLACRunningTitle(), locales.UpgradeFLACRunningSubtitle()
+			} else if isALACRepair {
+				title, sub = locales.UpgradeALACRepairRunningTitle(), locales.UpgradeALACRepairRunningSubtitle()
 			}
 			ui.Column().Key(toolID+"-running").Style(style.Width(style.Fill), style.Gap(24)).Children(func() {
 				upgradePipelineHeader(false, kicker, title, sub)
@@ -759,6 +798,8 @@ func (a *App) setupToolPipelineStage(toolID string) {
 			title, sub := locales.UpgradeGuideDoneTitle(), locales.UpgradeGuideDoneSubtitle()
 			if isFLAC {
 				title, sub = locales.UpgradeFLACDoneTitle(), locales.UpgradeFLACDoneSubtitle()
+			} else if isALACRepair {
+				title, sub = locales.UpgradeALACRepairDoneTitle(), locales.UpgradeALACRepairDoneSubtitle()
 			}
 			ui.Column().Key(toolID+"-done").Style(style.Width(style.Fill), style.Gap(24)).Children(func() {
 				upgradePipelineHeader(false, kicker, title, sub)
@@ -773,18 +814,21 @@ func (a *App) setupToolPipelineStage(toolID string) {
 				title := a.currentUpgradeTitle()
 				sub := locales.UpgradeGuideSubtitle()
 				if bk.legacyServer {
-					sub = locales.UpgradeFaststartTitle()
+					sub = locales.UpgradeLegacyGuideSubtitle()
 				}
 				if isFLAC {
 					if f.upgradeStageIdx > 0 || !f.upgradeWelcomeFlow {
 						title = locales.UpgradeFLACTitle()
 					}
 					sub = locales.UpgradeFLACSubtitle()
+				} else if isALACRepair {
+					title = locales.SettingsALACRepairTitle()
+					sub = locales.UpgradeALACRepairSubtitle()
 				}
 				if bk.scanning {
 					sub = locales.UpgradeGuideScanningSubtitle()
 				}
-				if !isFLAC && f.upgradeStageIdx > 0 {
+				if !isFLAC && !isALACRepair && f.upgradeStageIdx > 0 {
 					title = locales.UpgradeFaststartTitle()
 				}
 				if bk.paddingOnly && !bk.scanning {
@@ -794,6 +838,8 @@ func (a *App) setupToolPipelineStage(toolID string) {
 				a.setupToolStatusStrip(toolID)
 				if isFLAC {
 					upgradeAiryCompare(alacToFLACCompareRows())
+				} else if isALACRepair {
+					upgradeAiryCompare(alacRepairCompareRows())
 				} else {
 					upgradeAiryCompare(faststartCompareRows(bk.paddingOnly, bk.legacyServer))
 				}
@@ -801,12 +847,14 @@ func (a *App) setupToolPipelineStage(toolID string) {
 		case 1:
 			ui.Column().Key(toolID+"-step-1").Style(style.Width(style.Fill), style.Gap(22)).Children(func() {
 				sub := locales.UpgradeStepEffectsSub()
-				if isFLAC {
+				if isFLAC || isALACRepair {
 					sub = ""
 				}
 				upgradePipelineHeader(false, kicker, locales.UpgradeStepEffectsTitle(), sub)
 				if isFLAC {
 					upgradeAiryFactList(alacToFLACEffectFacts())
+				} else if isALACRepair {
+					upgradeAiryFactList(alacRepairEffectFacts())
 				} else {
 					facts := faststartEffectFacts()
 					if bk.paddingOnly {
@@ -822,6 +870,9 @@ func (a *App) setupToolPipelineStage(toolID string) {
 				if isFLAC {
 					title = locales.UpgradeFLACOptionsTitle()
 					sub = locales.UpgradeFLACOptionsSub()
+				} else if isALACRepair {
+					title = locales.UpgradeFLACOptionsTitle()
+					sub = locales.SettingsALACRepairSub()
 				}
 				upgradePipelineHeader(false, kicker, title, sub)
 				a.setupToolStatusStrip(toolID)
@@ -855,6 +906,7 @@ func (a *App) setupToolPipelineStage(toolID string) {
 		stageIdx     int
 		hasMore      bool
 		state        string
+		loadFailed   bool
 		actionable   int
 		dbPathSync   int
 		hasProbe     bool
@@ -867,7 +919,7 @@ func (a *App) setupToolPipelineStage(toolID string) {
 		_ = a.sig.revSetup.Get()
 		_ = a.sig.revServer.Get()
 		t := a.upgradeTool(toolID)
-		st := client.UpgradeStateScanning
+		st, loadFailed := a.upgradeToolState(toolID)
 		act := 0
 		dbSync := 0
 		hasProbe := false
@@ -876,17 +928,17 @@ func (a *App) setupToolPipelineStage(toolID string) {
 		if wantScope != client.UpgradeScopeDir {
 			wantScope = client.UpgradeScopeDB
 		}
-		if t != nil {
-			st = t.State
-			if t.Probe != nil {
-				hasProbe = true
-				act = t.Probe.Actionable
-				dbSync = t.Probe.DBPathSync
-				probeScope := t.Probe.Scope
-				if probeScope == "" {
-					probeScope = client.UpgradeScopeDB
-				}
-				scopeMatches = probeScope == wantScope
+		if t != nil && t.Probe != nil {
+			hasProbe = true
+			act = t.Probe.Actionable
+			dbSync = t.Probe.DBPathSync
+			probeScope := t.Probe.Scope
+			if probeScope == "" {
+				probeScope = client.UpgradeScopeDB
+			}
+			scopeMatches = probeScope == wantScope
+			if scopeMatches && isALACRepair && wantScope == client.UpgradeScopeDir {
+				scopeMatches = strings.TrimSpace(t.Options.Dir) == strings.TrimSpace(f.upgradeDir)
 			}
 		}
 		canBack := f.upgradeStep > 0 || (f.upgradeStageIdx > 0 && (f.upgradeStages[f.upgradeStageIdx-1] != upgradeStageLegacy || f.upgrade != nil))
@@ -896,16 +948,41 @@ func (a *App) setupToolPipelineStage(toolID string) {
 			stageIdx:     f.upgradeStageIdx,
 			hasMore:      f.upgradeStageIdx+1 < len(f.upgradeStages),
 			state:        st,
+			loadFailed:   loadFailed,
 			actionable:   act,
 			dbPathSync:   dbSync,
 			hasProbe:     hasProbe,
 			scopeMatches: scopeMatches,
 			paddingOnly:  t.PaddingOnly(),
-			busy:         a.Store.Upgrades.Busy,
+			busy:         a.Store.Upgrades.Busy || a.Store.Upgrades.Loading,
 			canBack:      canBack,
 		}
 	}, func(ck ctaKey) {
 		t := a.upgradeTool(toolID)
+		retryLoad := func() {
+			session := a.su.upgradeSession
+			stageIdx := a.su.upgradeStageIdx
+			connGen := a.Store.ConnGen()
+			a.Store.LoadUpgrades(func() {
+				if a.Screen != ScreenSetup ||
+					a.su.upgradeSession != session ||
+					a.su.upgradeStageIdx != stageIdx ||
+					a.currentUpgradeStage() != upgradePipelineStage(toolID) ||
+					a.Store == nil || a.Store.ConnGen() != connGen {
+					return
+				}
+				if tool := a.upgradeTool(toolID); tool != nil && tool.State == client.UpgradeStateIdle && tool.Probe == nil && !a.Store.Upgrades.HasActive() {
+					a.Store.ScanUpgrade(tool.ID, a.currentUpgradeOptionsFor(toolID))
+				}
+			})
+		}
+		scanOrReload := func() {
+			if t != nil {
+				a.Store.ScanUpgrade(t.ID, a.currentUpgradeOptionsFor(toolID))
+				return
+			}
+			retryLoad()
+		}
 
 		if ck.state == client.UpgradeStateRunning {
 			bgLbl := locales.UpgradeMoveBackgroundAction()
@@ -944,7 +1021,11 @@ func (a *App) setupToolPipelineStage(toolID string) {
 			}
 			a.upgradePipelineFooter(
 				false, false, nil,
-				"", false, nil,
+				locales.UpgradeScanAgain(), ck.busy, func() {
+					f.upgradeStep = 0
+					scanOrReload()
+					a.Sync()
+				},
 				doneLbl, false, func() {
 					if t != nil {
 						a.Store.DismissUpgrade(t.ID, true)
@@ -980,7 +1061,10 @@ func (a *App) setupToolPipelineStage(toolID string) {
 				f.upgradeStep = 1
 				a.Sync()
 			}
-			if ck.actionable == 0 && ck.dbPathSync == 0 && ck.state == client.UpgradeStateIdle && ck.hasProbe {
+			// For ALAC repair, keep "Next" active on Step 0 even when the DB scope
+			// currently has 0 damaged records so the user can proceed to Step 3 to
+			// pick a folder to scan!
+			if !isALACRepair && ck.actionable == 0 && ck.dbPathSync == 0 && ck.state == client.UpgradeStateIdle && ck.hasProbe {
 				if ck.hasMore {
 					onNext = func() {
 						if t != nil {
@@ -1026,16 +1110,15 @@ func (a *App) setupToolPipelineStage(toolID string) {
 			disabled := ck.busy
 			var onClick func()
 			switch {
+			case ck.loadFailed:
+				label = locales.ActionRetry()
+				onClick = retryLoad
 			case ck.state == client.UpgradeStateScanning:
 				label = locales.UpgradeScanningBtn()
 				disabled = true
 			case !ck.hasProbe || !ck.scopeMatches:
 				label = locales.UpgradeRescanAction()
-				onClick = func() {
-					if t != nil {
-						a.Store.ScanUpgrade(t.ID, a.currentUpgradeOptionsFor(toolID))
-					}
-				}
+				onClick = scanOrReload
 			default:
 				label = locales.UpgradeStepNext()
 				onClick = func() {
@@ -1048,7 +1131,7 @@ func (a *App) setupToolPipelineStage(toolID string) {
 				true, false, func() { a.stepUpgradePipelineBack() },
 				skipLbl, false, onSkip,
 				label, disabled, onClick,
-				locales.UpgradeScanningBtn(), locales.UpgradeRescanAction(), locales.UpgradeStepNext(),
+				locales.UpgradeScanningBtn(), locales.UpgradeRescanAction(), locales.UpgradeStepNext(), locales.ActionRetry(),
 			)
 			return
 		}
@@ -1059,22 +1142,27 @@ func (a *App) setupToolPipelineStage(toolID string) {
 		disabled := ck.busy
 		var onClick func()
 		switch {
+		case ck.loadFailed:
+			label = locales.ActionRetry()
+			onClick = retryLoad
 		case ck.state == client.UpgradeStateScanning:
 			label = locales.UpgradeScanningBtn()
 			disabled = true
 		case !ck.scopeMatches && (ck.state == client.UpgradeStateIdle || ck.state == client.UpgradeStateFailed || ck.state == client.UpgradeStateCancelled):
 			label = locales.UpgradeRescanAction()
-			onClick = func() {
-				if t != nil {
-					a.Store.ScanUpgrade(t.ID, a.currentUpgradeOptionsFor(toolID))
-				}
-			}
+			onClick = scanOrReload
 		case ck.state == client.UpgradeStateFailed || ck.state == client.UpgradeStateCancelled:
 			if isFLAC {
 				if ck.actionable > 0 {
 					label = locales.UpgradeFLACRetryAction(ck.actionable)
 				} else if ck.dbPathSync > 0 {
 					label = locales.UpgradeFLACSyncOnlyAction(ck.dbPathSync)
+				} else {
+					label = locales.UpgradeRescanAction()
+				}
+			} else if isALACRepair {
+				if ck.actionable > 0 {
+					label = locales.UpgradeALACRepairRetryAction(strconv.Itoa(ck.actionable))
 				} else {
 					label = locales.UpgradeRescanAction()
 				}
@@ -1094,6 +1182,8 @@ func (a *App) setupToolPipelineStage(toolID string) {
 			if ck.actionable > 0 {
 				if isFLAC {
 					label = locales.UpgradeFLACStartAction(ck.actionable)
+				} else if isALACRepair {
+					label = locales.UpgradeALACRepairStartAction(strconv.Itoa(ck.actionable))
 				} else {
 					label = locales.UpgradeStartAction(ck.actionable)
 				}
@@ -1123,19 +1213,17 @@ func (a *App) setupToolPipelineStage(toolID string) {
 				}
 			} else {
 				label = locales.UpgradeRescanAction()
-				onClick = func() {
-					if t != nil {
-						a.Store.ScanUpgrade(t.ID, a.currentUpgradeOptionsFor(toolID))
-					}
-				}
+				onClick = scanOrReload
 			}
 		}
 
 		startRoom := locales.UpgradeStartAction(max(ck.actionable, 999))
-		rooms := []string{locales.UpgradeScanningBtn(), locales.UpgradeRescanAction(), locales.UpgradeEnterAMDLAction()}
+		rooms := []string{locales.UpgradeScanningBtn(), locales.UpgradeRescanAction(), locales.UpgradeEnterAMDLAction(), locales.ActionRetry()}
 		if isFLAC {
 			startRoom = locales.UpgradeFLACStartAction(max(ck.actionable, 999))
 			rooms = append(rooms, locales.UpgradeFLACSyncOnlyAction(max(ck.dbPathSync, 999)))
+		} else if isALACRepair {
+			startRoom = locales.UpgradeALACRepairStartAction(strconv.Itoa(max(ck.actionable, 999)))
 		}
 		rooms = append(rooms, startRoom)
 		a.upgradePipelineFooter(
@@ -1163,6 +1251,9 @@ func (a *App) currentUpgradeOptionsFor(toolID string) client.UpgradeOptions {
 		}
 		opts.CoverMode = cm
 	}
+	if toolID == client.UpgradeToolALACRepair && scope == client.UpgradeScopeDir {
+		opts.Dir = strings.TrimSpace(a.su.upgradeDir)
+	}
 	return opts
 }
 
@@ -1170,6 +1261,7 @@ func (a *App) currentUpgradeOptionsFor(toolID string) client.UpgradeOptions {
 // on the backdrop (no opaque gray box cage).
 func (a *App) setupToolStatusStrip(toolID string) {
 	isFLAC := toolID == client.UpgradeToolALACToFLAC
+	isALACRepair := toolID == client.UpgradeToolALACRepair
 	pctAnim := ui.AnimateTo(func() float32 {
 		_ = a.sig.revServer.Get()
 		return a.toolProgressPct(toolID)
@@ -1183,13 +1275,14 @@ func (a *App) setupToolStatusStrip(toolID string) {
 		ui.Row().Style(style.Width(style.Fill), style.Height(30), style.Gap(12), style.Align(style.Center)).Children(func() {
 			ui.DynamicOn(func() string {
 				_ = a.sig.revServer.Get()
-				if t := a.upgradeTool(toolID); t != nil {
-					if t.State == client.UpgradeStateIdle && t.Probe != nil && t.Probe.Actionable == 0 && t.Probe.DBPathSync == 0 {
-						return client.UpgradeStateDone
-					}
-					return t.State
+				st, stalled := a.upgradeToolState(toolID)
+				if stalled {
+					return client.UpgradeStateFailed
 				}
-				return client.UpgradeStateScanning
+				if t := a.upgradeTool(toolID); t != nil && t.State == client.UpgradeStateIdle && t.Probe != nil && t.Probe.Actionable == 0 && t.Probe.DBPathSync == 0 {
+					return client.UpgradeStateDone
+				}
+				return st
 			}, func(st string) {
 				var bg, fg style.Color
 				var ic *ui.SVG
@@ -1203,6 +1296,8 @@ func (a *App) setupToolStatusStrip(toolID string) {
 				default:
 					if isFLAC {
 						bg, fg, ic = adaptiveInk.AccentSoft, adaptiveInk.Accent, icNote
+					} else if isALACRepair {
+						bg, fg, ic = adaptiveInk.AccentSoft, adaptiveInk.Accent, icShield
 					} else {
 						bg, fg, ic = adaptiveInk.AccentSoft, adaptiveInk.Accent, icBolt
 					}
@@ -1218,7 +1313,7 @@ func (a *App) setupToolStatusStrip(toolID string) {
 
 			ui.Text(func() string {
 				_ = a.sig.revServer.Get()
-				if t := a.upgradeTool(toolID); t != nil && t.State == client.UpgradeStateScanning {
+				if st, _ := a.upgradeToolState(toolID); st == client.UpgradeStateScanning && a.upgradeTool(toolID) != nil {
 					return locales.UpgradeScanningMeta(0, 0)
 				}
 				return a.toolSubText(toolID)
@@ -1244,7 +1339,7 @@ func (a *App) setupToolStatusStrip(toolID string) {
 			ui.DynamicOn(func() string {
 				_ = a.sig.revServer.Get()
 				t := a.upgradeTool(toolID)
-				if t != nil && t.State == client.UpgradeStateScanning {
+				if st, _ := a.upgradeToolState(toolID); t != nil && st == client.UpgradeStateScanning {
 					return "scanning"
 				}
 				if isFLAC && t != nil && t.Probe != nil && t.Probe.OversizedCovers > 0 && t.State != client.UpgradeStateDone {
@@ -1386,6 +1481,7 @@ func (a *App) setupToolLiveProgressBlock(toolID string) {
 func (a *App) setupToolOptionsPanel(toolID string) {
 	f := &a.su
 	isFLAC := toolID == client.UpgradeToolALACToFLAC
+	isALACRepair := toolID == client.UpgradeToolALACRepair
 	ui.Column().Key(toolID+"-options-panel").Style(
 		style.Width(style.Fill),
 		style.Padding(4, 0), style.Gap(18),
@@ -1395,17 +1491,24 @@ func (a *App) setupToolOptionsPanel(toolID string) {
 				ui.Text(locales.UpgradeScopeLabel()).Style(style.FontSize(13.5), style.FontWeight(600))
 				ui.Text(func() string {
 					if f.upgradeScopeSig.Get() == 1 {
+						if isALACRepair {
+							return locales.UpgradeALACRepairScopeDirDesc()
+						}
 						return locales.UpgradeScopeDirDesc()
+					}
+					if isALACRepair {
+						return locales.UpgradeALACRepairScopeDBDesc()
 					}
 					return locales.UpgradeScopeDBDesc()
 				}).Style(style.FontSize(12.5), style.TextColor(adaptiveInk.Muted), style.LineHeight(1.45))
 			})
 			ui.DynamicOn(a.isPhone, func(phone bool) {
 				renderSeg := func() {
-					segmented("upgrade-scope-seg-"+toolID, f.upgradeScopeSig, []string{
-						locales.UpgradeScopeDB(),
-						locales.UpgradeScopeDir(),
-					}, nil)
+					labels := []string{locales.UpgradeScopeDB(), locales.UpgradeScopeDir()}
+					if isALACRepair {
+						labels = []string{locales.SettingsALACRepairScopeDB(), locales.SettingsALACRepairScopeDir()}
+					}
+					segmented("upgrade-scope-seg-"+toolID, f.upgradeScopeSig, labels, nil)
 				}
 				if phone {
 					scrollXStrip("upgrade-scope-scroll-"+toolID, renderSeg).Style(style.Width(style.Fill))
@@ -1432,6 +1535,53 @@ func (a *App) setupToolOptionsPanel(toolID string) {
 					a.Store.ScanUpgrade(t.ID, a.currentUpgradeOptionsFor(toolID))
 				}
 			})
+
+			if isALACRepair {
+				ui.Show(func() bool {
+					return f.upgradeScopeSig.Get() == 1
+				}, func() {
+					ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center), a.settingsReveal()).Children(func() {
+						ui.TextInput(f.upgradeDirSig).Key("upgrade-alac-repair-dir").
+							Placeholder(locales.SettingsALACRepairDirPlaceholder()).
+							Style(
+								style.Grow(1), style.Height(34), style.Padding(0, 10),
+								style.Radius(radiusControl), style.Background(adaptiveInk.Track),
+								style.BorderWidth(1), style.BorderColor(adaptiveInk.Line),
+								style.FontSize(12.5), style.TextColor(adaptiveInk.Fg),
+							).OnChange(func() {
+							f.upgradeDir = f.upgradeDirSig.Peek()
+							a.Sync()
+						})
+						ui.Show(func() bool {
+							return a.sig.appRuntime.Get().Settings.Mode == mode.Standalone
+						}, func() {
+							button(buttonPlain, locales.ActionChooseEllipsis(), nil).Style(style.Height(34), style.NoShrink(true)).OnClick(func() {
+								start := strings.TrimSpace(f.upgradeDirSig.Peek())
+								if start == "" {
+									start = valueText(a.configVal("download.downloads_dir"))
+								}
+								a.Act.ChooseFolder(start, func(dir string) {
+									if dir != "" {
+										f.upgradeDir = dir
+										f.upgradeDirSig.Set(dir)
+										a.Sync()
+										if t := a.upgradeTool(toolID); t != nil {
+											a.Store.ScanUpgrade(t.ID, a.currentUpgradeOptionsFor(toolID))
+										}
+									}
+								})
+							})
+						})
+						button(buttonPlain, locales.SettingsALACRepairScan(), nil).Style(style.Height(34), style.NoShrink(true)).OnClick(func() {
+							f.upgradeDir = f.upgradeDirSig.Peek()
+							a.Sync()
+							if t := a.upgradeTool(toolID); t != nil {
+								a.Store.ScanUpgrade(t.ID, a.currentUpgradeOptionsFor(toolID))
+							}
+						})
+					})
+				})
+			}
 		})
 
 		ui.Box().Style(style.Width(style.Fill), style.Height(1), style.Background(adaptiveInk.Line))
@@ -1498,9 +1648,14 @@ func (a *App) setupToolOptionsPanel(toolID string) {
 
 func (a *App) toolStatText(toolID string) string {
 	isFLAC := toolID == client.UpgradeToolALACToFLAC
+	isALACRepair := toolID == client.UpgradeToolALACRepair
+	st, stalled := a.upgradeToolState(toolID)
+	if stalled {
+		return locales.ActionTestFailed()
+	}
 	t := a.upgradeTool(toolID)
 	if t == nil {
-		if isFLAC {
+		if isFLAC || isALACRepair || st != client.UpgradeStateScanning {
 			return ""
 		}
 		return locales.UpgradeScanningStat()
@@ -1529,6 +1684,9 @@ func (a *App) toolStatText(toolID string) string {
 			}
 			return locales.UpgradeFLACMigratedStat(n)
 		}
+		if isALACRepair {
+			return locales.UpgradeALACRepairRepairedStat(strconv.Itoa(n))
+		}
 		return locales.UpgradeFaststartMigratedStat(n)
 	case client.UpgradeStateFailed:
 		return locales.UpgradeFaststartInterruptedStat()
@@ -1549,6 +1707,9 @@ func (a *App) toolStatText(toolID string) string {
 
 func (a *App) toolStatColor(toolID string) style.Color {
 	isFLAC := toolID == client.UpgradeToolALACToFLAC
+	if _, stalled := a.upgradeToolState(toolID); stalled {
+		return adaptiveInk.Bad
+	}
 	t := a.upgradeTool(toolID)
 	if t == nil {
 		return adaptiveInk.Faint
@@ -1570,10 +1731,27 @@ func (a *App) toolStatColor(toolID string) style.Color {
 
 func (a *App) toolSubText(toolID string) string {
 	isFLAC := toolID == client.UpgradeToolALACToFLAC
+	isALACRepair := toolID == client.UpgradeToolALACRepair
+	st, stalled := a.upgradeToolState(toolID)
 	t := a.upgradeTool(toolID)
+	if stalled || (t == nil && st != client.UpgradeStateScanning) {
+		if isFLAC {
+			return locales.UpgradeFLACNotScannedSub()
+		}
+		if isALACRepair {
+			return locales.UpgradeALACRepairNotScannedSub()
+		}
+		if !a.supportsTagPadding() {
+			return locales.UpgradeLegacyFaststartSub()
+		}
+		return locales.UpgradeGuideSubtitle()
+	}
 	if t == nil {
 		if isFLAC {
 			return locales.UpgradeFLACNotScannedSub()
+		}
+		if isALACRepair {
+			return locales.UpgradeALACRepairNotScannedSub()
 		}
 		return locales.UpgradeScanningMeta(0, 0)
 	}
@@ -1590,6 +1768,9 @@ func (a *App) toolSubText(toolID string) string {
 		if isFLAC {
 			return locales.UpgradeFLACRunningSubtitle()
 		}
+		if isALACRepair {
+			return locales.UpgradeALACRepairRunningSubtitle()
+		}
 		return locales.UpgradeGuideRunningSubtitle()
 	case client.UpgradeStateDone:
 		if t.LastRun != nil {
@@ -1597,6 +1778,9 @@ func (a *App) toolSubText(toolID string) string {
 		}
 		if isFLAC {
 			return locales.UpgradeFLACDoneSubtitle()
+		}
+		if isALACRepair {
+			return locales.UpgradeALACRepairDoneSubtitle()
 		}
 		return locales.UpgradeGuideDoneSubtitle()
 	default:
@@ -1608,21 +1792,30 @@ func (a *App) toolSubText(toolID string) string {
 					}
 					return locales.UpgradeFLACAllCompliantSub(t.Probe.Scanned)
 				}
+				if isALACRepair {
+					return locales.UpgradeALACRepairAllCleanSub(strconv.Itoa(t.Probe.Scanned))
+				}
 				return locales.UpgradeFaststartAllCompliantSub(t.Probe.Scanned)
 			}
 			if isFLAC {
 				return locales.UpgradeFLACSub(formatUpgradeBytes(t.Probe.EstimatedBytes))
 			}
+			if isALACRepair {
+				return locales.SettingsALACRepairFound(strconv.Itoa(t.Probe.Actionable))
+			}
 			if t.PaddingOnly() {
 				return locales.UpgradeTagSub(formatUpgradeBytes(t.Probe.EstimatedBytes))
 			}
 			if !a.supportsTagPadding() {
-				return locales.UpgradeLegacyFaststartSub()
+				return locales.UpgradeLegacyFaststartStatusSub(formatUpgradeBytes(t.Probe.EstimatedBytes))
 			}
 			return locales.UpgradeFaststartSub(formatUpgradeBytes(t.Probe.EstimatedBytes))
 		}
 		if isFLAC {
 			return locales.UpgradeFLACNotScannedSub()
+		}
+		if isALACRepair {
+			return locales.UpgradeALACRepairNotScannedSub()
 		}
 		if !a.supportsTagPadding() {
 			return locales.UpgradeLegacyFaststartSub()

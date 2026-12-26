@@ -1,7 +1,7 @@
 // Helpers for settings drafts, patches, diffs, validation, error mapping and
 // summaries. Pure: no DOM, so node --test covers it.
 
-import { FIELDS, FIELD_KEYS, BY_KEY } from './settings.js';
+import { FIELDS, FIELD_KEYS, BY_KEY, fieldDisabled, matchOption } from './settings.js';
 import { templateInvalidSpecs, templateUnknownVars } from './settings-template.js';
 
 /** A ConfigResponse `config` as a flat {'section.key': value} map of its leaves. */
@@ -141,7 +141,7 @@ export function rangeError(field, v) {
  */
 export function fieldWarning(field, v) {
   if (!field) return '';
-  const listed = Array.isArray(field.options) && field.options.some((o) => o.value === v);
+  const listed = Boolean(matchOption(field, v));
   if (!listed && field.pattern && typeof v === 'string' && !new RegExp(field.pattern).test(v)) return field.patternHint;
   if (field.type === 'template') {
     const invalidSpecs = templateInvalidSpecs(v);
@@ -357,10 +357,53 @@ export function reduceCustomSelect(state, action) {
   }
 }
 
+export const REMOTE_RATE_LIMIT_KEY = 'wrapper.max_requests_per_second';
+
+/** Normalizes a remote backend URL (trim, drop trailing slashes/userinfo, default http://). */
+export function normalizeWrapperAddress(raw) {
+  let s = String(raw || '').trim().replace(/\/+$/, '');
+  if (!s) return '';
+  if (!s.includes('://')) s = `http://${s}`;
+  try {
+    const u = new URL(s);
+    u.username = u.password = '';
+    return u.toString().replace(/\/+$/, '');
+  } catch { return s; }
+}
+
+/** Derives display, disabled, and draft-suppression state for wrapper.max_requests_per_second. */
+export function remoteRateLimitState(base, readValue, remoteStatus, lockedKeys) {
+  const b = base || {};
+  const val = typeof readValue === 'function' ? readValue : (k) => b[k];
+  const raw = remoteStatus?.active && remoteStatus.ready && remoteStatus.limits ? Number(remoteStatus.limits.max_requests_per_second) : 0;
+  const baseAddr = normalizeWrapperAddress(b['wrapper.address']);
+  const draftAddr = normalizeWrapperAddress(val('wrapper.address'));
+  const remoteAddr = normalizeWrapperAddress(remoteStatus?.address);
+  const sameBackend = b['wrapper.enabled'] !== false && val('wrapper.enabled') !== false &&
+    Boolean(baseAddr && draftAddr === baseAddr) && (!remoteAddr || draftAddr === remoteAddr);
+  const serverManagedRPS = raw > 0 && Number.isFinite(raw) && sameBackend ? raw : 0;
+  const disabled = serverManagedRPS > 0 || fieldDisabled(REMOTE_RATE_LIMIT_KEY, val) || Boolean(lockedKeys?.[REMOTE_RATE_LIMIT_KEY]);
+  return {
+    serverManagedRPS,
+    disabled,
+    suppressed: disabled,
+    value: serverManagedRPS > 0 ? serverManagedRPS : disabled ? b[REMOTE_RATE_LIMIT_KEY] : val(REMOTE_RATE_LIMIT_KEY),
+    help: serverManagedRPS > 0 ? 'Limited by the remote backend.' : '',
+  };
+}
+
+/** Drops a suppressed wrapper.max_requests_per_second entry so it cannot resurrect later. */
+export function clearSuppressedRateLimit(draft, suppressed) {
+  if (!draft || !suppressed || !Object.hasOwn(draft, REMOTE_RATE_LIMIT_KEY)) return draft || {};
+  return Object.fromEntries(Object.entries(draft).filter(([k]) => k !== REMOTE_RATE_LIMIT_KEY));
+}
+
 /** Derives whether a custom select shows its text input and the text inside it. */
 export function viewCustomSelect(state, field, value) {
-  const known = field.options.some((o) => o.value === value);
+  const matched = matchOption(field, value);
+  const known = Boolean(matched);
   const typing = Boolean(field.custom && (state.custom || (!known && value !== undefined)));
+  const selectValue = matched ? matched.value : value;
   const displayValue =
     state.draftText !== null
       ? state.draftText
@@ -369,5 +412,5 @@ export function viewCustomSelect(state, field, value) {
         : field.formatCustom
           ? field.formatCustom(value)
           : String(value);
-  return { known, typing, displayValue };
+  return { known, typing, displayValue, selectValue };
 }

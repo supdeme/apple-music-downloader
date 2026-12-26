@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 
+	"amdl/internal/alacrepair"
 	"amdl/internal/applemusic"
 	"amdl/internal/config"
 	"amdl/internal/domain"
@@ -273,6 +274,9 @@ type stagedFile struct {
 	// alacBroken holds the formatted AlacBroken / ALACBROKEN diagnostic tag
 	// when upstream Apple Music ALAC damage was detected on this track.
 	alacBroken string
+	// alacRepaired holds the formatted AlacRepaired / ALACREPAIRED tag when
+	// remote lossless repair succeeded and alac_repair_remote_mark == "repaired".
+	alacRepaired string
 	// tagCodec, tagQuality, and alacDamage carry runtime audio metadata into
 	// tags-stage processing rules without interfering with staged.codec checks.
 	tagCodec   string
@@ -381,7 +385,7 @@ func (m realMedia) fetch(ctx context.Context, req fetchRequest, progress transfe
 		}
 	}
 	client, finish := m.d.beginMediaTransfer(req.uri)
-	path, live, res, err := downloadToCheckpointWithStats(ctx, client, req.uri, m.cfg().Download.TempDir, req.owner, req.outPath, mediaStallTimeout, segCfg, progress, onStreamReady)
+	path, live, res, err := downloadToCheckpointWithStats(m.d.mediaURLContext(ctx), client, req.uri, m.cfg().Download.TempDir, req.owner, req.outPath, mediaStallTimeout, segCfg, progress, onStreamReady)
 	if finish != nil {
 		if ctx.Err() != nil {
 			finish(res, context.Canceled)
@@ -406,7 +410,9 @@ func (realMedia) outputInfo(outPath string) adoptedAudioInfo {
 }
 
 func (m realMedia) wantProgressiveFLAC(codec string) bool {
-	return codec == "alac" && m.cfg().Download.LosslessFormat == config.LosslessFormatFLAC
+	return codec == "alac" &&
+		m.cfg().Download.LosslessFormat == config.LosslessFormatFLAC &&
+		!m.cfg().Download.ALACRepairRemoteActive()
 }
 
 func (m realMedia) stage(em encryptedMedia) (stagedFile, func(), error) {
@@ -462,8 +468,13 @@ func (m realMedia) decrypt(ctx context.Context, req decryptRequest, hooks decryp
 	keyOf := m.enhancedKeySource(ctx, req.songID, req.keys)
 	verifyInline := m.cfg().Download.CheckIntegrity
 	repairMode := m.cfg().Download.ALACEscapeRepair
-	skipALACRepair := verifyInline && repairMode == config.ALACEscapeRepairNone
-	concealALACEscape := verifyInline && repairMode == config.ALACEscapeRepairConceal
+	remoteALAC := m.cfg().Download.ALACRepairRemoteActive()
+	// When remote exact ALAC repair is active and local fallback is conceal,
+	// defer local concealment (leaving terminators raw) until remote repair is
+	// attempted in finalizeTrackOutput so ConcealALACEscapePacket still runs
+	// cleanly if remote repair does not match.
+	skipALACRepair := verifyInline && (repairMode == config.ALACEscapeRepairNone || (remoteALAC && repairMode == config.ALACEscapeRepairConceal))
+	concealALACEscape := verifyInline && repairMode == config.ALACEscapeRepairConceal && !remoteALAC
 	var hint *headReserveHint
 	if req.reserve.durationMS > 0 || req.reserve.hasLyrics || len(req.reserve.coverURLs) > 0 {
 		dlCfg := m.cfg().Download
@@ -697,9 +708,151 @@ func (m realMedia) repairALAC(_ context.Context, staged stagedFile, damaged func
 	return nil
 }
 
-func (m realMedia) mkdirAll(dir string) error { return os.MkdirAll(dir, 0o755) }
+var errALACRemoteNoMatch = errors.New("remote ALAC repair returned no verified match")
 
-func (m realMedia) writeFile(path string, data []byte) error { return writeFileAtomic(path, data) }
+// repairALACRemote attempts bit-exact lossless repair of damaged ALAC escape
+// frames against the user-configured remote v2 service. On any miss, mismatch,
+// verification failure, or network error it falls back gracefully to the local
+// alac_escape_repair strategy (running deferred VAR concealment if configured).
+func (m realMedia) repairALACRemote(ctx context.Context, staged stagedFile, song applemusic.Song, dmg *domain.ALACDamage) (outcome alacrepair.RepairOutcome, fallbackConcealed bool, err error) {
+	dl := m.cfg().Download
+	if !dl.ALACRepairRemoteActive() {
+		return alacrepair.RepairOutcome{}, false, nil
+	}
+	client := m.d.alacRepairClient
+	if client == nil {
+		client, err = alacrepair.NewClient(alacrepair.Config{
+			Endpoint: dl.ALACRepairRemoteURL,
+			Token:    dl.ALACRepairRemoteToken,
+			Timeout:  dl.ALACRepairRemoteTimeout(),
+		})
+		if err != nil {
+			concealed, fatalErr := m.applyDeferredLocalConceal(ctx, staged, dl, dmg)
+			if fatalErr != nil {
+				return alacrepair.RepairOutcome{}, false, fmt.Errorf("remote repair init failed (%w) and deferred local repair failed: %v", err, fatalErr)
+			}
+			return alacrepair.RepairOutcome{}, concealed, err
+		}
+	}
+
+	var damagedPkts []int
+	if dmg != nil {
+		// ALACDamage.FrameIndices is 1-based; ALACDamageProbeOptions.DamagedPackets is 0-based.
+		for _, idx1 := range dmg.FrameIndices {
+			if idx1 > 0 {
+				damagedPkts = append(damagedPkts, idx1-1)
+			}
+		}
+	}
+	meta := alacrepair.TrackMetadata{
+		ISRC:        song.ISRC,
+		UPC:         song.UPC,
+		Title:       song.Name,
+		Artist:      song.ArtistName,
+		Album:       song.AlbumName,
+		AlbumArtist: song.AlbumArtist,
+		TrackNumber: song.TrackNumber,
+		DiscNumber:  song.DiscNumber,
+	}
+	outcome, repairErr := client.RepairFile(
+		ctx,
+		staged.path,
+		meta,
+		ammp4.ALACDamageProbeOptions{DamagedPackets: damagedPkts},
+		ammp4.ALACExactRepairOptions{ClearAlacBroken: false, PreserveModTime: false},
+	)
+	if repairErr == nil && outcome.Status == "matched" {
+		if dmg != nil && dmg.DamagedEscapeFrames > 0 && outcome.RepairedFrames < dmg.DamagedEscapeFrames {
+			repairErr = fmt.Errorf("partial remote repair (%d/%d frames)", outcome.RepairedFrames, dmg.DamagedEscapeFrames)
+		} else {
+			if dl.ALACEscapeRepair == config.ALACEscapeRepairConceal {
+				if normErr := m.normalizeRemainingALACTerminators(ctx, staged); normErr != nil {
+					return outcome, false, normErr
+				}
+			}
+			return outcome, false, nil
+		}
+	}
+	if repairErr == nil && outcome.Status != "matched" {
+		repairErr = fmt.Errorf("%w: status=%s reason=%s", errALACRemoteNoMatch, outcome.Status, outcome.Reason)
+	}
+	concealed, fatalErr := m.applyDeferredLocalConceal(ctx, staged, dl, dmg)
+	if fatalErr != nil {
+		return outcome, false, fmt.Errorf("remote repair failed (%w) and deferred local repair failed: %v", repairErr, fatalErr)
+	}
+	return outcome, concealed, repairErr
+}
+
+// normalizeRemainingALACTerminators atomically patches any remaining non-escape
+// ALAC terminators when inline decrypt ran with ALACRepairNone under
+// remote+conceal.
+func (m realMedia) normalizeRemainingALACTerminators(ctx context.Context, staged stagedFile) error {
+	raw, err := os.ReadFile(staged.path)
+	if err != nil {
+		return err
+	}
+	repaired, dmg, err := repairALAC(raw, false)
+	if err != nil {
+		return err
+	}
+	if !dmg.HasDamage() {
+		return nil
+	}
+	if err := writeFileAtomic(staged.path, repaired); err != nil {
+		return err
+	}
+	if err := ammp4.VerifyMP4FileLayout(ctx, staged.path); err != nil {
+		return fmt.Errorf("post-normalize verify: %w", err)
+	}
+	return nil
+}
+
+// applyDeferredLocalConceal runs the deferred local ALAC repair (conceal +
+// terminator normalization) atomically with post-write verification, returning
+// (concealed, fatalErr).
+func (m realMedia) applyDeferredLocalConceal(ctx context.Context, staged stagedFile, dl config.DownloadConfig, targetDmg *domain.ALACDamage) (bool, error) {
+	if dl.ALACEscapeRepair != config.ALACEscapeRepairConceal {
+		return false, nil
+	}
+	raw, err := os.ReadFile(staged.path)
+	if err != nil {
+		return false, err
+	}
+	repaired, dmg, err := repairALAC(raw, true)
+	if err != nil {
+		return false, err
+	}
+	if !dmg.HasDamage() {
+		return false, nil
+	}
+	if err := writeFileAtomic(staged.path, repaired); err != nil {
+		return false, err
+	}
+	if err := ammp4.VerifyMP4FileLayout(ctx, staged.path); err != nil {
+		return false, fmt.Errorf("post-conceal verify: %w", err)
+	}
+	if targetDmg != nil {
+		if dmg.Concealed {
+			targetDmg.Concealed = true
+		}
+		if dmg.PatchedPackets > targetDmg.PatchedPackets {
+			targetDmg.PatchedPackets = dmg.PatchedPackets
+		}
+	}
+	return dmg.Concealed, nil
+}
+
+func (m realMedia) mkdirAll(dir string) error { return wrapLocalStorageError(os.MkdirAll(dir, 0o755)) }
+
+type outputDirChecker interface {
+	checkOutputDir(dir string) error
+}
+
+func (m realMedia) checkOutputDir(dir string) error { return checkOutputDir(dir) }
+
+func (m realMedia) writeFile(path string, data []byte) error {
+	return wrapLocalStorageError(writeFileAtomic(path, data))
+}
 
 func (m realMedia) downloadMotionCover(ctx context.Context, masterURL, path, quality string) error {
 	return m.d.downloadMotionCoverFile(ctx, masterURL, path, quality)
@@ -714,6 +867,7 @@ func (m realMedia) tag(ctx context.Context, staged stagedFile, song applemusic.S
 		codec:           firstNonEmpty(staged.tagCodec, staged.codec),
 		quality:         firstNonEmpty(staged.tagQuality, staged.quality),
 		alacBroken:      staged.alacBroken,
+		alacRepaired:    staged.alacRepaired,
 		alacDamage:      staged.alacDamage,
 		bitDepth:        staged.bitDepth,
 		sampleRate:      staged.sampleRate,
@@ -730,6 +884,7 @@ func (m realMedia) tagFLAC(ctx context.Context, staged stagedFile, song applemus
 		codec:           firstNonEmpty(staged.tagCodec, "flac"),
 		quality:         firstNonEmpty(staged.tagQuality, staged.quality),
 		alacBroken:      staged.alacBroken,
+		alacRepaired:    staged.alacRepaired,
 		alacDamage:      staged.alacDamage,
 		bitDepth:        staged.bitDepth,
 		sampleRate:      staged.sampleRate,
@@ -762,6 +917,7 @@ func (m realMedia) transcodeToFLAC(ctx context.Context, staged stagedFile, song 
 		codec:           firstNonEmpty(staged.tagCodec, "flac"),
 		quality:         firstNonEmpty(staged.tagQuality, staged.quality),
 		alacBroken:      staged.alacBroken,
+		alacRepaired:    staged.alacRepaired,
 		alacDamage:      staged.alacDamage,
 		bitDepth:        staged.bitDepth,
 		sampleRate:      staged.sampleRate,
@@ -791,6 +947,8 @@ func (m realMedia) transcodeToFLAC(ctx context.Context, staged stagedFile, song 
 	return outStaged, res, cleanup, nil
 }
 
+// rewriteLyrics assumes the caller (trackRun.refreshLyrics) already holds
+// processOutputLocks for path, matching removeStagedFileParts's invariant.
 func (m realMedia) rewriteLyrics(ctx context.Context, path, lyrics string) error {
 	// Sweep any crash-leftover "<track>.<digits>.part" for path itself while
 	// leaving staged lyrics sidecars untouched.
@@ -800,7 +958,7 @@ func (m realMedia) rewriteLyrics(ctx context.Context, path, lyrics string) error
 		if m.d != nil {
 			commitLimit = m.d.commitLimit
 		}
-		return rewriteFLACLyrics(ctx, path, lyrics, commitLimit)
+		return rewriteFLACLyricsLocked(ctx, path, lyrics, commitLimit)
 	}
 	if existing, ok := readMP4Lyrics(path); ok && existing == lyrics {
 		return nil
@@ -812,7 +970,7 @@ func (m realMedia) rewriteLyrics(ctx context.Context, path, lyrics string) error
 	if m.d != nil {
 		commitLimit = m.d.commitLimit
 	}
-	return writeMP4LyricsWithLimit(ctx, path, lyrics, commitLimit)
+	return writeMP4LyricsWithLimitLocked(ctx, path, lyrics, commitLimit)
 }
 
 func (m realMedia) measureLoudness(ctx context.Context, staged stagedFile, codec string, durationMS int) (*trackLoudness, error) {
@@ -867,6 +1025,11 @@ func (m realMedia) patchReplayGainFast(ctx context.Context, path string, rg repl
 	if !rg.hasAny() {
 		return nil
 	}
+	unlock, err := processOutputLocks.acquireContext(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if !skipPartSweep {
 		removeStagedFileParts(path)
 	}
@@ -875,9 +1038,9 @@ func (m realMedia) patchReplayGainFast(ctx context.Context, path string, rg repl
 		commitLimit = m.d.commitLimit
 	}
 	if isFLACFilePath(path) || isFLACMagic(path) {
-		return patchFLACReplayGain(ctx, path, rg, commitLimit)
+		return patchFLACReplayGainLocked(ctx, path, rg, commitLimit)
 	}
-	return writeMP4ReplayGainDirect(ctx, path, rg, commitLimit, knownFaststart)
+	return writeMP4ReplayGainDirectLocked(ctx, path, rg, commitLimit, knownFaststart)
 }
 
 func (m realMedia) commit(ctx context.Context, staged stagedFile, outPath string) (int64, error) {

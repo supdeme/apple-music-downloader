@@ -47,11 +47,13 @@ type searchSlideState struct {
 	pendingRegion    string
 	pendingRegionRes *client.SearchResult
 	pendingRegionTrm string
+	gridList         *ui.ListElement[searchGridRow, string]
 }
 
 func (s *searchSlideState) clearKeepingSignal() {
 	gen := s.gen
-	*s = searchSlideState{gen: gen}
+	gridList := s.gridList
+	*s = searchSlideState{gen: gen, gridList: gridList}
 }
 
 type searchCurKey int
@@ -140,13 +142,15 @@ type artistSlideState struct {
 	pendingDir     int
 	switchSent     time.Time
 	slide          switchSlide
+	gridList       *ui.ListElement[searchGridRow, string]
 }
 
 func (s *artistSlideState) clearKeepingSignal() {
 	s.slide.reset()
 	slide := s.slide
 	gen := s.gen
-	*s = artistSlideState{gen: gen, slide: slide}
+	gridList := s.gridList
+	*s = artistSlideState{gen: gen, slide: slide, gridList: gridList}
 }
 
 type artistCurKey struct {
@@ -431,13 +435,17 @@ func (a *App) resultsBody(width func() float32) {
 		ui.DynamicOn(mode, func(m resultsMode) {
 			switch m {
 			case resultsFailed:
-				ui.DynamicOn(func() string {
+				type failKey struct {
+					kind store.ErrorKind
+					why  string
+				}
+				ui.DynamicOn(func() failKey {
 					_ = a.sig.revSearch.Get()
 					_ = a.sig.revArtist.Get()
 					_ = a.sig.revSearchUI.Get()
-					return q.Err
-				}, func(why string) {
-					searchFailed(why, func() {
+					return failKey{kind: q.ErrKind, why: q.Err}
+				}, func(fk failKey) {
+					a.searchFailedKind(fk.kind, fk.why, func() {
 						s.RetrySearch()
 						a.Sync()
 					})
@@ -1130,6 +1138,29 @@ func (a *App) groupMore(g string, width func() float32) {
 	q := &s.Search
 	st := a.scrollState("home-body")
 
+	type groupLaidKey struct {
+		term, region, focus string
+		n, next             int
+	}
+	laidKey := func() (groupLaidKey, bool) {
+		if q.Status != store.SearchReady || q.Stale || q.Result == nil || q.Focus != g || q.Artist.ID != "" || a.artistFly.moving {
+			return groupLaidKey{}, false
+		}
+		hg := store.HitGroup(q.Result, g)
+		if hg == nil {
+			return groupLaidKey{}, false
+		}
+		return groupLaidKey{term: q.Term, region: s.SearchRegion(), focus: q.Focus, n: len(hg.Items), next: hg.NextOffset}, true
+	}
+	// Gate lookahead on a presented frame matching this group and item count so
+	// tab switches and newly appended pages never read a stale pre-layout MaxY.
+	laid := ui.NewSignal(groupLaidKey{n: -1})
+	ui.AfterFrame(func() {
+		if cur, ok := laidKey(); ok && laid.Peek() != cur {
+			laid.Set(cur)
+		}
+	})
+
 	// Automatically load the next page as the user approaches the bottom of
 	// the loaded results (accounting for the trailing skeleton block height).
 	ui.Effect(func() {
@@ -1138,12 +1169,14 @@ func (a *App) groupMore(g string, width func() float32) {
 		_ = a.sig.revSearchUI.Get()
 		_ = a.sig.fly.Get()
 		y, maxY := st.Y(), st.MaxY()
-		if q.More[g] == store.PageIdle && !q.Stale && q.Artist.ID == "" && !a.artistFly.moving {
-			if maxY-y < loadAhead+skeletonMoreHeight(g, ui.Untrack(width)) {
-				s.MoreSearch(g)
-				if q.More[g] == store.PageLoading {
-					c.After(0, a.Sync)
-				}
+		cur, ok := laidKey()
+		if !ok || cur.next == 0 || q.More[g] != store.PageIdle || laid.Get() != cur {
+			return
+		}
+		if maxY-y < loadAhead+skeletonMoreHeight(g, ui.Untrack(width)) {
+			s.MoreSearch(g)
+			if q.More[g] == store.PageLoading {
+				c.After(0, a.Sync)
 			}
 		}
 	})
@@ -1447,6 +1480,11 @@ func (a *App) artistView(width func() float32) {
 		}
 		opts := artistShelfOptions(ar)
 		curInclude := activeArtistInclude(ar, opts)
+		if !ar.Switching && a.artistSlide.shownArtistID == ar.ID && a.artistSlide.shownInclude != "" && a.artistSlide.shownInclude != curInclude {
+			if st := a.scrolls["home-artist"]; st != nil {
+				st.ScrollTo(0, 0)
+			}
+		}
 		if dir := a.artistSlide.pendingDir; dir != 0 {
 			switch {
 			case a.artistSlide.pendingArtist != ar.ID:
@@ -1479,6 +1517,21 @@ func (a *App) artistView(width func() float32) {
 			_ = a.sig.revSearch.Get()
 			_ = a.sig.revArtist.Get()
 			_ = a.sig.revSearchUI.Get()
+			switch a.artistReturn {
+			case ScreenQueue:
+				return artistBackCopy{locales.NavQueue(), locales.NavQueue()}
+			case ScreenLibrary:
+				return artistBackCopy{locales.NavLibrary(), locales.NavLibrary()}
+			case ScreenRecognize:
+				return artistBackCopy{locales.NavRecognize(), locales.NavRecognize()}
+			case ScreenSettings:
+				return artistBackCopy{locales.NavSettings(), locales.NavSettings()}
+			case ScreenAlbum:
+				if name := albumOf(&s.Search.Album).title; name != "" {
+					return artistBackCopy{clip(name, 28), name}
+				}
+				return artistBackCopy{locales.NavQueue(), locales.NavQueue()}
+			}
 			if s.Search.Term == "" {
 				if len(s.Omni.Links) > 0 {
 					return artistBackCopy{locales.NavLinks(), locales.SearchBackToLinks()}
@@ -1661,13 +1714,18 @@ func (a *App) artistView(width func() float32) {
 	ui.DynamicOn(contentMode, func(cm artistContentMode) {
 		switch cm {
 		case artistContentFailed:
-			ui.DynamicOn(func() string {
+			type artistFailKey struct {
+				kind store.ErrorKind
+				why  string
+			}
+			ui.DynamicOn(func() artistFailKey {
 				_ = a.sig.revSearch.Get()
 				_ = a.sig.revArtist.Get()
 				_ = a.sig.revSearchUI.Get()
-				return currentArtist().Err
-			}, func(why string) {
-				searchFailed(why, func() {
+				ar := currentArtist()
+				return artistFailKey{kind: ar.ErrKind, why: ar.Err}
+			}, func(fk artistFailKey) {
+				a.searchFailedKind(fk.kind, fk.why, func() {
 					s.RetryArtist()
 					a.Sync()
 				})
@@ -1834,7 +1892,7 @@ func (a *App) artistShelfPills(currentArtist func() *store.ArtistPages) {
 			if opts[idx].id == cur {
 				return
 			}
-			a.searchSel = ""
+			a.searchSel, a.searchKeyed = "", false
 			if dir := switchDir(prev, idx); a.PageMotion && !c.Preferences().ReduceMotion && dir != 0 && a.artistSlide.shownArtistID == s.Search.Artist.ID {
 				a.artistSlide.pendingArtist = a.artistSlide.shownArtistID
 				a.artistSlide.pendingInclude = a.artistSlide.shownInclude
@@ -1844,10 +1902,17 @@ func (a *App) artistShelfPills(currentArtist func() *store.ArtistPages) {
 				a.artistSlide.slide.reset()
 			}
 			a.artistSlide.switchSent = c.Now()
+			if st := a.scrolls["home-artist"]; st != nil {
+				st.ScrollTo(0, 0)
+			}
 			s.SelectArtistInclude(opts[idx].id)
 			a.Sync()
 		})
-		segmented("artist-shelf", selIdx, labels, nil)
+		track, _ := segmented("artist-shelf", selIdx, labels, nil)
+		track.FocusGroup(ui.Horizontal)
+		track.OnShortcut(0, ui.KeyUp, a.requestFieldFocus)
+		track.OnShortcut(0, ui.KeyDown, func() { a.enterResults(false) })
+		track.OnShortcut(0, ui.KeyEnter, func() { a.enterResults(false) })
 	})
 }
 
@@ -1929,9 +1994,26 @@ func (a *App) enterArtistBack() {
 	a.Sync()
 }
 
+// searchHitsStale reports whether shown hits belong to a superseded query kept
+// on screen only while a newer read is pending.
+func (a *App) searchHitsStale() bool {
+	q := &a.Store.Search
+	if q.Artist.ID != "" {
+		return q.Artist.Status == store.SearchLoading
+	}
+	if q.Stale || q.Status == store.SearchLoading {
+		return true
+	}
+	term, long := a.searchText()
+	return term != "" && !long && q.Term != "" && q.Term != term
+}
+
 // enterResults focuses the results grid and picks either the remembered hit
 // (when keepChosen is true and it is still shown) or the first shown hit.
 func (a *App) enterResults(keepChosen bool) bool {
+	if a.searchHitsStale() {
+		return false
+	}
 	hits := a.Store.Search.ShownHits()
 	if len(hits) == 0 {
 		return false
@@ -1955,6 +2037,9 @@ func (a *App) downFromField() bool {
 		}
 		a.enterArtistBack()
 		return true
+	}
+	if a.searchHitsStale() {
+		return false
 	}
 	if a.enterResults(true) {
 		return true
@@ -2044,6 +2129,9 @@ func (a *App) selectHit(h client.SearchHit) {
 
 // moveHitX steps horizontally through shown results in reading order.
 func (a *App) moveHitX(dx int) {
+	if a.searchHitsStale() {
+		return
+	}
 	hits := a.Store.Search.ShownHits()
 	if len(hits) == 0 {
 		return
@@ -2070,6 +2158,9 @@ func (a *App) moveHitX(dx int) {
 // between stacked overview groups with aligned columns and moving up from
 // the first row into the top group tabs (or the artist view's Results button).
 func (a *App) moveHitY(dy int) {
+	if a.searchHitsStale() {
+		return
+	}
 	q := &a.Store.Search
 	sections := a.searchSections()
 	if len(sections) == 0 {
@@ -2148,6 +2239,9 @@ func (a *App) moveHitY(dy int) {
 
 // jumpHit jumps to the first (last == false) or last (last == true) shown hit.
 func (a *App) jumpHit(last bool) {
+	if a.searchHitsStale() {
+		return
+	}
 	hits := a.Store.Search.ShownHits()
 	if len(hits) == 0 {
 		return
@@ -2191,6 +2285,8 @@ func (a *App) searchKeys() {
 	})
 	ui.Shortcut(0, ui.KeyEscape, func() {
 		switch {
+		case a.sig.suggestions.Peek() != nil:
+			a.sig.suggestions.Set(nil)
 		case s.Search.Artist.ID != "":
 			a.closeArtist(a.artistOpenedByKeys)
 			a.Sync()
@@ -2213,6 +2309,9 @@ func (a *App) searchKeys() {
 // results grid, then an album, a playlist or an artist opens, as a click
 // does, and a song downloads.
 func (a *App) actOnHit() {
+	if a.searchHitsStale() {
+		return
+	}
 	s := a.Store
 	hits := s.Search.ShownHits()
 	h := a.chosenHit(hits)
@@ -2319,11 +2418,11 @@ func shelfCountText(include string, n int) string {
 	}
 }
 
-// albumCount describes the number of releases in the artist's currently active
-// shelf (or loaded pages when section metadata is absent).
+// albumCount describes the number of releases in the artist's currently shown
+// shelf (staying on the loaded shelf while Switching to another shelf).
 func albumCount(ar *store.ArtistPages) string {
 	opts := artistShelfOptions(ar)
-	cur := activeArtistInclude(ar, opts)
+	cur := activeArtistIncludeFor(ar.DisplayInclude(), opts)
 	for _, o := range opts {
 		if o.id == cur && o.count > 0 {
 			return shelfCountText(cur, o.count)
@@ -2334,6 +2433,21 @@ func albumCount(ar *store.ArtistPages) string {
 		return locales.CountReleasesPlus(n)
 	}
 	return locales.CountReleases(n)
+}
+
+func activeArtistIncludeFor(inc string, opts []artistShelfOption) string {
+	if inc == "" {
+		inc = domain.ArtistIncludeAll
+	}
+	for _, o := range opts {
+		if o.id == inc {
+			return inc
+		}
+	}
+	if len(opts) > 0 {
+		return opts[0].id
+	}
+	return inc
 }
 
 func artistActionLabel(include string) string {
@@ -2358,6 +2472,7 @@ func artistActionLabel(include string) string {
 type downloadAllState struct {
 	inQueue      bool
 	waiting      bool
+	switching    bool
 	cur          string
 	curCount     int
 	hasAppearsOn bool
@@ -2365,7 +2480,7 @@ type downloadAllState struct {
 }
 
 // downloadAll renders the artist header download button following the currently
-// active shelf pill and opening a confirmation dialog before queuing bulk work.
+// loaded shelf and opening a confirmation dialog before queuing bulk work.
 func (a *App) downloadAll(currentArtist func() *store.ArtistPages) {
 	s := a.Store
 	ui.DynamicOn(func() downloadAllState {
@@ -2383,7 +2498,7 @@ func (a *App) downloadAll(currentArtist func() *store.ArtistPages) {
 			return downloadAllState{waiting: true}
 		}
 		opts := artistShelfOptions(ar)
-		cur := activeArtistInclude(ar, opts)
+		cur := activeArtistIncludeFor(ar.DisplayInclude(), opts)
 		curCount := 0
 		for _, o := range opts {
 			if o.id == cur {
@@ -2392,6 +2507,7 @@ func (a *App) downloadAll(currentArtist func() *store.ArtistPages) {
 			}
 		}
 		return downloadAllState{
+			switching:    ar.Switching,
 			cur:          cur,
 			curCount:     curCount,
 			hasAppearsOn: artistHasAppearsOn(ar),
@@ -2417,7 +2533,7 @@ func (a *App) downloadAll(currentArtist func() *store.ArtistPages) {
 				if st.phone {
 					ic = icDown
 				}
-				button(buttonPlain, artistActionLabel(st.cur), ic).Style(
+				buttonOff(buttonPlain, artistActionLabel(st.cur), ic, st.switching).Style(
 					style.Dynamic(func() style.Attr {
 						if a.isPhone() {
 							return style.Of(style.Height(40), style.MinWidth(148), style.Padding(0, 18), style.Radius(radiusControl))
@@ -2633,14 +2749,50 @@ func searchMessage(ic *ui.SVG, title, help string) {
 	})
 }
 
+func searchFailureTitle(kind store.ErrorKind) string {
+	switch kind {
+	case store.ErrKindAccount:
+		return locales.SearchSignInRequired()
+	case store.ErrKindUnreachable:
+		return locales.SearchServerNoAnswer()
+	case store.ErrKindRateLimit:
+		return locales.SearchRateLimited()
+	case store.ErrKindServer:
+		return locales.SearchServerFailed()
+	case store.ErrKindTimeout:
+		return locales.SearchTimedOut()
+	default:
+		return locales.SearchAppleNoAnswer()
+	}
+}
+
 // searchFailed stands for the results when their read failed, with a retry.
 func searchFailed(why string, retry func()) {
+	searchFailedWithSignIn(store.ErrKindUnknown, why, retry, nil)
+}
+
+func (a *App) searchFailedKind(kind store.ErrorKind, why string, retry func()) {
+	var signIn func()
+	if kind == store.ErrKindAccount {
+		signIn = func() {
+			a.GoSettings("account")
+		}
+	}
+	searchFailedWithSignIn(kind, why, retry, signIn)
+}
+
+func searchFailedWithSignIn(kind store.ErrorKind, why string, retry, signIn func()) {
 	ui.Column().Style(style.Height(260), style.Align(style.Center), style.Justify(style.Center), style.Gap(8)).Children(func() {
 		ui.Icon(icWarn).Style(style.FontSize(26), style.TextColor(adaptiveInk.Bad))
-		ui.Text(locales.SearchAppleNoAnswer()).Style(style.FontSize(15), style.FontWeight(650))
+		ui.Text(searchFailureTitle(kind)).Style(style.FontSize(15), style.FontWeight(650))
 		ui.Text(why).Style(style.FontSize(12.5), style.TextColor(adaptiveInk.Muted), style.MaxWidth(420), style.TextAlign(style.Center), style.MaxLines(3), style.Ellipsis("…"))
-		button(buttonPlain, locales.ActionTryAgain(), nil).OnClick(func() {
-			retry()
+		ui.Row().Style(style.Gap(8), style.Align(style.Center)).Children(func() {
+			if signIn != nil {
+				button(buttonPrimary, locales.ActionLogIn(), nil).Key("search-error-signin").OnClick(signIn)
+			}
+			button(buttonPlain, locales.ActionTryAgain(), nil).OnClick(func() {
+				retry()
+			})
 		})
 	})
 }

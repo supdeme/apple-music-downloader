@@ -66,7 +66,17 @@ func (m *Manager) ClearQueue(ctx context.Context, req ClearQueueRequest) (ClearQ
 	var out ClearQueueResult
 	includePending := req.IncludePending == nil || *req.IncludePending
 	if includePending {
+		m.coordMu.Lock()
+		pendingRows, _ := m.store.ListPending(ctx, domain.PendingAddPending)
 		n, err := m.store.ClearPending(ctx, domain.PendingAddPending)
+		if err == nil && len(pendingRows) > 0 {
+			ids := make([]int64, len(pendingRows))
+			for i, r := range pendingRows {
+				ids[i] = r.ID
+			}
+			m.pendingTrack.markRemoved(ids...)
+		}
+		m.coordMu.Unlock()
 		if err != nil {
 			return out, err
 		}
@@ -130,6 +140,23 @@ func (m *Manager) ClearQueue(ctx context.Context, req ClearQueueRequest) (ClearQ
 		}
 		addRecord(ref.Kind, ref.ID)
 	}
+	// Also capture any already-resolved records (such as partially downloaded
+	// albums widened while the queue was full) with no active run that still
+	// hold pending tracker watches so ClearQueue leaves no orphaned watches.
+	for _, key := range m.pendingTrack.waitingKeys() {
+		if seenRecords[key] {
+			continue
+		}
+		if _, active, aerr := m.store.ActiveRunID(ctx, key.kind, key.id); aerr != nil {
+			return out, aerr
+		} else if active {
+			continue
+		}
+		if err := m.store.SetPaused(ctx, key.kind, key.id, true, now); err != nil && !errors.Is(err, db.ErrRecordNotFound) {
+			return out, err
+		}
+		addRecord(key.kind, key.id)
+	}
 
 	// Stop queued jobs first so idle workers cannot claim them while running
 	// jobs are cancelling.
@@ -188,6 +215,7 @@ func (m *Manager) ClearQueue(ctx context.Context, req ClearQueueRequest) (ClearQ
 				return out, err
 			}
 		}
+		m.pendingTrack.onRecordPaused(key)
 		out.PausedRecords++
 		changedRefs = append(changedRefs, domain.ResourceRef{Kind: key.kind, ID: key.id})
 	}
@@ -249,6 +277,7 @@ func (m *Manager) ClearDownloads(ctx context.Context, scope ClearScope) (ClearDo
 		stationStatuses = []domain.JobStatus{domain.JobFailed}
 		clearFailedPending = true
 	case ClearAll:
+		filter = db.RecordFilter{ExcludePausedIncomplete: true}
 		stationStatuses = []domain.JobStatus{domain.JobCompleted, domain.JobFailed, domain.JobCancelled}
 		clearFailedPending = true
 	default:
@@ -273,8 +302,9 @@ func (m *Manager) ClearDownloads(ctx context.Context, scope ClearScope) (ClearDo
 		m.publishClearBatch(ctx, tombstones, changedRefs)
 	}()
 
+	deleteOpts := db.DeleteRecordOptions{PreservePausedIncomplete: scope == ClearAll}
 	for _, ref := range refs {
-		evs, err := m.deleteRecordUnpublished(ctx, ref.Kind, ref.ID)
+		evs, err := m.deleteRecordUnpublishedWithOptions(ctx, ref.Kind, ref.ID, deleteOpts)
 		switch {
 		case err == nil:
 			out.RemovedRecords++
@@ -282,7 +312,7 @@ func (m *Manager) ClearDownloads(ctx context.Context, scope ClearScope) (ClearDo
 			changedRefs = append(changedRefs, ref)
 		case errors.Is(err, db.ErrRunActive):
 			out.SkippedActive++
-		case errors.Is(err, db.ErrRecordNotFound):
+		case errors.Is(err, db.ErrRecordNotFound), errors.Is(err, db.ErrRecordPausedIncomplete):
 		default:
 			return out, err
 		}
@@ -307,7 +337,17 @@ func (m *Manager) ClearDownloads(ctx context.Context, scope ClearScope) (ClearDo
 	}
 
 	if clearFailedPending {
+		m.coordMu.Lock()
+		failedRows, _ := m.store.ListPending(ctx, domain.PendingAddFailed)
 		n, err := m.store.ClearPending(ctx, domain.PendingAddFailed)
+		if err == nil && len(failedRows) > 0 {
+			ids := make([]int64, len(failedRows))
+			for i, r := range failedRows {
+				ids[i] = r.ID
+			}
+			m.pendingTrack.markRemoved(ids...)
+		}
+		m.coordMu.Unlock()
 		if err != nil {
 			return out, err
 		}
@@ -340,5 +380,8 @@ func (m *Manager) publishClearBatch(ctx context.Context, tombstones []domain.Eve
 	}
 	for _, ev := range recordEvents {
 		m.hub.Publish(ev)
+	}
+	if len(changedRefs) > 0 {
+		m.hub.Invalidate(domain.StateUpgrades)
 	}
 }

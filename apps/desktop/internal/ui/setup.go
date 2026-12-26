@@ -54,6 +54,7 @@ type setupForm struct {
 	rwAddr      string
 	rwToken     string
 	rwSaving    bool
+	rwSeq       uint64
 	rwErr       string
 
 	// upgrade holds pre-2.4 local wrapper leftovers when the one-time v2.3 ->
@@ -67,10 +68,12 @@ type setupForm struct {
 	// users step through every pending upgrade linearly without resets.
 	upgradeStages      []upgradePipelineStage
 	upgradeStageIdx    int
+	upgradeSession     uint64
 	upgradeWelcomeFlow bool
 	upgradeTools       bool
 	upgradeStep        int
 	upgradeScope       string
+	upgradeDir         string
 	upgradeMtime       bool
 	upgradeCoverMode   string
 	upgradePreviewTab  string
@@ -80,6 +83,7 @@ type setupForm struct {
 	rwTokenSig          *ui.Signal[string]
 	upgradeMtimeSig     *ui.Signal[bool]
 	upgradeScopeSig     *ui.Signal[int]
+	upgradeDirSig       *ui.Signal[string]
 	upgradeCoverModeSig *ui.Signal[int]
 }
 
@@ -125,6 +129,9 @@ func (f *setupForm) ensureSignals() {
 		}
 		f.upgradeScopeSig = ui.NewSignal(idx)
 	}
+	if f.upgradeDirSig == nil {
+		f.upgradeDirSig = ui.NewSignal(f.upgradeDir)
+	}
 	if f.upgradeCoverModeSig == nil {
 		f.upgradeCoverModeSig = ui.NewSignal(coverModeToIndex(f.upgradeCoverMode))
 	}
@@ -142,6 +149,7 @@ func (f *setupForm) syncSignals() {
 		idx = 1
 	}
 	f.upgradeScopeSig.Set(idx)
+	f.upgradeDirSig.Set(f.upgradeDir)
 	f.upgradeCoverModeSig.Set(coverModeToIndex(f.upgradeCoverMode))
 	f.login.syncSignals()
 }
@@ -150,6 +158,7 @@ func (f *setupForm) syncSignals() {
 // Standalone mode (or Remote in demo builds) so local Apple ID sign-in is the
 // primary flow.
 func (a *App) OpenSetup(m mode.Kind) {
+	a.folderPickSeq++
 	f := &a.su
 	back := a.Screen
 	if back == ScreenSetup || back == ScreenAlbum {
@@ -163,13 +172,13 @@ func (a *App) OpenSetup(m mode.Kind) {
 		}
 	}
 	*f = setupForm{first: a.Settings.Mode == "", back: back, mode: m,
-		serverAddr: a.Settings.RemoteURL}
+		serverAddr: a.Settings.RemoteURL, rwSeq: f.rwSeq + 1, upgradeSession: f.upgradeSession + 1}
 	if a.Setup != nil {
 		a.Setup.ForgetServer()
 	}
 	f.ensureSignals()
 	a.Store.CloseDetail()
-	a.Screen = ScreenSetup
+	a.setScreen(ScreenSetup)
 	a.Sync()
 }
 
@@ -198,9 +207,24 @@ func (a *App) leaveSetup(s Screen) {
 	a.goScreenAllowed(s, a.autoFocusHome())
 }
 
+func (a *App) cancelPendingSetupLogin() {
+	if a.Store == nil || (!a.Store.Login.Busy && a.Store.Login.LoginID == "") {
+		return
+	}
+	a.Store.CancelLogin()
+	a.su.login.code = ""
+	a.su.login.sent = false
+	if a.su.login.codeSig != nil {
+		a.su.login.codeSig.Set("")
+	}
+}
+
 // finishFirstSetup leaves the first-run setup screen for Home and marks
 // browser standalone first-run setup complete when applicable.
 func (a *App) finishFirstSetup() {
+	a.cancelPendingSetupLogin()
+	a.su.rwSaving = false
+	a.su.rwSeq++
 	if a.MarkBrowserSetupDone != nil {
 		a.MarkBrowserSetupDone()
 	}
@@ -209,6 +233,9 @@ func (a *App) finishFirstSetup() {
 
 // closeSetup leaves the setup screen for where it was opened from, or home.
 func (a *App) closeSetup() {
+	a.cancelPendingSetupLogin()
+	a.su.rwSaving = false
+	a.su.rwSeq++
 	back := a.su.back
 	if a.su.first || a.Settings.Mode == "" {
 		back = ScreenHome
@@ -226,6 +253,23 @@ func (a *App) setupScreen() {
 	ui.Shortcut(0, ui.KeyEscape, func() {
 		if a.upgradePipelineActive() && !a.upgradeWizardLocked() {
 			if a.stepUpgradePipelineBack() {
+				return
+			}
+		}
+		// On first-run subpages, Esc steps back to the parent choice instead of
+		// stranding the user in remote server or remote wrapper entry.
+		if f.first && !a.upgradePipelineActive() {
+			if f.mode == mode.Remote && !a.Demo {
+				f.mode = mode.Standalone
+				a.Sync()
+				return
+			}
+			if f.remoteWrapperMode {
+				f.remoteWrapperMode = false
+				f.rwSaving = false
+				f.rwSeq++
+				f.rwErr = ""
+				a.Sync()
 				return
 			}
 		}
@@ -518,6 +562,15 @@ func (a *App) setupModeFootnote() {
 		}
 		var items []setupFootItem
 		if fk.mode == mode.Remote {
+			if f.first {
+				items = append(items, setupFootItem{
+					key:   "setup-finish-later",
+					label: locales.SetupFinishLater(),
+					onClick: func() {
+						a.finishFirstSetup()
+					},
+				})
+			}
 			items = append(items, setupFootItem{
 				key:   "setup-switch-" + string(mode.Standalone),
 				label: locales.SetupUseLocalLink(),
@@ -556,6 +609,8 @@ func (a *App) setupModeFootnote() {
 						label: locales.SetupBackToAppleIDLink(),
 						onClick: func() {
 							f.remoteWrapperMode = false
+							f.rwSaving = false
+							f.rwSeq++
 							f.rwErr = ""
 							a.Sync()
 						},
@@ -565,6 +620,7 @@ func (a *App) setupModeFootnote() {
 						key:   "setup-use-remote-wrapper",
 						label: locales.SetupUseRemoteWrapperLink(),
 						onClick: func() {
+							a.cancelPendingSetupLogin()
 							f.remoteWrapperMode = true
 							f.rwErr = ""
 							a.Sync()
@@ -578,6 +634,10 @@ func (a *App) setupModeFootnote() {
 					label: locales.SetupUseRemoteLink(),
 					onClick: func() {
 						if f.mode != mode.Remote {
+							a.cancelPendingSetupLogin()
+							a.folderPickSeq++
+							f.rwSaving = false
+							f.rwSeq++
 							f.mode = mode.Remote
 							a.Sync()
 						}

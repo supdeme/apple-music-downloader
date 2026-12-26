@@ -295,7 +295,14 @@ func (a *App) linkCard(item *ui.Store[omniLinkSnap], width func() float32) {
 				})
 				ui.Text(facts).Style(metaTextStyle(11), style.TextColor(adaptiveInk.Faint), style.Ellipsis("…"), style.SingleLine(true))
 				ui.Show(func() bool { return refusedMemo.Get() != "" }, func() {
-					ui.Text(refusedMemo.Get).Style(style.FontSize(12), style.TextColor(adaptiveInk.Bad), style.Ellipsis("…"), style.SingleLine(true))
+					ui.Row().Style(style.Gap(8), style.Align(style.Center), style.MinWidth(0)).Children(func() {
+						ui.Text(refusedMemo.Get).Style(style.FontSize(12), style.TextColor(adaptiveInk.Bad), style.Ellipsis("…"), style.SingleLine(true), style.Shrink(1), style.MinWidth(0))
+						ui.Show(func() bool { return refusedMemo.Get() == locales.DownloadErrNoAccount() }, func() {
+							button(buttonPlain, locales.PlayerVideoPreviewSignIn(), nil).Key("link-signin").Style(style.Height(24), style.Padding(0, 8), style.NoShrink(true)).OnClick(func() {
+								a.GoSettings("account")
+							})
+						})
+					})
 				})
 				// On phone place the status pill beneath the facts line so long
 				// localized statuses never crush the title down to zero width.
@@ -390,9 +397,10 @@ func (a *App) linkCard(item *ui.Store[omniLinkSnap], width func() float32) {
 
 func linkTextSnap(l omniLinkSnap) (title, meta string) {
 	return linkText(&store.Link{
-		URL:   l.URL,
-		State: l.State,
-		Err:   l.Err,
+		URL:     l.URL,
+		State:   l.State,
+		Err:     l.Err,
+		ErrCode: l.ErrCode,
 		Lookup: client.Lookup{
 			Type:        l.LookupType,
 			ID:          l.LookupID,
@@ -439,8 +447,10 @@ func (a *App) linkOpenAction(l *store.Link) func() {
 		return func() { a.OpenAlbum(hit) }
 	case "song":
 		if lk.Resource != nil && lk.Resource.Kind == domain.ResourceAlbum && lk.Resource.ID != "" {
+			sf := cmp.Or(lk.Storefront, store.LinkStorefront(l.URL))
 			hit := client.SearchHit{
-				Type: "album", ID: lk.Resource.ID, Name: lk.Title, ArtistName: lk.ArtistName,
+				Type: "album", ID: lk.Resource.ID, URL: catalogAlbumURL(sf, lk.Resource.ID),
+				Name: firstNonEmptyStr(lk.AlbumName, lk.Title), ArtistName: lk.ArtistName,
 				ArtistID:      cmp.Or(lk.ArtistID, ampapi.ArtistIDFromURL(lk.ArtistURL)),
 				ArtistCredits: lk.ArtistCredits,
 				ArtworkURL:    lk.ArtworkURL, ArtworkBgColor: lk.ArtworkBgColor,
@@ -497,7 +507,11 @@ func linkText(l *store.Link) (title, meta string) {
 		case store.LinkUnsupported:
 			return locales.LinkNotDownloadable(), u
 		case store.LinkFailed:
+			if l.ErrCode == "catalog_not_found" {
+				return u, locales.ErrCatalogNotFound()
+			}
 			errText := strings.TrimPrefix(l.Err, "read Apple Music catalog: ")
+			errText = store.FriendlyDownloadError(errText)
 			if errText == "" {
 				errText = locales.LinkCouldNotLookUp()
 			}
@@ -532,7 +546,7 @@ func refused(s *store.Store, l *store.Link) string {
 	}
 	for _, res := range r.Results {
 		if res.URL == l.URL && res.Error != nil {
-			return res.Error.Message
+			return store.FriendlyDownloadError(res.Error.Message)
 		}
 	}
 	return ""
@@ -542,6 +556,21 @@ func refused(s *store.Store, l *store.Link) string {
 // no artist page is open over them.
 func (a *App) dockShown() bool {
 	return a.Screen == ScreenHome && len(a.Store.Omni.Links) > 0 && a.Store.Search.Artist.ID == ""
+}
+
+// linksInteractive reports whether the link dock is visible and unobstructed on
+// Home so dock clicks and keyboard shortcuts share one gate.
+func (a *App) linksInteractive() bool {
+	return a.dockShown() && !a.playerExpanded() && !a.sidebarDrawerOpen() && !a.fly.moving && !a.artistFly.moving
+}
+
+func (a *App) submitLinks() bool {
+	if !a.linksInteractive() || !a.Store.CanSubmit() {
+		return false
+	}
+	a.Store.Submit()
+	a.Sync()
+	return true
 }
 
 func (a *App) dockStats() (start []*store.Link, tracks int, kinds map[string]int, notes []string) {
@@ -769,15 +798,12 @@ func (a *App) dock(width func() float32) {
 					}),
 					style.Radius(radiusFull),
 					style.Align(style.Center), style.Justify(style.Center),
-					style.Background(adaptiveInk.Pill), style.Cursor(style.CursorPointer),
+					style.Background(adaptiveInk.Pill), stPointerCursor,
 					style.Hover(style.Opacity(0.92)),
 					style.Disabled(style.Opacity(0.45)),
 				).Disabled(func() bool { return !isReady() }).DimDisabled(false).Label(buttonText)
 				b.OnClick(func() {
-					if !s.Omni.Submitting {
-						s.Submit()
-						a.Sync()
-					}
+					a.submitLinks()
 				})
 				b.Children(func() {
 					ui.Text(buttonText).Style(

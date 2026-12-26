@@ -63,9 +63,11 @@
 
 ## 功能一览
 
-- **音乐与 MV**　支持最高 24-bit/192 kHz 的无损 ALAC、无损转 FLAC、杜比全景声和 AAC。MV 支持 HDR、杜比视界和字幕，[4K 画质有额外要求](#已知限制)。
+- **音乐与 MV**　支持最高 24-bit/192 kHz 的无损 ALAC（支持可选[远程无损 ALAC 修复](docs/alac-repair-protocol.md)）、无损转 FLAC、杜比全景声和 AAC。MV 支持 HDR、杜比视界和字幕，[4K 画质有额外要求](#已知限制)。
 - **封面与歌词**　静态封面最高支持 5000 像素，也可保存动态封面。歌词可写入音频文件，也可另存为 `.lrc` 或 `.ttml`，支持逐字同步、翻译和罗马音。
-- **曲库整理**　按歌曲、专辑、歌单、艺人或电台下载，也能用 `isrc:` 查找特定录音。用[处理规则](docs/processing-rules.md)自定义文件名和标签，保存前可用已有曲目预览效果。
+- **曲库整理**　按歌曲、专辑、歌单（含个人私密歌单与自上传曲目）、艺人或电台下载，也能用 `isrc:` 查找特定录音，并用[处理规则](docs/processing-rules.md)自定义文件名和标签。
+- **云端资料库与跨区迁移**　支持将本地音频、整个专辑文件夹或已下载专辑上传至 Apple Music 云端资料库、编辑 14 项云端曲目信息，并跨商店地区迁移专辑与歌单。
+- **听歌识曲与快捷入口**　桌面端与浏览器均支持通过音频片段、麦克风或系统内录识曲并实时续播；macOS 另提供系统分享扩展与 `amdl://` 深度链接后台直下。
 - **自动同步**　开启[资料库同步](docs/automation.md#library-sync)后，在手机上把一首歌加入 Apple Music 资料库，AMDL 就会下载它所在的整张专辑。
 
 <table>
@@ -100,6 +102,17 @@
       </picture>
       <br>
       <sub>宽屏 MV 与侧栏迷你播放器</sub>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/desktop-recognize-dark.webp">
+        <source media="(prefers-color-scheme: light)" srcset="./docs/assets/desktop-recognize-light.webp">
+        <img src="./docs/assets/desktop-recognize-light.webp" width="100%" alt="AMDL 桌面端听歌识曲页面，展示通过系统内录识别出 YOASOBI 的《アイドル》，附带高解析度无损、杜比全景声与其他版本">
+      </picture>
+      <br>
+      <sub>四端听歌识曲与高解析度曲库版本匹配</sub>
     </td>
   </tr>
 </table>
@@ -217,7 +230,7 @@ AMDL 在下载音频的同时获取封面和歌词、校验音频数据。在[�
 ## 架构与实测性能
 
 <p align="center">
-  <img src="./docs/assets/architecture.svg" width="100%" alt="AMDL 纯 Go 架构图：四种客户端经 /api/v1 REST 与 SSE 访问零 FFmpeg、零外部 wrapper 单体 Go 引擎，后端由 SQLite Schema v15、4 路自适应 Range 传输、amcore-hiro-go 进程内设备注册与 FairPlay 解密及纯 Go 渐进式 M4A 封装校验组成">
+  <img src="./docs/assets/architecture.svg" width="100%" alt="AMDL 纯 Go 架构图：四种客户端经 /api/v1 REST 与 SSE 访问零 FFmpeg、零外部 wrapper 单体 Go 引擎，后端由 SQLite Schema v21、4 路自适应 Range 传输、amcore-hiro-go 进程内设备注册与 FairPlay 解密及纯 Go 渐进式 M4A 封装校验组成">
 </p>
 
 AMDL 通过 [amcore-hiro-go](https://github.com/SyngUp/amcore-hiro-go) 在进程内原生完成 Apple Music 设备注册、FairPlay 密钥获取与硬件加速 AES-128-CBC 解密，并直接流式写入纯 Go 渐进式 M4A 封装器，整首曲目的明文从不落盘。完整单曲状态图、并发池与编码回退链见 [docs/architecture.md](docs/architecture.md) 与 [docs/download-pipeline.md](docs/download-pipeline.md)。
