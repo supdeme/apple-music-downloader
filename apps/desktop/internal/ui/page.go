@@ -3,7 +3,6 @@ package ui
 import (
 	"cmp"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +13,7 @@ import (
 
 	"amdl/apps/desktop/internal/region"
 	"amdl/apps/desktop/internal/store"
+	"amdl/apps/desktop/internal/ui/uikit"
 	"amdl/apps/desktop/internal/widgets"
 	"amdl/apps/desktop/locales"
 	"amdl/internal/client"
@@ -30,8 +30,15 @@ func (a *App) OpenAlbum(h client.SearchHit) { a.openAlbumFrom(h, store.PageSourc
 
 // openAlbumFrom is OpenAlbum reading the songs from from.
 func (a *App) openAlbumFrom(h client.SearchHit, from store.PageSource) {
+	if a.SetupBlocksNavigation() {
+		return
+	}
+	origin := a.leaveRoute(false)
 	s := a.Store
+	prevScreen := a.Screen
+
 	a.openedByJob = false
+	a.albumCatalogOnly = false
 	a.fromLibraryAlbum = false
 	ref := domain.ResourceRef{Kind: store.PageKind(h), ID: h.ID}
 	s.OpenAlbumFrom(h, from)
@@ -54,13 +61,41 @@ func (a *App) openAlbumFrom(h client.SearchHit, from store.PageSource) {
 			}
 		}
 	}
+	newKey := a.pageIdentityKey(ref, job)
 	a.openPage(ref, job)
 	if job != "" {
 		s.OpenDetail(job)
 	} else {
 		s.CloseDetail()
 	}
-	a.push(ScreenAlbum)
+	recordOrigin := prevScreen != ScreenSetup && (prevScreen != ScreenAlbum || (origin.pageKey != "" && origin.pageKey != newKey))
+	a.pushWithOrigin(ScreenAlbum, origin, recordOrigin)
+}
+
+// OpenAlbumCatalog switches from an open job detail page to the associated
+// album or playlist catalog view without auto-binding an existing download run
+// until a new active download starts.
+func (a *App) OpenAlbumCatalog(h client.SearchHit) {
+	if a.SetupBlocksNavigation() {
+		return
+	}
+	a.leaveRoute(false)
+	s := a.Store
+	a.navEpoch = s.DBEpoch()
+	a.openedByJob = false
+	a.albumCatalogOnly = true
+	a.fromLibraryAlbum = false
+	ref := domain.ResourceRef{Kind: store.PageKind(h), ID: h.ID}
+	s.CloseDetail()
+	s.OpenAlbum(h)
+	a.albumSeen = s.AlbumJob(ref.Kind, ref.ID)
+	a.pageKey = a.pageIdentityKey(ref, "")
+	if a.Screen != ScreenAlbum {
+		a.openPage(ref, "")
+		a.push(ScreenAlbum)
+		return
+	}
+	a.Sync()
 }
 
 // OpenJob shows the page of the record run id is a run of: an album's or a
@@ -70,8 +105,12 @@ func (a *App) OpenJob(id string) {
 	if a.SetupBlocksNavigation() {
 		return
 	}
+	origin := a.leaveRoute(false)
 	s := a.Store
+	prevScreen := a.Screen
+
 	a.openedByJob = true
+	a.albumCatalogOnly = false
 	a.fromLibraryAlbum = false
 	j := s.Job(id)
 	h, album := s.JobAlbum(j)
@@ -86,9 +125,12 @@ func (a *App) OpenJob(id string) {
 	} else {
 		s.CloseAlbum()
 	}
-	a.openPage(domain.ResourceRef{Kind: store.PageKind(h), ID: h.ID}, id)
+	ref := domain.ResourceRef{Kind: store.PageKind(h), ID: h.ID}
+	newKey := a.pageIdentityKey(ref, id)
+	a.openPage(ref, id)
 	s.OpenDetail(id)
-	a.push(ScreenAlbum)
+	recordOrigin := prevScreen != ScreenSetup && (prevScreen != ScreenAlbum || (origin.pageKey != "" && origin.pageKey != newKey))
+	a.pushWithOrigin(ScreenAlbum, origin, recordOrigin)
 }
 
 // pageIdentityKey identifies the album/playlist page source and active job so
@@ -102,6 +144,11 @@ func (a *App) pageIdentityKey(album domain.ResourceRef, job string) string {
 		p := &a.Store.Search.Album
 		if p.ID == album.ID && p.Kind() == album.Kind {
 			sf, from = p.Storefront, p.From
+		}
+	} else if a.Store != nil && job != "" {
+		if j := a.Store.Job(job); j != nil && j.PreviewOnly && j.IsMusicVideo() {
+			sf = j.Storefront
+			from.Account = j.PreviewAccount
 		}
 	}
 	return strings.Join([]string{
@@ -135,6 +182,8 @@ func (a *App) openPage(album domain.ResourceRef, job string) {
 	}
 	if key := a.pageIdentityKey(album, job); key != a.pageKey {
 		a.pageKey = key
+		a.clearPendingScroll("album")
+		a.clearPendingScroll("album-mobile")
 		a.setAlbumMobilePane(0)
 		a.discReveal.reset()
 		if st := a.scrolls["album"]; st != nil {
@@ -166,6 +215,9 @@ func (a *App) followAlbumJob() {
 	p := &s.Search.Album
 	if p.ID == "" {
 		if j := s.Detail(); j.IsMusicVideo() && j.ResourceID != "" {
+			if j.PreviewOnly && !j.PreviewPromoting {
+				return
+			}
 			if id := s.AlbumJob(domain.ResourceMusicVideo, j.ResourceID); id != a.albumSeen {
 				next := s.Job(id)
 				if id == "" || next != nil {
@@ -192,7 +244,14 @@ func (a *App) followAlbumJob() {
 	if id := s.AlbumJob(p.Kind(), p.ID); id != a.albumSeen {
 		a.albumSeen = id
 		if id != "" {
-			s.OpenDetail(id)
+			if a.albumCatalogOnly {
+				if next := s.Job(id); next != nil && !next.Status.IsTerminal() {
+					a.albumCatalogOnly = false
+					s.OpenDetail(id)
+				}
+			} else {
+				s.OpenDetail(id)
+			}
 		}
 	}
 }
@@ -213,6 +272,18 @@ func (a *App) revealAlbum() {
 // backLabel names the screen Back returns to.
 func (a *App) backLabel() string {
 	s := a.Store
+	if top, ok := a.peekNavEntry(); ok {
+		switch top.kind {
+		case navEntryArtist:
+			if name := uikit.FirstNonEmptyStr(top.title, top.hit.Name, s.Search.Artist.Artist.Name); name != "" {
+				return clip(name, 28)
+			}
+		case navEntryAlbum:
+			if name := uikit.FirstNonEmptyStr(top.title, top.hit.Name); name != "" {
+				return clip(name, 28)
+			}
+		}
+	}
 	switch a.backTo() {
 	case ScreenHome:
 		if s.Search.Artist.ID != "" && s.Search.Artist.Artist.Name != "" {
@@ -252,7 +323,7 @@ func (a *App) pagePalette() Palette {
 			return pal
 		}
 	}
-	return albumOf(&s.Search.Album).pal
+	return uikit.AlbumOf(&s.Search.Album).Pal
 }
 
 // pageMotion is the album screen's motion cover and its palette: its
@@ -263,8 +334,8 @@ func (a *App) pageMotion() (string, Palette) {
 	if j := s.Detail(); j != nil && j.MotionArtworkURL != "" {
 		return j.MotionArtworkURL, jobPalette(j, true)
 	}
-	al := albumOf(&s.Search.Album)
-	return al.motion, al.motionPal
+	al := uikit.AlbumOf(&s.Search.Album)
+	return al.Motion, al.MotionPal
 }
 
 // albumScreen is the one page of an album's or a playlist's record, or of a
@@ -340,50 +411,17 @@ func (a *App) collectionAlbumScreen(c *ui.Context, winSize ui.Reader[ui.Size], h
 			a.albumScreenMobile(c, layoutFn, hcLive)
 			return
 		}
-		// The head is as tall whatever its title (collectionHero), so the lower
-		// panel is placed under it, and built first: absolute layers paint in
-		// the order they are built, and the head's parts fly over the panel.
-		// Opaque, so the backdrop, which lights the head, ends under it.
-		lower := ui.Row().Style(
-			style.Position(style.Absolute),
-			style.Top(func() style.Length { return style.Px(layoutFn().height()) }),
-			style.Left(0), style.Right(0), style.Bottom(0),
-			style.Align(style.Stretch),
-			style.BorderColor(adaptiveInk.Line), style.BorderWidth(1, 0, 0, 0),
-		).Label(locales.AlbumTracksLabel())
-		a.flyPanel(lower)
-		lower.Children(func() {
-			rows := ui.Row().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Align(style.Stretch))
-			a.flyRows(rows)
-			rows.Children(func() {
-				a.pageTracks(hcLive.accent.Get)
-				ui.DynamicOn(func() string {
-					_ = a.sig.revJobStatus.Get()
-					if j := s.Detail(); j != nil {
-						return j.ID
-					}
-					return ""
-				}, func(jobID string) {
-					if jobID == "" {
-						return
-					}
-					a.activity(jobID, func() float32 {
-						if a.pageWidth() < 1000 {
-							return 240
-						}
-						return 280
-					})
-				})
-			})
-		})
-
+		// Build the hero before the lower panel so DOM, accessibility, and Tab
+		// traversal follow visual top-to-bottom order (TitleBar -> Hero -> Tracks),
+		// while ZIndex(1) keeps hero parts painting above the lower panel during
+		// flights.
 		type pageHeroMountKey struct {
 			albumID string
 			jobID   string
 			compact bool
 		}
 
-		ui.Box().Style(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0)).Children(func() {
+		ui.Box().Style(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0), style.ZIndex(1)).Children(func() {
 			ui.DynamicOn(func() pageHeroMountKey {
 				_ = a.sig.revJobStatus.Get()
 				_ = a.sig.revAlbum.Get()
@@ -430,31 +468,37 @@ func (a *App) collectionAlbumScreen(c *ui.Context, winSize ui.Reader[ui.Size], h
 						_ = a.sig.revAlbum.Get()
 						_ = a.sig.fly.Get()
 						p, j := &s.Search.Album, s.Detail()
-						artwork := albumOf(p).artwork
+						artwork := uikit.AlbumOf(p).Artwork
 						if j != nil && j.ArtworkURL != "" {
 							artwork = j.ArtworkURL
 						}
 						master, _ := a.pageMotion()
 						video := a.motionPlayer(master)
 						tone, dim, _, border, videoFade, jump := a.flyCover()
+						entityKey := p.ID
+						if entityKey == "" && j != nil {
+							entityKey = "job:" + j.ID
+						}
 						return widgets.Cover{
-							ArtTemplate:  artwork,
-							ArtPx:        max(512, int(size*2)),
-							Image:        a.Art.Preview(artwork),
-							HoldArt:      holdArt,
-							ArtKey:       artKey,
-							Placeholder:  a.pagePalette().Bg,
-							Size:         size,
-							Radius:       radiusCover,
-							Color:        tone,
-							Dim:          dim,
-							Jump:         jump,
-							Shadow:       0,
-							Border:       border,
-							Video:        video,
-							VideoFadeOut: videoFade,
-							HoldVideo:    holdMotion,
-							Place:        place,
+							ArtTemplate:     artwork,
+							ArtPx:           max(512, int(size*2)),
+							Image:           a.Art.Preview(artwork),
+							HoldArt:         holdArt,
+							ArtKey:          artKey,
+							UpdateArtSource: a.updateArtSource,
+							EntityKey:       entityKey,
+							Placeholder:     a.pagePalette().Bg,
+							Size:            size,
+							Radius:          radiusCover,
+							Color:           tone,
+							Dim:             dim,
+							Jump:            jump,
+							Shadow:          0,
+							Border:          border,
+							Video:           video,
+							VideoFadeOut:    videoFade,
+							HoldVideo:       holdMotion,
+							Place:           place,
 						}
 					}).Label(locales.AlbumArtworkLabel())
 					a.flyCoverSlot(el)
@@ -464,6 +508,41 @@ func (a *App) collectionAlbumScreen(c *ui.Context, winSize ui.Reader[ui.Size], h
 					a.pageBand(layoutFn, hcLive)
 				}
 				a.collectionHero(layoutFn, hcLive, specFn, coverFn, bandFn)
+			})
+		})
+
+		// flyPanel feathers the top transition smoothly into detailGround on
+		// classic themes and stays transparent over wallpaper themes so the
+		// backdrop never suffers a hard horizontal cut (w03-02).
+		lower := ui.Row().Style(
+			style.Position(style.Absolute),
+			style.Top(func() style.Length { return style.Px(layoutFn().height()) }),
+			style.Left(0), style.Right(0), style.Bottom(0),
+			style.Align(style.Stretch),
+		).Label(locales.AlbumTracksLabel())
+		a.flyPanel(lower)
+		lower.Children(func() {
+			rows := ui.Row().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Align(style.Stretch))
+			a.flyRows(rows)
+			rows.Children(func() {
+				a.pageTracks(hcLive.accent.Get)
+				ui.DynamicOn(func() string {
+					_ = a.sig.revJobStatus.Get()
+					if j := s.Detail(); j != nil {
+						return j.ID
+					}
+					return ""
+				}, func(jobID string) {
+					if jobID == "" {
+						return
+					}
+					a.activity(jobID, func() float32 {
+						if a.pageWidth() < 1000 {
+							return 240
+						}
+						return 280
+					})
+				})
 			})
 		})
 		a.flightCopies()
@@ -539,25 +618,31 @@ func (a *App) albumScreenMobile(c *ui.Context, layoutFn func() heroLayout, hcLiv
 						_ = a.sig.revJobStatus.Get()
 						_ = a.sig.revAlbum.Get()
 						p, j := &s.Search.Album, s.Detail()
-						artwork := albumOf(p).artwork
+						artwork := uikit.AlbumOf(p).Artwork
 						if j != nil && j.ArtworkURL != "" {
 							artwork = j.ArtworkURL
 						}
 						master, _ := a.pageMotion()
 						video := a.motionPlayer(master)
+						entityKey := p.ID
+						if entityKey == "" && j != nil {
+							entityKey = "job:" + j.ID
+						}
 						return widgets.Cover{
-							ArtTemplate: artwork,
-							ArtPx:       512,
-							Image:       a.Art.Preview(artwork),
-							HoldArt:     holdArt,
-							ArtKey:      artKey,
-							Placeholder: a.pagePalette().Bg,
-							Size:        size,
-							Radius:      radiusCover,
-							Color:       1,
-							Shadow:      0,
-							Video:       video,
-							HoldVideo:   holdMotion,
+							ArtTemplate:     artwork,
+							ArtPx:           512,
+							Image:           a.Art.Preview(artwork),
+							HoldArt:         holdArt,
+							ArtKey:          artKey,
+							UpdateArtSource: a.updateArtSource,
+							EntityKey:       entityKey,
+							Placeholder:     a.pagePalette().Bg,
+							Size:            size,
+							Radius:          radiusCover,
+							Color:           1,
+							Shadow:          0,
+							Video:           video,
+							HoldVideo:       holdMotion,
 						}
 					}).Label(locales.AlbumArtworkLabel())
 				}
@@ -586,7 +671,7 @@ func (a *App) albumScreenMobile(c *ui.Context, layoutFn func() heroLayout, hcLiv
 			).Children(func() {
 				ui.Show(hasJob, func() {
 					ui.Row().Style(style.Width(style.Fill), style.Justify(style.Center)).Children(func() {
-						segmented("album-mobile-pane", a.sig.albumMobilePane, []string{
+						uikit.Segmented("album-mobile-pane", a.sig.albumMobilePane, []string{
 							locales.AlbumTracksLabel(),
 							locales.DetailActivity(),
 						}, nil)
@@ -641,7 +726,7 @@ func (a *App) pageMetaLineMobile(layoutFn func() heroLayout, hcLive *heroColorsL
 		if p.ID == "" && j == nil {
 			return metaLineSnap{}
 		}
-		figs := a.pageFiguresWith(layoutFn(), p, j, albumOf(p), widthCache)
+		figs := a.pageFiguresWith(layoutFn(), p, j, uikit.AlbumOf(p), widthCache)
 		var out metaLineSnap
 		add := func(seg metaSeg) {
 			if seg.text == "" || seg.text == "—" || out.n >= len(out.segs) {
@@ -798,7 +883,7 @@ func (a *App) pageBand(layoutFn func() heroLayout, hcLive *heroColorsLive) {
 		if p.ID == "" && j == nil {
 			return bandFigs{}
 		}
-		list := a.pageFiguresWith(layoutFn(), p, j, albumOf(p), widthCache)
+		list := a.pageFiguresWith(layoutFn(), p, j, uikit.AlbumOf(p), widthCache)
 		var out bandFigs
 		out.n = min(len(list), 4)
 		for idx := range out.n {
@@ -807,15 +892,15 @@ func (a *App) pageBand(layoutFn func() heroLayout, hcLive *heroColorsLive) {
 		out.live = j != nil && !j.Status.IsTerminal()
 		return out
 	})
-	statSize := float32(22)
-	if l0.compact {
-		statSize = 18
-	}
+	statSize, statLineH := l0.statMetrics()
+	// Reserve the unit's baseline offset even for loading dashes. Otherwise
+	// the bottom-aligned band jumps up when the duration gains its unit.
+	statRowH := l0.statRowHeight(a.uiCtx())
 	type statValKey struct {
 		key  string
 		unit string
 	}
-	ui.Row().Style(style.Gap(heroGap), style.MaxWidth(heroBand)).Children(func() {
+	ui.Row().Style(style.Gap(heroGap), style.MaxWidth(heroBand), style.Align(style.Start)).Children(func() {
 		for idx := range 4 {
 			i := idx
 			nameMemo := ui.NewMemo(func() string {
@@ -903,7 +988,7 @@ func (a *App) pageBand(layoutFn func() heroLayout, hcLive *heroColorsLive) {
 					if name == "" {
 						return
 					}
-					lbl := label(name).Key("lbl:" + name).Style(style.TextColor(func() style.Color {
+					lbl := uikit.Label(name).Key("lbl:" + name).Style(style.TextColor(func() style.Color {
 						return hcLive.meta.Get().Alpha(0.8)
 					}))
 					a.restFadeTransition(lbl)
@@ -916,9 +1001,10 @@ func (a *App) pageBand(layoutFn func() heroLayout, hcLive *heroColorsLive) {
 					style.MaxWidth(style.Fill),
 					style.Dynamic(func() style.Attr {
 						if toggleMemo.Get() {
+							// Keep the date button fitted to the text itself.
 							return style.AlignSelf(style.Start)
 						}
-						return style.Width(style.Fill)
+						return style.Of(style.Width(style.Fill), style.MinHeight(statRowH))
 					}),
 				).Children(func() {
 					box := ui.Box().Key("val").Style(
@@ -941,18 +1027,19 @@ func (a *App) pageBand(layoutFn func() heroLayout, hcLive *heroColorsLive) {
 							if vk.key == "" {
 								return
 							}
-							row := ui.Row().Key(vk.key + "\x00" + vk.unit).Style(style.Align(style.Baseline))
+							row := ui.Row().Key(vk.key+"\x00"+vk.unit).Style(style.Align(style.Baseline), style.MinHeight(statLineH))
 							a.restFadeTransition(row)
 							row.Children(func() {
 								if vk.key == "live" {
-									ui.Text(liveValMemo.Get).Style(metaTextStyle(statSize), style.FontWeight(600), style.TextColor(fg), style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1))
+									ui.Text(liveValMemo.Get).Style(metaTextStyle(statSize), style.FixedLineHeight(statLineH), style.FontWeight(600), style.TextColor(fg), style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1))
 								} else {
-									metaText(vk.key, statSize).Style(style.FontWeight(600), style.TextColor(fg), style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1))
+									uikit.MetaText(vk.key, statSize).Style(style.FixedLineHeight(statLineH), style.FontWeight(600), style.TextColor(fg), style.SingleLine(true), style.Ellipsis("…"), style.Shrink(1))
 									ui.DynamicOn(suffixMemo.Get, func(suffix string) {
 										if suffix == "" {
 											return
 										}
-										el := metaText(suffix, statSize).Key("sfx:"+suffix).Style(
+										el := uikit.MetaText(suffix, statSize).Key("sfx:"+suffix).Style(
+											style.FixedLineHeight(statLineH),
 											style.FontWeight(600),
 											style.TextColor(fg),
 											style.SingleLine(true),
@@ -962,7 +1049,7 @@ func (a *App) pageBand(layoutFn func() heroLayout, hcLive *heroColorsLive) {
 									})
 								}
 								if vk.unit != "" {
-									metaText(vk.unit, 14).Style(style.TextColor(func() style.Color {
+									uikit.MetaText(vk.unit, statUnitSize).Style(style.FixedLineHeight(statLineH), style.TextColor(func() style.Color {
 										return hcLive.meta.Get().Alpha(0.8)
 									}))
 								}
@@ -1040,22 +1127,22 @@ func (a *App) pageBand(layoutFn func() heroLayout, hcLive *heroColorsLive) {
 // the four figures are pageFigures.
 func (a *App) pageHead(l heroLayout, p *store.AlbumPage, j *store.Job, pal Palette, hc heroColors, hcLive *heroColorsLive) heroSpec {
 	album := p.ID != ""
-	f := albumOf(p)
+	f := uikit.AlbumOf(p)
 	h := heroSpec{colors: hc, live: hcLive}
 	var kind string
 	switch {
 	case album && p.Kind() == domain.ResourcePlaylist:
-		kind, h.title, h.byline.text = "Playlist", f.title, f.artist
+		kind, h.title, h.byline.Text = "Playlist", f.Title, f.Artist
 	case album:
-		kind, h.title = store.AlbumKind(f.title)
-		h.byline.text = f.artist
+		kind, h.title = store.AlbumKind(f.Title)
+		h.byline.Text = f.Artist
 		if p.Status == store.SearchReady {
 			al := p.Album
-			h.byline.storefront = cmp.Or(al.Storefront, p.Storefront, store.LinkStorefront(al.ArtistURL))
-			h.byline = h.byline.withCredits(al.ArtistCredits)
+			h.byline.Storefront = cmp.Or(al.Storefront, p.Storefront, store.LinkStorefront(al.ArtistURL))
+			h.byline = h.byline.WithCredits(al.ArtistCredits)
 		}
 	default:
-		kind, h.title, h.byline.text = j.Kind(), j.Name(), j.By()
+		kind, h.title, h.byline.Text = j.Kind(), j.Name(), j.By()
 	}
 	h.kicker = locales.MediaKind(kind)
 	if !album && j.IsMusicVideo() {
@@ -1071,13 +1158,13 @@ func (a *App) pageHead(l heroLayout, p *store.AlbumPage, j *store.Job, pal Palet
 		it = firstWithSpec(j)
 	}
 	if it != nil {
-		h.quality, h.hi = qualitySpec(it.Codec, it.BitDepth, it.SampleRate, it.Bitrate)
-	} else if hints := qualityHints(f.traits); len(hints) > 0 {
-		h.quality, h.hi, h.hints = localizeQualityHint(hints[0]), hints[0] == "Hi-Res Lossless", hints[1:]
+		h.quality, h.hi = uikit.QualitySpec(it.Codec, it.BitDepth, it.SampleRate, it.Bitrate)
+	} else if hints := uikit.QualityHints(f.Traits); len(hints) > 0 {
+		h.quality, h.hi, h.hints = uikit.LocalizeQualityHint(hints[0]), hints[0] == "Hi-Res Lossless", hints[1:]
 	}
 	h.alacBadge, h.alacWarn = albumALACStatusBadge(p, j)
 	h.fallbackBadge, h.fallbackWarn = albumFallbackBadge(p, j)
-	h.explicit = f.explicit
+	h.explicit = f.Explicit
 	return h
 }
 
@@ -1127,7 +1214,7 @@ func (c *figWidthCache) fitsRelease(full, year, suffix string, size, colW float3
 			return ok
 		}
 	}
-	st := style.Of(metaStyle(size), style.FontWeight(600), style.SingleLine(true))
+	st := style.Of(uikit.MetaStyle(size), style.FontWeight(600), style.SingleLine(true))
 	fullW := max(
 		ui.ShapeText(full, st, 0).Width,
 		ui.ShapeText(year, st, 0).Width+ui.ShapeText(suffix, st, 0).Width,
@@ -1243,7 +1330,7 @@ func (a *App) pageFiguresWith(l heroLayout, p *store.AlbumPage, j *store.Job, f 
 	}
 	hit := a.albumPageHit(p)
 	mark, _ := s.HitMark(hit)
-	displayTracks := max(f.tracks, p.Hit.TrackCount)
+	displayTracks := max(f.Tracks, p.Hit.TrackCount)
 	if a.fromLibraryAlbum && p.Status != store.SearchReady {
 		displayTracks = 0
 	}
@@ -1296,7 +1383,7 @@ func (a *App) pageFiguresWith(l heroLayout, p *store.AlbumPage, j *store.Job, f 
 		}
 		return []figure{{name: locales.AlbumFigureArtists(), value: count}, length, where, n}
 	}
-	return []figure{a.releaseFigureWith(l, f.releaseDate, wc), {name: locales.AlbumFigureGenre(), value: firstNonEmptyStr(f.genre, "—")}, length, n}
+	return []figure{a.releaseFigureWith(l, f.ReleaseDate, wc), {name: locales.AlbumFigureGenre(), value: uikit.FirstNonEmptyStr(f.Genre, "—")}, length, n}
 }
 
 // jobTracks is how many of a run's tracks are on disk and how many it
@@ -1530,7 +1617,7 @@ func (a *App) ToggleReleaseDateFormat() {
 	next := a.Settings
 	next.ReleaseDateFull = !next.ReleaseDateFull
 	a.Settings = next
-	a.set.draft.ReleaseDateFull = next.ReleaseDateFull
+	a.set.Draft.ReleaseDateFull = next.ReleaseDateFull
 	if a.PageMotion {
 		a.beginMotionCapture("Release date", max(260*time.Millisecond, a.tune.scaleDuration(statSuffixTransitionSpec.Animation.Duration)+80*time.Millisecond))
 	}
@@ -1555,10 +1642,8 @@ func (a *App) releaseFigureWith(l heroLayout, raw string, wc *figWidthCache) fig
 	if !hasDetail || suffix == "" {
 		return figure{name: locales.AlbumFigureReleased(), value: year}
 	}
-	size, band := float32(22), min(float32(heroBand), l.width)
-	if l.compact {
-		size = 18
-	}
+	size, _ := l.statMetrics()
+	band := min(float32(heroBand), l.width)
 	colW := (band - 3*heroGap) / 4
 	if a.isPhone() {
 		size = 16
@@ -1591,10 +1676,8 @@ func (a *App) regionFigureWith(l heroLayout, sf string, wc *figWidthCache) figur
 	if sf == "" {
 		return figure{name: locales.AlbumFigureRegion(), value: "—"}
 	}
-	size, band := float32(22), min(float32(heroBand), l.width)
-	if l.compact {
-		size = 18
-	}
+	size, _ := l.statMetrics()
+	band := min(float32(heroBand), l.width)
 	name := region.Name(sf)
 	colW := (band - 3*heroGap) / 4
 	if a.isPhone() {
@@ -1640,7 +1723,7 @@ func (a *App) pageActions(p *store.AlbumPage, j *store.Job, hc *ui.Memo[heroColo
 		if standaloneMV {
 			return videoTheaterTopBtn(text, ic, off)
 		}
-		return buttonOff(buttonOnArt, text, ic, off)
+		return uikit.ButtonOff(buttonOnArt, text, ic, off)
 	}
 	if link := a.pageURL(p, j); link != "" {
 		if !standaloneMV {
@@ -1681,7 +1764,7 @@ func (a *App) pageActions(p *store.AlbumPage, j *store.Job, hc *ui.Memo[heroColo
 					if busy {
 						lbl = locales.ActionRepairingALAC()
 					}
-					buttonRooms(buttonOnArt, lbl, icBolt, busy, locales.ActionRepairALAC(), locales.ActionRepairingALAC()).OnClick(func() {
+					uikit.ButtonRooms(buttonOnArt, lbl, icBolt, busy, locales.ActionRepairALAC(), locales.ActionRepairingALAC()).OnClick(func() {
 						if !live || a.sig.albumRepairingID.Peek() != "" || recID == "" {
 							return
 						}
@@ -1783,10 +1866,10 @@ func (a *App) pageActions(p *store.AlbumPage, j *store.Job, hc *ui.Memo[heroColo
 			case mark == store.MarkDone:
 				again()
 			case mark == store.MarkPartial:
-				artButtonFn(locales.AlbumDownloadRest(), func() style.Color { return hc.Get().title }, func() style.Color { return hc.Get().ink }).Label(locales.AlbumDownloadRestLabel(h.Name)).OnClick(downloadLive(false))
+				uikit.ArtButtonFn(locales.AlbumDownloadRest(), func() style.Color { return hc.Get().title }, func() style.Color { return hc.Get().ink }).Label(locales.AlbumDownloadRestLabel(h.Name)).OnClick(downloadLive(false))
 			case mark == store.MarkActive:
 				// The record names a run the store does not hold.
-				pill(pillRun, icDown, locales.TileInQueue())
+				uikit.Pill(pillRun, icDown, locales.TileInQueue())
 			case mark == store.MarkPaused:
 				button(buttonOnArt, locales.ActionResume(), nil).Label(locales.AlbumResumeLabel(h.Name)).OnClick(func() {
 					if !live {
@@ -1795,9 +1878,9 @@ func (a *App) pageActions(p *store.AlbumPage, j *store.Job, hc *ui.Memo[heroColo
 					a.download(curHit())
 				})
 			case wait:
-				pill(pillWait, nil, locales.LinkStarting())
+				uikit.Pill(pillWait, nil, locales.LinkStarting())
 			default:
-				artButtonFn(locales.ActionDownload(), func() style.Color { return hc.Get().title }, func() style.Color { return hc.Get().ink }).Label(locales.TileDownloadItem(h.Name)).OnClick(downloadLive(false))
+				uikit.ArtButtonFn(locales.ActionDownload(), func() style.Color { return hc.Get().title }, func() style.Color { return hc.Get().ink }).Label(locales.TileDownloadItem(h.Name)).OnClick(downloadLive(false))
 			}
 		})
 		return
@@ -1888,11 +1971,13 @@ func (a *App) titleActionsBar(liveFn func() bool) {
 		show         bool
 		live         bool
 		phone        bool
+		openedByJob  bool
 		pageID       string
 		hitURL       string
 		hitName      string
 		jobID        string
 		jobStatus    domain.JobStatus
+		previewOnly  bool
 		accountIssue store.AccountIssueKind
 		accountName  string
 		hasRes       bool
@@ -1931,19 +2016,21 @@ func (a *App) titleActionsBar(liveFn func() bool) {
 		since, starting := s.Search.Starting[store.HitKey(h)]
 		wait := (p.ID != "" || (j != nil && j.IsMusicVideo())) && a.waited(starting, since)
 		ak := actionsKey{
-			show:    true,
-			live:    live,
-			phone:   a.isPhone(),
-			pageID:  p.ID,
-			hitURL:  h.URL,
-			hitName: h.Name,
-			link:    link,
-			copied:  copied,
-			wait:    wait,
+			show:        true,
+			live:        live,
+			phone:       a.isPhone(),
+			openedByJob: a.openedByJob,
+			pageID:      p.ID,
+			hitURL:      h.URL,
+			hitName:     h.Name,
+			link:        link,
+			copied:      copied,
+			wait:        wait,
 		}
 		if j != nil {
 			ak.jobID = j.ID
 			ak.jobStatus = j.Status
+			ak.previewOnly = j.PreviewOnly
 			if j.Status == domain.JobFailed {
 				ak.accountIssue, ak.accountName = store.ClassifyJobAccountIssue(j)
 			}
@@ -2127,9 +2214,9 @@ func (a *App) pageHeroActionsMobile(hcLive *heroColorsLive) {
 						return
 					}
 					if index, item := a.firstPlayable(); index >= 0 {
-						a.Player.playAll(a.albumQueue(index))
+						a.Player.PlayAll(a.albumQueue(index))
 					} else if item != "" {
-						a.Player.playAll(a.jobQueue(item))
+						a.Player.PlayAll(a.jobQueue(item))
 					}
 				})
 			}
@@ -2235,9 +2322,10 @@ func (a *App) pageActionsMobile(p *store.AlbumPage, j *store.Job, _ *ui.Memo[her
 		issue, acctName = store.ClassifyJobAccountIssue(j)
 	}
 	hasRetryZip := j != nil && j.Status == domain.JobCompleted && a.BrowserFiles != nil && a.BrowserFiles.RetryZip != nil && a.BrowserFiles.RetryZip(j.ID) != nil
+	hasOpenCollection := a.openedByJob && j != nil && p.ID != "" && !standaloneMV
 	hasDelete := j != nil && j.Status.IsTerminal()
 
-	if link != "" || canCancel || canAgain || hasReveal || issue != store.AccountIssueNone || hasRetryZip || hasDelete {
+	if link != "" || canCancel || canAgain || hasReveal || hasOpenCollection || issue != store.AccountIssueNone || hasRetryZip || hasDelete {
 		var more ui.Element
 		if standaloneMV {
 			more = videoTheaterTopBtn("", icMore, false)
@@ -2249,6 +2337,15 @@ func (a *App) pageActionsMobile(p *store.AlbumPage, j *store.Job, _ *ui.Memo[her
 		more.PopoverMenuButton(func(m *ui.Menu) {
 			if !live {
 				return
+			}
+			if hasOpenCollection {
+				openLbl := locales.ActionOpenAlbum()
+				if p.Kind() == domain.ResourcePlaylist {
+					openLbl = locales.ActionOpenPlaylist()
+				}
+				m.Item(openLbl).OnClick(func() {
+					a.OpenAlbumCatalog(a.albumPageHit(&s.Search.Album))
+				})
 			}
 			if canCancel {
 				m.Item(cancelWord(j)).OnClick(func() {
@@ -2360,37 +2457,51 @@ func (a *App) pageURL(p *store.AlbumPage, j *store.Job) string {
 }
 
 // openArtistDirect jumps to Home and opens artist h directly by its exact
-// Apple Music catalog ID, without running a name search. When jumping from a
-// non-Home screen (such as Queue or an Album page), it records the origin for
-// the Back button and clears any stale multiline pasted URLs on Home so the
-// old URL box doesn't pin above the artist shelf.
+// Apple Music catalog ID, without running a name search. It pushes the current
+// screen (including any source Album/Playlist and its scroll position) onto the
+// navigation return stack so Back walks cleanly back through multi-level
+// drill-downs.
 func (a *App) openArtistDirect(h client.SearchHit, storefront string) {
-	if h.ID == "" {
+	if h.ID == "" || a.SetupBlocksNavigation() {
 		return
 	}
+	a.cancelPendingRouteJob()
+	origin := a.leaveRoute(false)
 	prev := a.Screen
-	var prevTrail []Screen
-	var prevDetailID string
-	if prev == ScreenAlbum {
-		prevTrail = slices.Clone(a.trail)
-		prevDetailID = a.Store.DetailID
-	}
-	if prev != ScreenHome && len(a.Store.Omni.Links) > 0 {
+
+	if a.rootTab() != ScreenHome && len(a.Store.Omni.Links) > 0 {
 		a.Store.SetOmniText("")
 	}
 	a.searchSel, a.searchReveal, a.searchKeyed = "", false, false
 	a.backKeyed, a.focusArtistBack = false, false
+	a.clearPendingScroll("home-artist")
 	if st := a.scrolls["home-artist"]; st != nil {
 		st.ScrollTo(0, 0)
 	}
 	a.artistFly.reset()
 	a.artistFly.instant = true
-	a.Store.OpenArtistIn(h, storefront)
-	a.goScreen(ScreenHome, false)
-	if prev != ScreenHome {
-		a.artistReturn = prev
-		a.artistReturnTrail = prevTrail
-		a.artistReturnDetailID = prevDetailID
-		a.Sync()
+	a.mobileSettingsPending = ""
+	a.closeSidebarDrawer()
+	a.cancelSettingsWarm()
+	a.fly.instant = true
+	if prev == ScreenAlbum {
+		a.Store.CloseDetail()
 	}
+	if prev != ScreenLibrary {
+		a.Store.CloseLibrary()
+	}
+	if prev != ScreenSetup {
+		// Avoid duplicating the exact same artist if already viewing it.
+		sameArtist := origin.kind == navEntryArtist && origin.hit.ID == h.ID && origin.storefront == storefront
+		if !sameArtist {
+			a.pushNavEntry(origin)
+		}
+	}
+	if a.rootTab() == ScreenHome {
+		a.savedHomeView = nil
+	}
+	a.Store.OpenArtistIn(h, storefront)
+	a.focusField = false
+	a.setScreen(ScreenHome)
+	a.Sync()
 }

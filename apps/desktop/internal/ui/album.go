@@ -10,51 +10,28 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"amdl/apps/desktop/internal/store"
+	"amdl/apps/desktop/internal/ui/orderlist"
+	playerui "amdl/apps/desktop/internal/ui/player"
+	"amdl/apps/desktop/internal/ui/textmorph"
+	"amdl/apps/desktop/internal/ui/uikit"
 	"amdl/apps/desktop/locales"
 	"amdl/internal/client"
 	"amdl/internal/config"
 	"amdl/internal/domain"
 )
 
-// The album screen's track list, in DIPs. The album's songs, a download's own
-// tracks, and the loading skeleton share the same row metrics (trackInset,
-// trackPadY, trackNamesHeight, trackStateWidth, scrollGutter) so every column
-// and hairline keeps its exact place when the album is read.
-const (
-	// trackRowHeight matches a mounted track row: 2*trackInset(6) +
-	// 2*trackPadY(16) + trackNamesHeight(33) + bottom hairline(1) = 56 DIPs.
-	trackRowHeight = 56
-	// trackControl is the round control at a row's end.
-	trackControl = 28
-	// trackPadX is a track row's horizontal inset, trackNumber is the number's
-	// column, and trackLead is a row's room before its title: padding, number
-	// and gap.
-	trackPadX         = 4
-	trackNumber       = 28
-	trackNumberMobile = 22
-	trackLead         = trackPadX + trackNumber + 16
-	// trackLength is the length's column.
-	trackLength = 44
-	// trackNamesHeight is a title over the line under it: 17 for the title,
-	// 2 between, 14 for the line, as the type sets them.
-	trackNamesHeight = 33
-	// discRevealDuration is how long multi-disc section headers take to expand
-	// into place when a page transitions from an optimistic single-disc view.
-	discRevealDuration = 280 * time.Millisecond
-)
-
 var (
 	trackPaneTransitionSpec = ui.Transition{
-		Animation:    searchSwitchIn,
+		Animation:    uikit.SearchSwitchIn,
 		Opacity:      true,
 		Pose:         true,
-		ExitDuration: searchSwitchOut.Duration,
-		ExitEase:     searchSwitchOut.Ease,
+		ExitDuration: uikit.SearchSwitchOut.Duration,
+		ExitEase:     uikit.SearchSwitchOut.Ease,
 		ExitDelay:    -1,
 	}
-	trackPaneExit           = style.Exit(searchExitBlur)
+	trackPaneExit           = style.Exit(uikit.SearchExitBlur)
 	trackPaneTransitionAttr = style.Of(
-		fadeEnter,
+		uikit.FadeEnter,
 		trackPaneExit,
 		ui.Animate(&trackPaneTransitionSpec),
 	)
@@ -215,14 +192,14 @@ func (a *App) maybeStartDiscReveal(discCount int) {
 	}
 	var delay time.Duration
 	if optKind == "skeleton" {
-		delay = a.tune.scaleDuration(searchSwitchIn.Delay)
+		delay = a.tune.scaleDuration(uikit.SearchSwitchIn.Delay)
 	}
 	dur := a.tune.scaleDuration(discRevealDuration)
 	a.discReveal.start(c, delay, dur)
 	if !a.tune.rec.recording {
 		virtualDur := discRevealDuration + 80*time.Millisecond
 		if optKind == "skeleton" {
-			virtualDur += searchSwitchIn.Delay
+			virtualDur += uikit.SearchSwitchIn.Delay
 		}
 		a.beginMotionCapture("Disc headers", virtualDur)
 	}
@@ -243,7 +220,7 @@ func (a *App) trackPaneTransition(el ui.Element) {
 			return a.scaledAttr(
 				trackPaneTransitionAttr,
 				trackPaneTransitionSpec,
-				fadeEnter,
+				uikit.FadeEnter,
 				trackPaneExit,
 			)
 		}
@@ -258,15 +235,15 @@ func (a *App) trackSkeletonRow(i int) {
 			style.BorderColor(adaptiveInk.Line),
 			style.BorderWidth(0, 0, 1, 0),
 		).Children(func() {
-			ui.Row().Style(stTrackRow).Children(func() {
+			ui.Row().Style(uikit.StTrackRow).Children(func() {
 				ui.Row().Style(style.Width(trackNumber), style.Justify(style.Center)).Children(func() {
-					skeleton(18, 10)
+					uikit.Skeleton(18, 10)
 				})
 				ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.MinHeight(trackNamesHeight), style.Justify(style.Center)).Children(func() {
-					skeleton(float32(140+(i*53)%160), 11)
+					uikit.Skeleton(float32(140+(i*53)%160), 11)
 				})
 				ui.Row().Style(style.Width(trackLength), style.Justify(style.End)).Children(func() {
-					skeleton(32, 10)
+					uikit.Skeleton(32, 10)
 				})
 				ui.Box().Style(style.Width(trackStateWidth), style.Height(trackControl))
 			})
@@ -291,7 +268,7 @@ func (a *App) pageTracks(accent func() style.Color) {
 			return stageWidth(a.pageWidth())
 		}
 		return 0
-	}, orderMotion)
+	}, orderlist.OrderMotion)
 
 	type trackPaneKey struct {
 		state string
@@ -314,7 +291,7 @@ func (a *App) pageTracks(accent func() style.Color) {
 			return trackPaneKey{state: "ready", id: p.ID, gen: gen}
 		case len(items) > 0:
 			return trackPaneKey{state: "items", id: j.ID, gen: gen}
-		case p.ID != "" && p.Status == store.SearchFailed && j == nil:
+		case p.ID != "" && p.Status == store.SearchFailed && (j == nil || j.RecordOnly):
 			return trackPaneKey{state: "failed", id: p.ID, gen: gen}
 		default:
 			return trackPaneKey{state: "skeleton", id: p.ID, gen: gen}
@@ -413,6 +390,10 @@ func (a *App) albumListState(key string) *ui.ScrollState {
 		}
 		a.scrolls["album"] = a.albumList
 		a.scrollSeen["album"] = 0
+		if pending, ok := a.pendingScrolls["album"]; ok && pending.y > 0 && (pending.key == "" || key == "page:"+pending.key || key == pending.key) {
+			a.albumList.ScrollTo(0, pending.y)
+			a.scrollSeen["album"] = pending.y
+		}
 	}
 	return a.albumList
 }
@@ -438,6 +419,7 @@ func (a *App) albumTracks(accent func() style.Color, bar *ui.Animated) {
 		listKey = "page:" + a.pageKey
 	}
 	st := a.albumListState(listKey)
+	a.applyPendingScrollEffect("album", st)
 	live := &albumLiveCache{}
 
 	rows := ui.NewMemoFunc(func() []albumRow {
@@ -461,7 +443,88 @@ func (a *App) albumTracks(accent func() style.Color, bar *ui.Animated) {
 	}, slices.Equal)
 
 	ui.Box().Key("album-area").Style(style.Grow(1), style.MinHeight(0)).Children(func() {
-		list := ui.List(rows, func(r albumRow) string { return r.key }, func(r albumRow, _ ui.ListRow) {
+		listCtx := ui.Current()
+		rowEls := map[string]ui.Element{}
+		keptIdx := -1
+		pendingKey := ""
+		var pendingSeq uint64
+		var list *ui.ListElement[albumRow, string]
+		keepFn := func() []int {
+			if keptIdx >= 0 && keptIdx < len(ui.Untrack(rows.Get)) {
+				return []int{keptIdx}
+			}
+			return nil
+		}
+		focusRow := func(targetIdx int) {
+			cur := ui.Untrack(rows.Get)
+			if targetIdx < 0 || targetIdx >= len(cur) {
+				return
+			}
+			keptIdx = targetIdx
+			if list != nil {
+				list.Keep(keepFn)
+				list.ScrollTo(targetIdx, 0)
+			}
+			tk := cur[targetIdx].key
+			if el, ok := rowEls[tk]; ok && el.Valid() {
+				pendingKey = ""
+				el.Focus(ui.FocusOptions{PreventScroll: true, FocusVisible: true})
+				return
+			}
+			pendingKey = tk
+			pendingSeq = a.inputSeq
+		}
+		stepTrack := func(fromIdx, delta int) {
+			cur := ui.Untrack(rows.Get)
+			for i := fromIdx + delta; i >= 0 && i < len(cur); i += delta {
+				if cur[i].trackIdx >= 0 {
+					focusRow(i)
+					return
+				}
+			}
+		}
+		edgeTrack := func(last bool) {
+			cur := ui.Untrack(rows.Get)
+			if last {
+				for i := len(cur) - 1; i >= 0; i-- {
+					if cur[i].trackIdx >= 0 {
+						focusRow(i)
+						return
+					}
+				}
+				return
+			}
+			for i := range cur {
+				if cur[i].trackIdx >= 0 {
+					focusRow(i)
+					return
+				}
+			}
+		}
+		list = ui.List(rows, func(r albumRow) string { return r.key }, func(r albumRow, lr ui.ListRow) {
+			rowEl := lr.Element()
+			if r.trackIdx < 0 {
+				rowEl.TabStop(false)
+			} else {
+				rowEl.Focusable()
+				rowEls[r.key] = rowEl
+				ui.OnCleanup(func() {
+					if cur, ok := rowEls[r.key]; ok && cur == rowEl {
+						delete(rowEls, r.key)
+					}
+				})
+				if pendingKey == r.key {
+					wantSeq := pendingSeq
+					pendingKey = ""
+					if a.Screen == ScreenAlbum && !a.focusMovedAway(listCtx, wantSeq, list.Element) {
+						uikit.AfterNextFrame(func() {
+							if a.Screen == ScreenAlbum && rowEl.Valid() && !a.focusMovedAway(listCtx, wantSeq, list.Element) {
+								rowEl.Focus(ui.FocusOptions{PreventScroll: true, FocusVisible: true})
+							}
+						})
+					}
+				}
+			}
 			ui.Column().Style(style.Width(style.Fill), style.Padding(0, scrollGutter, 0, 0)).Children(func() {
 				if r.trackIdx < 0 {
 					top := float32(18)
@@ -492,10 +555,10 @@ func (a *App) albumTracks(accent func() style.Color, bar *ui.Animated) {
 								if p >= 1 {
 									return 1
 								}
-								return unit((p - 0.35) / 0.65)
+								return textmorph.Unit((p - 0.35) / 0.65)
 							}),
 						).Children(func() {
-							label(locales.AlbumDiscNumber(r.disc))
+							uikit.Label(locales.AlbumDiscNumber(r.disc))
 						})
 					})
 					return
@@ -512,6 +575,55 @@ func (a *App) albumTracks(accent func() style.Color, bar *ui.Animated) {
 					}
 					return client.AlbumTrack{ID: r.trackID}
 				}
+				rowEl.OnKey(func(k ui.KeyEvent) bool {
+					if k.Mods != 0 {
+						return false
+					}
+					switch k.Key {
+					case ui.KeyDown:
+						stepTrack(lr.Index(), 1)
+						return true
+					case ui.KeyUp:
+						stepTrack(lr.Index(), -1)
+						return true
+					case ui.KeyHome:
+						edgeTrack(false)
+						return true
+					case ui.KeyEnd:
+						edgeTrack(true)
+						return true
+					case ui.KeyEnter:
+						if !rowEl.Focused() {
+							return false
+						}
+						if a.Player != nil {
+							t := ui.Untrack(lookupTrack)
+							restricted := playerui.AlbumTrackRightsRestricted(t, nil)
+							if t.Kind == "music-video" {
+								if a.Player.CanPlayVideo() && !restricted {
+									a.playAlbum(r.trackIdx)
+								}
+							} else if a.Player.Enabled() && playerui.IsPlayableAlbumTrack(t) && !restricted {
+								entry := playerui.AlbumEntry(s.Search.Album.ID, r.trackIdx)
+								if a.Player.MatchesTrack(t.ID, entry, a.isFirstAlbumTrackOccurrence(r.trackIdx, t.ID)) {
+									a.Player.Toggle()
+								} else {
+									a.playAlbum(r.trackIdx)
+								}
+							}
+						}
+						return true
+					case ui.KeySpace:
+						if !rowEl.Focused() {
+							return false
+						}
+						if !k.Repeat && a.Player != nil && a.Player.Active() {
+							a.Player.Toggle()
+						}
+						return true
+					}
+					return false
+				})
 				initial := ui.Untrack(lookupTrack)
 				a.trackLine(live, initial, func() client.AlbumTrack {
 					t := lookupTrack()
@@ -522,6 +634,7 @@ func (a *App) albumTracks(accent func() style.Color, bar *ui.Animated) {
 				}, r.key, r.trackIdx, accent, bar)
 			})
 		}).EstimatedRowHeight(trackRowHeight)
+		list.Keep(keepFn)
 		listEl := list.Style(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0), style.Bottom(0)).Key("album").TrackScroll(st)
 		if a.PageMotion {
 			list.Overscan(0)
@@ -529,7 +642,7 @@ func (a *App) albumTracks(accent func() style.Color, bar *ui.Animated) {
 		}
 		a.bindScrollbar(listEl)
 		a.watchScroll("album", st)
-		a.fadeEdgesSolid("album", listEl, st, detailGround, a.detailEdgeFadeOpacity)
+		a.fadeEdgesPanel(listEl, st)
 	})
 }
 
@@ -651,20 +764,6 @@ func (a *App) albumTrackLive(live *albumLiveCache, t client.AlbumTrack, trackIdx
 	return albumArtist, albumMark, listed, m, nextLit
 }
 
-// albumFacts are what the album screen shows of an album: the album once
-// read, else the hit it opened from.
-type albumFacts struct {
-	title, artist, artwork, genre, releaseDate string
-	traits                                     []string
-	explicit                                   bool
-	tracks                                     int
-	pal                                        Palette
-	// motion is the album's motion cover once it is read, and motionPal
-	// that cover's own palette (jobPalette says why).
-	motion    string
-	motionPal Palette
-}
-
 // albumPageHit returns p.Hit enriched with the resolved release track count
 // and audio traits once SearchReady, adding back WithheldCount when tracks come
 // from len(p.Album.Tracks) (available tracks) so MarkTotal never subtracts
@@ -689,35 +788,6 @@ func (a *App) albumPageHit(p *store.AlbumPage) client.SearchHit {
 		}
 	}
 	return h
-}
-
-func albumOf(p *store.AlbumPage) albumFacts {
-	h := p.Hit
-	f := albumFacts{title: h.Name, artist: h.ArtistName, artwork: h.ArtworkURL, genre: h.Genre, traits: h.AudioTraits,
-		explicit: h.ContentRating == "explicit", tracks: h.TrackCount, pal: hitPalette(h)}
-	date := h.ReleaseDate
-	if p.Status == store.SearchReady {
-		al := p.Album
-		f.title = firstNonEmptyStr(al.Title, f.title)
-		f.artist = firstNonEmptyStr(al.ArtistName, f.artist)
-		f.artwork = firstNonEmptyStr(al.ArtworkURL, f.artwork)
-		f.genre = firstNonEmptyStr(al.Genre, f.genre)
-		date = firstNonEmptyStr(al.ReleaseDate, date)
-		if len(al.AudioTraits) > 0 {
-			f.traits = al.AudioTraits
-		}
-		f.explicit = f.explicit || al.ContentRating == "explicit"
-		f.tracks = len(al.Tracks)
-		if pal := ParsePalette(al.ArtworkBgColor, al.ArtworkTextColor1, al.ArtworkTextColor2, al.ArtworkTextColor3, al.ArtworkTextColor4); pal.OK {
-			f.pal = pal
-		}
-		if f.motion = al.MotionArtworkURL; f.motion != "" {
-			f.motionPal = ParsePalette(al.MotionArtworkBgColor, al.MotionArtworkTextColor1, al.MotionArtworkTextColor2, al.MotionArtworkTextColor3, al.MotionArtworkTextColor4)
-		}
-	}
-	f.releaseDate = date
-	f.title = firstNonEmptyStr(f.title, locales.KindAlbum())
-	return f
 }
 
 // releaseDateForms formats an ISO-8601 release date into its dot-separated
@@ -857,7 +927,7 @@ func (a *App) trackLine(live *albumLiveCache, initial client.AlbumTrack, curTrac
 			bgKind:     bg,
 			hoverable:  !lit && m.mark == store.MarkNone && m.item == nil && t.State != domain.AudioUnavailable && !wait && !queued,
 			doneNum:    m.mark == store.MarkDone,
-			restricted: albumTrackRightsRestricted(t, m.item),
+			restricted: playerui.AlbumTrackRightsRestricted(t, m.item),
 			subCol:     subCol,
 			stateMode:  mode,
 			stateDisp:  disp,
@@ -937,7 +1007,7 @@ func (a *App) trackLine(live *albumLiveCache, initial client.AlbumTrack, curTrac
 		style.BorderWidth(0, 0, 1, 0),
 	).Children(func() {
 		row := ui.Row().Style(
-			stTrackRow,
+			uikit.StTrackRow,
 			style.Background(func() style.Color {
 				switch bgMemo.Get() {
 				case 2:
@@ -951,7 +1021,7 @@ func (a *App) trackLine(live *albumLiveCache, initial client.AlbumTrack, curTrac
 			style.When(hoverableMemo.Get, style.Hover(style.Background(adaptiveInk.Fg.Alpha(0.055)))),
 		).Group()
 		row.Children(func() {
-			n := mono(strconv.Itoa(initial.TrackNumber), 12).Style(
+			n := uikit.Mono(strconv.Itoa(initial.TrackNumber), 12).Style(
 				style.TextColor(func() style.Color {
 					if doneNumMemo.Get() {
 						return adaptiveInk.Muted
@@ -961,7 +1031,7 @@ func (a *App) trackLine(live *albumLiveCache, initial client.AlbumTrack, curTrac
 				style.Width(trackNumber), style.TextAlign(style.Center),
 			)
 			if initial.Kind != "music-video" {
-				a.playerNumber(n, initial.ID, trackIdx, "", func() bool { return isPlayableAlbumTrack(curTrack()) && !restrictedMemo.Get() })
+				a.playerNumber(n, initial.ID, trackIdx, "", func() bool { return playerui.IsPlayableAlbumTrack(curTrack()) && !restrictedMemo.Get() })
 			} else {
 				a.embeddedVideoPlayable(initial.ArtworkURL, s.Search.Album.Album.ArtworkURL, initial.ID, trackIdx, "", func() bool { return !restrictedMemo.Get() })
 			}
@@ -1018,7 +1088,7 @@ func trackNamesStyledFn(title func() string, explicit bool, titleCol func() styl
 			}
 			ui.Text(title).Style(attrs...)
 			if explicit {
-				explicitBadge()
+				uikit.ExplicitBadge()
 			}
 		})
 		ui.Show(func() bool { return sub() != "" }, func() {
@@ -1030,12 +1100,12 @@ func trackNamesStyledFn(title func() string, explicit bool, titleCol func() styl
 // trackDuration is a song's length in its column, "" where it is not
 // known (songLength).
 func trackDuration(length string) {
-	mono(length, 12).Style(style.TextColor(adaptiveInk.Muted), style.Width(trackLength), style.TextAlign(style.End))
+	uikit.Mono(length, 12).Style(style.TextColor(adaptiveInk.Muted), style.Width(trackLength), style.TextAlign(style.End))
 }
 
 // trackDurationFn is trackDuration for a reactive length closure.
 func trackDurationFn(length func() string) {
-	monoFn(length, 12).Style(style.TextColor(adaptiveInk.Muted), style.Width(trackLength), style.TextAlign(style.End))
+	uikit.MonoFn(length, 12).Style(style.TextColor(adaptiveInk.Muted), style.Width(trackLength), style.TextAlign(style.End))
 }
 
 // waiting reports a track of a running job that has not started yet; nil
@@ -1049,7 +1119,7 @@ func waiting(it *domain.JobItem) bool {
 // touch devices where hover is unavailable.
 func (a *App) trackDownload(th client.SearchHit) {
 	b := ui.ButtonBase().Key("download").Style(
-		stTrackDownloadBtn,
+		uikit.StTrackDownloadBtn,
 		style.Dynamic(func() style.Attr {
 			if a.isPhone() {
 				return style.Of(
@@ -1096,7 +1166,7 @@ func (a *App) pageTracksMobile(accent func() style.Color) {
 			return trackPaneKey{state: "ready", id: p.ID}
 		case len(items) > 0:
 			return trackPaneKey{state: "items", id: j.ID}
-		case p.ID != "" && p.Status == store.SearchFailed && j == nil:
+		case p.ID != "" && p.Status == store.SearchFailed && (j == nil || j.RecordOnly):
 			return trackPaneKey{state: "failed", id: p.ID}
 		default:
 			return trackPaneKey{state: "skeleton", id: p.ID}
@@ -1134,7 +1204,7 @@ func (a *App) pageTracksMobile(accent func() style.Color) {
 							top = 4
 						}
 						ui.Row().Key(r.key).Style(style.Height(26), style.PaddingStart(trackNumberMobile+10), style.Margin(top, 0, 2, 0), style.Align(style.Center)).Children(func() {
-							label(locales.AlbumDiscNumber(r.disc))
+							uikit.Label(locales.AlbumDiscNumber(r.disc))
 						})
 						return
 					}
@@ -1208,12 +1278,12 @@ func (a *App) pageTracksMobile(accent func() style.Color) {
 							style.BorderColor(adaptiveInk.Line), style.BorderWidth(0, 0, 1, 0),
 						).Children(func() {
 							ui.Row().Style(style.Width(trackNumberMobile), style.Justify(style.Center)).Children(func() {
-								skeleton(16, 10)
+								uikit.Skeleton(16, 10)
 							})
 							ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0)).Children(func() {
-								skeleton(float32(120+(i*37)%110), 11)
+								uikit.Skeleton(float32(120+(i*37)%110), 11)
 							})
-							skeleton(30, 10)
+							uikit.Skeleton(30, 10)
 						})
 					}
 				})
@@ -1333,7 +1403,7 @@ func (a *App) trackLineMobile(live *albumLiveCache, initial client.AlbumTrack, c
 		return mobileMeta{
 			bgKind:     bg,
 			doneNum:    m.mark == store.MarkDone,
-			restricted: albumTrackRightsRestricted(t, m.item),
+			restricted: playerui.AlbumTrackRightsRestricted(t, m.item),
 			subCol:     subCol,
 			stateMode:  mode,
 			stateDisp:  disp,
@@ -1369,12 +1439,12 @@ func (a *App) trackLineMobile(live *albumLiveCache, initial client.AlbumTrack, c
 	dur := a.songLength(initial.DurationMS)
 
 	canPlay := func() bool {
-		return a.Player != nil && a.Player.Enabled() && isPlayableAlbumTrack(curTrack()) && !metaMemo.Get().restricted
+		return a.Player != nil && a.Player.Enabled() && playerui.IsPlayableAlbumTrack(curTrack()) && !metaMemo.Get().restricted
 	}
-	entry := albumEntry(a.Store.Search.Album.ID, trackIdx)
+	entry := playerui.AlbumEntry(a.Store.Search.Album.ID, trackIdx)
 	firstOccurrence := a.isFirstAlbumTrackOccurrence(trackIdx, initial.ID)
 	isCurrent := func() bool {
-		return a.Player != nil && a.Player.matchesTrack(initial.ID, entry, firstOccurrence)
+		return a.Player != nil && a.Player.MatchesTrack(initial.ID, entry, firstOccurrence)
 	}
 
 	ui.Column().Key(rowKey).Style(
@@ -1425,13 +1495,13 @@ func (a *App) trackLineMobile(live *albumLiveCache, initial client.AlbumTrack, c
 					return
 				}
 				if isCurrent() {
-					a.Player.toggle()
+					a.Player.Toggle()
 				} else {
 					a.playAlbum(trackIdx)
 				}
 			})
 			rowBtn.Children(func() {
-				mono(strconv.Itoa(initial.TrackNumber), 12).Style(
+				uikit.Mono(strconv.Itoa(initial.TrackNumber), 12).Style(
 					style.TextColor(func() style.Color {
 						if isCurrent() {
 							return adaptiveInk.Accent
@@ -1465,7 +1535,7 @@ func (a *App) trackLineMobile(live *albumLiveCache, initial client.AlbumTrack, c
 							}),
 						)
 						if initial.ContentRating == "explicit" {
-							explicitBadge()
+							uikit.ExplicitBadge()
 						}
 					})
 					ui.Show(func() bool { return subTextMemo.Get() != "" }, func() {
@@ -1491,7 +1561,7 @@ func (a *App) trackLineMobile(live *albumLiveCache, initial client.AlbumTrack, c
 					})
 				})
 				if dur != "" {
-					mono(dur, 11.5).Style(style.TextColor(adaptiveInk.Muted), style.NoShrink(true))
+					uikit.Mono(dur, 11.5).Style(style.TextColor(adaptiveInk.Muted), style.NoShrink(true))
 				}
 			})
 			ui.DynamicOn(func() uint8 { return metaMemo.Get().stateMode }, func(mode uint8) {

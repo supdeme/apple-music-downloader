@@ -3,7 +3,6 @@ package ui
 import (
 	"cmp"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"time"
@@ -14,27 +13,13 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"amdl/apps/desktop/internal/store"
+	"amdl/apps/desktop/internal/ui/orderlist"
+	"amdl/apps/desktop/internal/ui/uikit"
 	"amdl/apps/desktop/internal/widgets"
 	"amdl/apps/desktop/locales"
 	"amdl/internal/client"
 	"amdl/internal/domain"
 	"amdl/internal/format"
-)
-
-// The result grids, in DIPs.
-const (
-	// tileGap is the room between tiles, and tileMin the narrowest tile
-	// before a row holds one fewer.
-	tileGap = 16
-	tileMin = 160
-	// songMin is the narrowest song card before a row holds one fewer.
-	songMin = 300
-	// songHeight is a song card's height around its padTile-inset cover.
-	songHeight         = 64
-	videoTileMin       = 260
-	videoRadius        = 14
-	videoCaptionGap    = 9
-	videoCaptionHeight = 40
 )
 
 // A video always keeps its landscape column.
@@ -46,48 +31,8 @@ func groupColumns(group string, width float32) int {
 	case "songs":
 		return songColumns(width)
 	default:
-		return tileColumns(width)
+		return uikit.TileColumns(width)
 	}
-}
-
-// tileColumns is how many tiles a row width wide holds (at least two on
-// narrow phone screens under 520 DIP, three otherwise).
-func tileColumns(width float32) int { return tileFit(width, tileMin) }
-
-func tileFit(width, min float32) int {
-	minCols := 3
-	if width < 520 {
-		minCols = 2
-	}
-	return max(minCols, int((width+tileGap)/(min+tileGap)))
-}
-
-// gridCellWidth returns the largest float32 width for cols cells separated by
-// gap whose running float32 sum never exceeds width, matching flex Wrap's
-// left-to-right accumulation so float32 rounding never wraps the last cell onto
-// a new row.
-func gridCellWidth(width, gap float32, cols int) float32 {
-	if cols <= 1 {
-		return width
-	}
-	w := (width - float32(cols-1)*gap) / float32(cols)
-	fits := func(cell float32) bool {
-		sum := cell
-		for i := 1; i < cols; i++ {
-			sum += gap
-			sum += cell
-		}
-		return sum <= width
-	}
-	for w > 0 && !fits(w) {
-		w = math.Nextafter32(w, 0)
-	}
-	return w
-}
-
-// tileSize is the width of one tile in a row filling width at tileColumns(width).
-func tileSize(width float32) float32 {
-	return gridCellWidth(width, tileGap, tileColumns(width))
 }
 
 // songGap is the room between song cards.
@@ -239,10 +184,8 @@ func searchGridRowMatchesSel(r searchGridRow, sel string) bool {
 }
 
 // virtualGridList renders a responsive multi-column grid of search or artist
-// hits as row-chunked virtualized ui.List rows inside an outer ScrollView
-// (home-body / home-artist) via MadeWhileShown. Only rows within a screen of
-// the visible viewport (plus any keyboard-selected row kept for ScrollIntoView)
-// are mounted; cover shadows remain unclipped via Overflow(Visible).
+// hits as ui.List rows in the home or artist scroll view. Only nearby,
+// selected or focused cards stay mounted.
 func (a *App) virtualGridList(
 	listKey, group string,
 	rowHits func() []client.SearchHit,
@@ -431,9 +374,9 @@ func (a *App) tileGrid(key string, hits func() []client.SearchHit, skelCount fun
 	sizeFn := func() float32 {
 		w := width()
 		if key == "music-videos" {
-			return gridCellWidth(w, tileGap, groupColumns(key, w))
+			return uikit.GridCellWidth(w, tileGap, groupColumns(key, w))
 		}
-		return tileSize(w)
+		return uikit.TileSize(w)
 	}
 	round := key == "artists"
 	skelN := func() int {
@@ -616,8 +559,8 @@ func (a *App) videoPoster(h client.SearchHit, size func() float32, click func())
 		)
 		open.Children(func() {
 			widgets.Cover{
-				HoldArt: a.holdArt, ArtKey: artKey, Placeholder: hitPalette(h).Bg,
-				Size: ui.Untrack(size), Wide: true, Radius: videoRadius, Color: 1, Border: lightCoverBorder(),
+				HoldArt: a.holdArt, ArtKey: artKey, Placeholder: uikit.HitPalette(h).Bg,
+				Size: ui.Untrack(size), Wide: true, Radius: videoRadius, Color: 1, Border: uikit.LightCoverBorder(),
 			}.ShowArtwork(func() (string, int) {
 				return h.ArtworkURL, a.tileArtPixels(c, size())
 			}).Style(mygostyle.Width(mygostyle.Fill), mygostyle.Height(mygostyle.Fill))
@@ -652,9 +595,9 @@ func videoCaption(h client.SearchHit, subtitle func() string, action func()) {
 	).Children(func() {
 		ui.Column().Style(mygostyle.Grow(1), mygostyle.Shrink(1), mygostyle.MinWidth(0), mygostyle.Gap(2)).Children(func() {
 			ui.Row().Style(mygostyle.Gap(6), mygostyle.Align(mygostyle.Center)).Children(func() {
-				tileTitle(h.Name, 1).Style(mygostyle.FontSize(14), mygostyle.Shrink(1))
+				uikit.TileTitle(h.Name, 1).Style(mygostyle.FontSize(14), mygostyle.Shrink(1))
 				if h.ContentRating == "explicit" {
-					explicitBadge()
+					uikit.ExplicitBadge()
 				}
 			})
 			ui.Text(subtitle).Style(appleTileSubtitle, mygostyle.FixedLineHeight(tileSubLineH), mygostyle.TextColor(adaptiveInk.Muted))
@@ -667,14 +610,14 @@ func videoSkeleton(slot int, size func() float32) {
 	ui.Column().Key(slot).Style(
 		mygostyle.Width(func() mygostyle.Length { return mygostyle.Px(size()) }), mygostyle.Gap(videoCaptionGap),
 	).Children(func() {
-		skeleton(1, 1).Style(mygostyle.Width(mygostyle.Fill), mygostyle.Radius(videoRadius),
+		uikit.Skeleton(1, 1).Style(mygostyle.Width(mygostyle.Fill), mygostyle.Radius(videoRadius),
 			mygostyle.Height(func() mygostyle.Length { return mygostyle.Px(size() * 9 / 16) }))
 		ui.Row().Style(mygostyle.Height(videoCaptionHeight), mygostyle.Align(mygostyle.Center)).Children(func() {
 			ui.Column().Style(mygostyle.Grow(1), mygostyle.Gap(8)).Children(func() {
-				skeleton(1, 11).Style(mygostyle.Width(func() mygostyle.Length { return mygostyle.Px(size() * .58) }))
-				skeleton(1, 9).Style(mygostyle.Width(func() mygostyle.Length { return mygostyle.Px(size() * .38) }))
+				uikit.Skeleton(1, 11).Style(mygostyle.Width(func() mygostyle.Length { return mygostyle.Px(size() * .58) }))
+				uikit.Skeleton(1, 9).Style(mygostyle.Width(func() mygostyle.Length { return mygostyle.Px(size() * .38) }))
 			})
-			skeleton(tileControlSize, tileControlSize).Style(mygostyle.Radius(radiusFull))
+			uikit.Skeleton(tileControlSize, tileControlSize).Style(mygostyle.Radius(radiusFull))
 		})
 	})
 }
@@ -691,27 +634,37 @@ func (a *App) videoSearchTile(h client.SearchHit, live func() client.SearchHit, 
 	}
 	card.Children(func() {
 		selected := func() bool { return a.sig.searchSelIdx.Is(hk) && a.sig.artistActive.Get() == inArtistLayer }
-		click := func() { a.actOnVideo(ui.Untrack(live)) }
-		open := a.videoPoster(h, size, click)
-		focusRingWhen(open, videoRadius, func() bool { return selected() && a.keyedRing() })
-		ui.Effect(func() {
-			if selected() {
-				_ = a.sig.searchReveal.Get()
-				if a.searchReveal {
-					card.ScrollIntoView(ui.ScrollIntoViewOptions{})
-					a.searchReveal = false
-				}
+		isRoving := func() bool { return a.sig.rovingHitIdx.Is(hk) && a.sig.artistActive.Get() == inArtistLayer }
+		var open ui.Element
+		openClick := func() {
+			a.rememberSearchDetailReturn(hk, inArtistLayer, open.FocusVisible())
+			a.actOnVideo(ui.Untrack(live))
+		}
+		actionClick := func() {
+			a.rememberSearchDetailReturn(hk, inArtistLayer, open.FocusVisible())
+			a.actOnVideoDownload(ui.Untrack(live))
+		}
+		open = a.videoPoster(h, size, openClick).FocusRing(false)
+		if sub := a.tileLine(h); sub != "" {
+			open.Description(sub)
+		}
+		a.bindSearchHitCard(inArtistLayer, hk, open, card, selected, isRoving)
+		focusRingWhen(open, videoRadius, func() bool {
+			if !selected() {
+				return false
 			}
+			_ = a.sig.fly.Get()
+			return a.keyedRing() && open.Focused()
 		})
 		state := ui.NewMemo(func() tileControlKey {
 			_ = a.sig.revJobStatus.Get()
 			_ = a.sig.revRecords.Get()
 			mark, _ := a.Store.HitMark(live())
 			start, starting := a.Store.Search.Starting[hk]
-			return tileControlKey{mark: mark, wait: a.waited(starting, start)}
+			return tileControlKey{Mark: mark, Wait: a.waited(starting, start)}
 		})
 		videoCaption(h, func() string {
-			if state.Get().mark == store.MarkDone {
+			if state.Get().Mark == store.MarkDone {
 				if spec := a.savedVideoText(h.ID, a.Store.HitRecord(live())); spec != "" {
 					return videoFacts(h.ArtistName, spec)
 				}
@@ -720,19 +673,19 @@ func (a *App) videoSearchTile(h client.SearchHit, live func() client.SearchHit, 
 		}, func() {
 			label := func() string {
 				switch st := state.Get(); {
-				case st.mark == store.MarkDone:
+				case st.Mark == store.MarkDone:
 					return locales.TileInLibraryOpenLabel()
-				case st.mark == store.MarkActive:
+				case st.Mark == store.MarkActive:
 					return locales.TileInQueueOpenLabel()
-				case st.mark == store.MarkPaused:
+				case st.Mark == store.MarkPaused:
 					return locales.TilePausedClickResumeTip()
-				case st.wait:
+				case st.Wait:
 					return locales.LinkStarting()
 				default:
 					return a.tileActionLabel(tileLabelDownload, h.Name)
 				}
 			}
-			ui.ButtonBase().Key("action").Label(label).Tooltip(label).OnClick(click).Style(
+			ui.ButtonBase().Key("action").TabStop(false).Label(label).Tooltip(label).OnClick(actionClick).Style(
 				mygostyle.Width(tileControlSize), mygostyle.Height(tileControlSize), mygostyle.NoShrink(true),
 				mygostyle.Radius(radiusFull), mygostyle.Background(adaptiveInk.Wash),
 				mygostyle.Hover(mygostyle.Background(adaptiveInk.Track)), mygostyle.Cursor(mygostyle.CursorPointer),
@@ -741,13 +694,13 @@ func (a *App) videoSearchTile(h client.SearchHit, live func() client.SearchHit, 
 				ui.DynamicOn(state.Get, func(st tileControlKey) {
 					ic, ink := icDown, adaptiveInk.Fg
 					switch {
-					case st.mark == store.MarkDone:
+					case st.Mark == store.MarkDone:
 						ic, ink = icCheck, adaptiveInk.OK
-					case st.mark == store.MarkPaused:
+					case st.Mark == store.MarkPaused:
 						ic = icPause
-					case st.mark == store.MarkActive:
+					case st.Mark == store.MarkActive:
 						ic, ink = icClock, adaptiveInk.Accent
-					case st.wait:
+					case st.Wait:
 						ui.Spinner().Style(mygostyle.FontSize(16), mygostyle.TextColor(adaptiveInk.Muted))
 						return
 					}
@@ -772,7 +725,22 @@ func (a *App) savedVideoText(id string, mark *domain.ResourceMark) string {
 	return a.videoFileText(r, a.Store.LastRun(ref))
 }
 
+// actOnVideo opens the music video preview detail page (or its existing
+// download/library detail page when already active, paused, or saved) without
+// silently starting a download on card body click.
 func (a *App) actOnVideo(h client.SearchHit) {
+	mark, job := a.Store.HitMark(h)
+	switch mark {
+	case store.MarkActive, store.MarkDone, store.MarkPaused:
+		a.openVideoJob(h.ID, job, a.Store.HitRecord(h))
+	default:
+		a.openVideoPreview(h)
+	}
+}
+
+// actOnVideoDownload handles the explicit download icon button on an MV card,
+// enqueueing the download directly when not already active or completed.
+func (a *App) actOnVideoDownload(h client.SearchHit) {
 	mark, job := a.Store.HitMark(h)
 	switch mark {
 	case store.MarkActive, store.MarkDone:
@@ -784,12 +752,22 @@ func (a *App) actOnVideo(h client.SearchHit) {
 	}
 }
 
+func (a *App) openVideoPreview(h client.SearchHit) {
+	account := ""
+	if a.Screen == ScreenLibrary {
+		account = a.appleLibraryAccount()
+	}
+	a.openVideoPreviewFor(h, account)
+}
+
 func (a *App) openVideoJob(id, job string, mark *domain.ResourceMark) {
 	// Historical records may no longer have a run in the live snapshot.
 	// Use the queue's fallback fetch rather than offering to re-download.
 	r := &store.Record{Ref: domain.ResourceRef{Kind: domain.ResourceMusicVideo, ID: id}, ActiveJobID: job}
 	if mark != nil {
 		r.VideoFile = mark.File
+		r.Paused = mark.Paused
+		r.Rollup.State = mark.State
 	}
 	a.showDetails(r, nil, "")
 }
@@ -799,6 +777,61 @@ func (a *App) openVideoJob(id, job string, mark *domain.ResourceMark) {
 // and a playlist's downloads it, or opens the download a mark names; both
 // carry the best quality and one control, which downloads it or says it is
 // in the queue or the library (tileControl). An artist's opens its albums.
+// bindSearchHitCard wires a result card's primary button into the single-stop
+// roving tabindex group, real keyboard focus transfer, virtualized row reveal,
+// and 2D grid navigation keys.
+func (a *App) bindSearchHitCard(inArtistLayer bool, hk string, open, revealTarget ui.Element, isSelected, isRoving func() bool) {
+	c := ui.Current()
+	a.registerSearchHitEl(inArtistLayer, hk, open)
+	a.bindGridKeys(open)
+	open.TabStop(ui.Untrack(isRoving))
+	ui.Effect(func() {
+		open.TabStop(isRoving())
+	})
+	open.OnFocus(func(focused bool) {
+		if !focused {
+			if a.searchKeyed && !a.focusGrid && !a.resultsGridFocused() {
+				a.searchKeyed = false
+				a.syncSearchSel()
+			}
+			return
+		}
+		keyed := open.FocusVisible()
+		if a.searchSel != hk {
+			a.searchColAnchorSet = false
+			a.searchSel = hk
+			a.searchKeyed = keyed
+			a.syncSearchSel()
+			return
+		}
+		if a.searchKeyed != keyed {
+			a.searchKeyed = keyed
+			a.syncSearchSel()
+		}
+	})
+	ui.Effect(func() {
+		if !isSelected() {
+			return
+		}
+		_ = a.sig.searchReveal.Get()
+		_ = a.sig.gridFocusReq.Get()
+		_ = a.sig.fly.Get()
+		if a.artistFly.moving {
+			return
+		}
+		if a.searchReveal {
+			revealTarget.ScrollIntoView(ui.ScrollIntoViewOptions{})
+			a.searchReveal = false
+		}
+		if a.focusGrid {
+			a.focusGrid = false
+			if a.inputSeq == a.gridFocusSeq && !c.FocusInOverlay() && (!open.Focused() || !open.FocusVisible()) {
+				open.Focus(ui.FocusOptions{FocusVisible: true, PreventScroll: true})
+			}
+		}
+	})
+}
+
 func (a *App) hitTile(h client.SearchHit, liveHit func() client.SearchHit, key string, size func() float32, inArtistLayer bool, withCardMotion bool) {
 	hk, from := a.hitKey(h), a.hitFrom(h)
 	round := h.Type == "artist"
@@ -810,6 +843,9 @@ func (a *App) hitTile(h client.SearchHit, liveHit func() client.SearchHit, key s
 	}
 	isSelected := func() bool {
 		return a.sig.searchSelIdx.Is(hk) && a.sig.artistActive.Get() == inArtistLayer
+	}
+	isRoving := func() bool {
+		return a.sig.rovingHitIdx.Is(hk) && a.sig.artistActive.Get() == inArtistLayer
 	}
 
 	tileAttrs := []mygostyle.Attr{
@@ -838,25 +874,18 @@ func (a *App) hitTile(h client.SearchHit, liveHit func() client.SearchHit, key s
 				mygostyle.Radius(radius),
 				mygostyle.Shadow(mygostyle.BoxShadow{X: 0, Y: 12, Blur: 28, Spread: -14, Color: mygostyle.RGBA(0, 0, 0, 0.5)}),
 				mygostyle.Cursor(mygostyle.CursorPointer),
-			).Label(h.Name)
+			).Label(h.Name).FocusRing(false)
+			if sub := a.tileLine(h); sub != "" {
+				open.Description(sub)
+			}
+			a.bindSearchHitCard(inArtistLayer, hk, open, open, isSelected, isRoving)
 
 			focusRingWhen(open, radius, func() bool {
 				if !isSelected() {
 					return false
 				}
 				_ = a.sig.fly.Get()
-				return a.keyedRing() && !a.artistFly.moving
-			})
-			ui.Effect(func() {
-				if !isSelected() {
-					return
-				}
-				_ = a.sig.searchReveal.Get()
-				_ = a.sig.fly.Get()
-				if a.searchReveal && !a.artistFly.moving {
-					open.ScrollIntoView(ui.ScrollIntoViewOptions{})
-					a.searchReveal = false
-				}
+				return a.keyedRing() && open.Focused()
 			})
 
 			open.OnClick(func() {
@@ -867,9 +896,11 @@ func (a *App) hitTile(h client.SearchHit, liveHit func() client.SearchHit, key s
 					a.openArtist(cur, open.Bounds(), ui.Untrack(artPixels))
 					a.Sync()
 				case "album", "playlist":
+					a.rememberSearchDetailReturn(hk, inArtistLayer, open.FocusVisible())
 					a.openingFrom("hit:" + hk)
 					a.OpenAlbum(cur)
 				default:
+					a.rememberSearchDetailReturn(hk, inArtistLayer, open.FocusVisible())
 					a.openingFrom("hit:" + hk)
 					a.openOrDownload(cur)
 					a.Sync()
@@ -880,11 +911,11 @@ func (a *App) hitTile(h client.SearchHit, liveHit func() client.SearchHit, key s
 			// screen, which fades it out and back in as the page comes and
 			// goes, so the tile has it when the cover lands (flyCover).
 			open.Children(func() {
-				coverBorder := lightCoverBorder()
+				coverBorder := uikit.LightCoverBorder()
 				cover := widgets.Cover{
 					HoldArt:     a.holdArt,
 					ArtKey:      artKey,
-					Placeholder: hitPalette(h).Bg,
+					Placeholder: uikit.HitPalette(h).Bg,
 					Size:        ui.Untrack(size),
 					Radius:      radius,
 					Color:       1,
@@ -910,7 +941,7 @@ func (a *App) hitTile(h client.SearchHit, liveHit func() client.SearchHit, key s
 				if hints == "" {
 					return
 				}
-				hint := qualityHint(hints).Style(
+				hint := uikit.QualityHint(hints).Style(
 					mygostyle.Position(mygostyle.Absolute),
 					mygostyle.Left(8), mygostyle.Bottom(8),
 					mygostyle.MaxWidth(func() mygostyle.Length {
@@ -918,10 +949,10 @@ func (a *App) hitTile(h client.SearchHit, liveHit func() client.SearchHit, key s
 					}),
 				).PassThrough(true)
 				a.inScreen(ScreenHome, func() {
-					a.flySourceBadge(hint, from, partHint, func() ui.Element { return qualityHint(hints) })
+					a.flySourceBadge(hint, from, partHint, func() ui.Element { return uikit.QualityHint(hints) })
 				})
 			})
-			a.tileControlReactive(h, liveHit, func() bool { return hover.Get() || isSelected() }, nil)
+			a.tileControlReactive(h, liveHit, func() bool { return hover.Get() || (isSelected() && a.keyedRing()) }, nil, false)
 		})
 
 		textAttrs := []mygostyle.Attr{
@@ -937,9 +968,9 @@ func (a *App) hitTile(h client.SearchHit, liveHit func() client.SearchHit, key s
 				mygostyle.Gap(6), mygostyle.Align(mygostyle.Center),
 				mygostyle.MaxWidth(func() mygostyle.Length { return mygostyle.Px(size()) }),
 			).Children(func() {
-				tileTitle(hitName(h), 1).Style(mygostyle.Shrink(1))
+				uikit.TileTitle(uikit.HitName(h), 1).Style(mygostyle.Shrink(1))
 				if h.ContentRating == "explicit" {
-					explicitBadge()
+					uikit.ExplicitBadge()
 				}
 			})
 			if sub := a.tileLine(h); sub != "" {
@@ -953,52 +984,12 @@ func (a *App) hitTile(h client.SearchHit, liveHit func() client.SearchHit, key s
 	})
 }
 
-const (
-	tileTitleLineH = 18
-	tileSubLineH   = 17
-	tileTextGap    = 3
-	tileTextBlockH = tileTitleLineH + tileTextGap + tileSubLineH
-)
-
-// tileTitle is a tile's title under its cover, on up to lines lines.
-func tileTitle(name string, lines int) ui.Element {
-	if lines <= 1 {
-		return ui.Text(name).Style(
-			mygostyle.FontSize(13), mygostyle.FontWeight(600), mygostyle.FixedLineHeight(tileTitleLineH),
-			mygostyle.Ellipsis("…"), mygostyle.SingleLine(true),
-		)
-	}
-	return ui.Text(name).Style(
-		mygostyle.FontSize(13), mygostyle.FontWeight(600), mygostyle.FixedLineHeight(tileTitleLineH),
-		mygostyle.Ellipsis("…"), mygostyle.MaxLines(lines),
-	)
-}
-
-// qualityHint is a tile's glass pill of its best quality.
-func qualityHint(s string) ui.Element {
-	return ui.Row().Style(mygostyle.Height(22), mygostyle.Padding(0, 8, 0, 8), mygostyle.Radius(radiusInner), mygostyle.Align(mygostyle.Center)).Material(glass.Glass{}).
-		Children(func() { hintText(s, adaptiveInk.Fg) })
-}
-
-// hintText is what a quality hint says, in ink.
-func hintText(s string, ink mygostyle.Color) ui.Element {
-	return ui.Text(s).Style(mygostyle.FontSize(11), mygostyle.FontWeight(650), mygostyle.TextColor(ink), mygostyle.SingleLine(true), mygostyle.Ellipsis("…"), mygostyle.Shrink(1), mygostyle.MinWidth(0))
-}
-
-// tileControlSize is the round control in an album tile's corner.
-const tileControlSize = 32
-
-type tileControlKey struct {
-	mark store.MarkState
-	wait bool
-}
-
 // tileControlReactive is an album tile's one control, in its bottom corner: a
 // download button that shows while the tile is pointed at or chosen; the
 // queue's mark while a download of the album runs, which opens its page;
 // the library's check, which turns into a download button while pointed at,
 // to fetch the tracks missing from disk (those on disk are skipped).
-func (a *App) tileControlReactive(h client.SearchHit, liveHit func() client.SearchHit, shown func() bool, openActive func()) {
+func (a *App) tileControlReactive(h client.SearchHit, liveHit func() client.SearchHit, shown func() bool, openActive func(), tabStop bool) {
 	s := a.Store
 	hk, from := a.hitKey(h), a.hitFrom(h)
 
@@ -1054,19 +1045,19 @@ func (a *App) tileControlReactive(h client.SearchHit, liveHit func() client.Sear
 		_ = a.sig.revRecords.Get()
 		mark, _ := s.HitMark(liveHit())
 		startedAt, starting := s.Search.Starting[hk]
-		return tileControlKey{mark: mark, wait: a.waited(starting, startedAt)}
+		return tileControlKey{Mark: mark, Wait: a.waited(starting, startedAt)}
 	}, func(ck tileControlKey) {
 		look := markLook{ic: icDown, fg: adaptiveInk.Fg, glass: true}
 		switch {
-		case ck.wait:
+		case ck.Wait:
 			look.ic = nil
-		case ck.mark == store.MarkActive:
+		case ck.Mark == store.MarkActive:
 			look = markLook{bg: adaptiveInk.Accent, fg: adaptiveInk.AccentInk, ic: icDown}
-		case ck.mark == store.MarkPaused:
+		case ck.Mark == store.MarkPaused:
 			look = markLook{bg: adaptiveInk.Raise2, fg: adaptiveInk.Fg, ic: icPause, interactive: true}
-		case ck.mark == store.MarkPartial:
+		case ck.Mark == store.MarkPartial:
 			look.interactive = true
-		case ck.mark == store.MarkDone:
+		case ck.Mark == store.MarkDone:
 			look.interactive = true
 			look.ok = adaptiveInk.OK
 		default:
@@ -1080,7 +1071,7 @@ func (a *App) tileControlReactive(h client.SearchHit, liveHit func() client.Sear
 			mygostyle.Cursor(mygostyle.CursorPointer),
 			ui.LiveOpacity(shownOp),
 		}
-		if ck.mark == store.MarkPartial {
+		if ck.Mark == store.MarkPartial {
 			attrs = append(attrs,
 				mygostyle.PaddingX(func() float32 {
 					if partialText() != "" {
@@ -1099,20 +1090,20 @@ func (a *App) tileControlReactive(h client.SearchHit, liveHit func() client.Sear
 			attrs = append(attrs, mygostyle.Width(tileControlSize))
 		}
 
-		b := ui.ButtonBase().Key("control").Style(attrs...).
+		b := ui.ButtonBase().Key("control").TabStop(tabStop).Style(attrs...).
 			Hidden(func() bool { return shownOp.Get() < 0.01 }).
 			Label(func() string {
 				_ = a.sig.revSearch.Get()
 				_ = a.sig.revJobStatus.Get()
 				_ = a.sig.revRecords.Get()
 				switch {
-				case ck.wait:
+				case ck.Wait:
 					return a.tileActionLabel(tileLabelStarting, h.Name)
-				case ck.mark == store.MarkActive:
+				case ck.Mark == store.MarkActive:
 					return a.tileActionLabel(tileLabelInQueue, h.Name)
-				case ck.mark == store.MarkPaused:
+				case ck.Mark == store.MarkPaused:
 					return a.tileActionLabel(tileLabelPaused, h.Name)
-				case ck.mark == store.MarkPartial:
+				case ck.Mark == store.MarkPartial:
 					cur := liveHit()
 					r := s.HitRecord(cur)
 					done, total := 0, cur.TrackCount
@@ -1120,7 +1111,7 @@ func (a *App) tileControlReactive(h client.SearchHit, liveHit func() client.Sear
 						done, total = r.TracksDone, store.MarkTotal(r, cur.TrackCount)
 					}
 					return locales.TilePartialLabel(cur.Name, done, total)
-				case ck.mark == store.MarkDone:
+				case ck.Mark == store.MarkDone:
 					return a.tileActionLabel(tileLabelInLibraryAgain, h.Name)
 				default:
 					return a.tileActionLabel(tileLabelDownload, h.Name)
@@ -1130,7 +1121,7 @@ func (a *App) tileControlReactive(h client.SearchHit, liveHit func() client.Sear
 				_ = a.sig.revSearch.Get()
 				_ = a.sig.revJobStatus.Get()
 				_ = a.sig.revRecords.Get()
-				switch ck.mark {
+				switch ck.Mark {
 				case store.MarkActive:
 					return locales.TileInQueue()
 				case store.MarkPaused:
@@ -1161,10 +1152,10 @@ func (a *App) tileControlReactive(h client.SearchHit, liveHit func() client.Sear
 			a.flySourceBadge(b, from, partMark, func() ui.Element {
 				snap := look
 				snap.op = shownOp.Peek()
-				if ck.mark == store.MarkDone {
+				if ck.Mark == store.MarkDone {
 					snap.check = checkAnim.Peek()
 				}
-				if ck.mark == store.MarkPartial {
+				if ck.Mark == store.MarkPartial {
 					snap.text = ui.Untrack(partialText)
 				}
 				return snap.copy()
@@ -1195,7 +1186,7 @@ func (a *App) tileControlReactive(h client.SearchHit, liveHit func() client.Sear
 		})
 
 		b.Children(func() {
-			if ck.mark == store.MarkPartial {
+			if ck.Mark == store.MarkPartial {
 				ui.Show(func() bool { return partialText() != "" }, func() {
 					ui.Text(partialText).Style(
 						mygostyle.Font(MonoFont), mygostyle.FontSize(11), mygostyle.FontWeight(700),
@@ -1207,7 +1198,7 @@ func (a *App) tileControlReactive(h client.SearchHit, liveHit func() client.Sear
 			} else {
 				look.glyph()
 			}
-			if ck.mark == store.MarkDone {
+			if ck.Mark == store.MarkDone {
 				ui.Show(func() bool { return checkAnim.Get() > 0.001 }, func() {
 					ui.Box().Style(
 						mygostyle.Position(mygostyle.Absolute),
@@ -1283,7 +1274,7 @@ func (m markLook) style(el ui.Element) {
 
 func (m markLook) glyph() {
 	if m.text != "" {
-		mono(m.text, 11).Style(mygostyle.FontWeight(700), mygostyle.TextColor(m.fg), mygostyle.SingleLine(true))
+		uikit.Mono(m.text, 11).Style(mygostyle.FontWeight(700), mygostyle.TextColor(m.fg), mygostyle.SingleLine(true))
 		return
 	}
 	if m.ic == nil {
@@ -1346,7 +1337,7 @@ func (m markLook) copy() ui.Element {
 func (a *App) songGrid(group string, hits func() []client.SearchHit, skelCount func() int, width func() float32, inArtistLayer bool, stageExiting *ui.Signal[bool]) {
 	cw := func() float32 {
 		w := width()
-		return gridCellWidth(w, songGap, songColumns(w))
+		return uikit.GridCellWidth(w, songGap, songColumns(w))
 	}
 	skelN := func() int {
 		if skelCount == nil {
@@ -1491,50 +1482,43 @@ func (a *App) songCard(h client.SearchHit, liveHit func() client.SearchHit, key 
 	isSelected := func() bool {
 		return a.sig.searchSelIdx.Is(hk) && a.sig.artistActive.Get() == inArtistLayer
 	}
+	isRoving := func() bool {
+		return a.sig.rovingHitIdx.Is(hk) && a.sig.artistActive.Get() == inArtistLayer
+	}
 
 	cardAttrs := []mygostyle.Attr{
-		stSongCardBase,
+		uikit.StSongCardBase,
 		mygostyle.Width(func() mygostyle.Length { return mygostyle.Px(width()) }),
 	}
 	if withCardMotion && !inArtistLayer {
 		cardAttrs = append(cardAttrs, a.hitMotion())
 	}
 	card := ui.Row().Key(key).Style(cardAttrs...).Group()
-	focusRingWhen(card, radiusTile, func() bool {
-		if !isSelected() {
-			return false
-		}
-		_ = a.sig.fly.Get()
-		return a.keyedRing()
-	})
-	ui.Effect(func() {
-		if !isSelected() {
-			return
-		}
-		_ = a.sig.searchReveal.Get()
-		if a.searchReveal {
-			card.ScrollIntoView(ui.ScrollIntoViewOptions{})
-			a.searchReveal = false
-		}
-	})
 
 	card.Children(func() {
-		openBtn := ui.ButtonBase().Key("open").Style(
+		openBtn := ui.ButtonBase().Key("open").FocusRing(false).Style(
 			mygostyle.Grow(1), mygostyle.Shrink(1), mygostyle.MinWidth(0),
 			mygostyle.Gap(12), mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Start),
 			mygostyle.Cursor(mygostyle.CursorPointer),
 		).Label(a.tileActionLabel(tileLabelOpen, h.Name))
-		openBtn.OnClick(func() {
-			cur := ui.Untrack(liveHit)
-			mark, job := s.HitMark(cur)
-			a.openingFrom("song:" + hk)
-			a.openSongCard(cur, mark, job)
-			a.Sync()
+		if sub := a.songLine(h); sub != "" {
+			openBtn.Description(sub)
+		}
+		a.bindSearchHitCard(inArtistLayer, hk, openBtn, card, isSelected, isRoving)
+		focusRingWhen(card, radiusTile, func() bool {
+			if !isSelected() {
+				return false
+			}
+			_ = a.sig.fly.Get()
+			return a.keyedRing() && openBtn.Focused()
 		})
-		palette := hitPalette(h)
+		openBtn.OnClick(func() {
+			a.openSongCard(ui.Untrack(liveHit), inArtistLayer, openBtn.FocusVisible())
+		})
+		palette := uikit.HitPalette(h)
 		sleeve := a.recordSlip(card, palette)
 		openBtn.Children(func() {
-			coverBorder := lightCoverBorder()
+			coverBorder := uikit.LightCoverBorder()
 			cover := widgets.Cover{
 				ArtTemplate: h.ArtworkURL,
 				ArtPx:       96,
@@ -1564,7 +1548,7 @@ func (a *App) songCard(h client.SearchHit, liveHit func() client.SearchHit, key 
 						return cur.Name
 					}).Style(mygostyle.FontSize(13), mygostyle.FontWeight(600), mygostyle.Ellipsis("…"), mygostyle.SingleLine(true), mygostyle.Shrink(1))
 					if h.ContentRating == "explicit" {
-						explicitBadge()
+						uikit.ExplicitBadge()
 					}
 				})
 				ui.Text(func() string {
@@ -1588,7 +1572,7 @@ func (a *App) songCard(h client.SearchHit, liveHit func() client.SearchHit, key 
 			return mark, job, wait, startingOn
 		}
 
-		act := ui.ButtonBase().Key("action").Style(
+		act := ui.ButtonBase().Key("action").TabStop(false).Style(
 			mygostyle.Dynamic(func() mygostyle.Attr {
 				if a.isPhone() {
 					return mygostyle.Of(mygostyle.Width(38), mygostyle.Height(38))
@@ -1614,7 +1598,7 @@ func (a *App) songCard(h client.SearchHit, liveHit func() client.SearchHit, key 
 				mark, _, wait, _ := songState()
 				return mark != store.MarkDone && mark != store.MarkActive && !wait
 			}, mygostyle.Hover(mygostyle.Background(adaptiveInk.Track))),
-			ui.Animate(&ui.Transition{Animation: orderMotion, Colors: true}),
+			ui.Animate(&ui.Transition{Animation: orderlist.OrderMotion, Colors: true}),
 		).Label(func() string {
 			mark, _, wait, _ := songState()
 			switch {
@@ -1701,16 +1685,6 @@ func (a *App) songCard(h client.SearchHit, liveHit func() client.SearchHit, key 
 	})
 }
 
-func explicitBadge() ui.Element {
-	return ui.Box().Style(
-		mygostyle.Width(15), mygostyle.Height(15),
-		mygostyle.Radius(radiusInner), mygostyle.Background(adaptiveInk.Faint.Alpha(0.35)),
-		mygostyle.Align(mygostyle.Center), mygostyle.Justify(mygostyle.Center),
-	).Children(func() {
-		ui.Text("E").Style(mygostyle.FontSize(9.5), mygostyle.FontWeight(700), mygostyle.TextColor(adaptiveInk.Fg))
-	})
-}
-
 // tileFacts is a tile's line of facts: an album's artist and year, an
 // artist's genre.
 func tileFacts(h client.SearchHit) []string {
@@ -1766,16 +1740,6 @@ func releaseKindBadge(h client.SearchHit) string {
 	return ""
 }
 
-// hitName is what a hit is called: an album's title without its kind's
-// suffix (store.AlbumKind), as everywhere else.
-func hitName(h client.SearchHit) string {
-	if h.Type == "album" {
-		_, name := store.AlbumKind(h.Name)
-		return name
-	}
-	return h.Name
-}
-
 // hitFacts is a song card's line of facts: its artist, album and length.
 func hitFacts(h client.SearchHit) []string {
 	var out []string
@@ -1791,43 +1755,10 @@ func hitFacts(h client.SearchHit) []string {
 	return out
 }
 
-// qualityHints names what a hit's audio traits promise, best lossless
-// first, then Atmos, as the web console does.
-func qualityHints(traits []string) []string {
-	has := map[string]bool{}
-	for _, t := range traits {
-		has[t] = true
-	}
-	var out []string
-	switch {
-	case has["hi-res-lossless"]:
-		out = append(out, "Hi-Res Lossless")
-	case has["lossless"]:
-		out = append(out, "Lossless")
-	}
-	if has["atmos"] {
-		out = append(out, "Dolby Atmos")
-	}
-	return out
-}
-
-func localizeQualityHint(h string) string {
-	switch h {
-	case "Hi-Res Lossless":
-		return locales.QualityHiResLossless()
-	case "Lossless":
-		return locales.QualityLossless()
-	case "Dolby Atmos":
-		return locales.QualityDolbyAtmos()
-	default:
-		return h
-	}
-}
-
 // shortHints is the chip on a tile's cover: the best quality in short, and
 // Atmos beside it on a tile wide enough.
 func shortHints(traits []string, size float32) string {
-	hints := qualityHints(traits)
+	hints := uikit.QualityHints(traits)
 	if len(hints) > 1 && size < 180 {
 		hints = hints[:1]
 	}
@@ -1844,10 +1775,6 @@ func shortHints(traits []string, size float32) string {
 	return strings.Join(hints, " · ")
 }
 
-func hitPalette(h client.SearchHit) Palette {
-	return ParsePalette(h.ArtworkBgColor, h.ArtworkTextColor1, h.ArtworkTextColor2, h.ArtworkTextColor3, h.ArtworkTextColor4)
-}
-
 // skeletonMoreRows is how many placeholder rows a focused search subtab shows
 // while its next page loads.
 func skeletonMoreRows(g string) int {
@@ -1862,13 +1789,13 @@ func skeletonMoreRows(g string) int {
 func skeletonMoreHeight(g string, width float32) float32 {
 	rows := float32(skeletonMoreRows(g))
 	if g == "music-videos" {
-		w := gridCellWidth(width, tileGap, groupColumns(g, width))
+		w := uikit.GridCellWidth(width, tileGap, groupColumns(g, width))
 		return rows*(w*9/16+videoCaptionGap+videoCaptionHeight) + (rows-1)*24
 	}
 	if isSongRowGroup(g) {
 		return rows*songHeight + (rows-1)*songGap
 	}
-	sz := tileSize(width)
+	sz := uikit.TileSize(width)
 	return rows*(sz+10+tileTextBlockH) + (rows-1)*24 + 10
 }
 
@@ -1892,7 +1819,7 @@ func (a *App) skeletonTileCard(slot int, round bool, sizeFn func() float32) {
 		textAttrs = append(textAttrs, mygostyle.Align(mygostyle.Center))
 	}
 	ui.Column().Key(slot).Style(tileAttrs...).Children(func() {
-		skeleton(1, 1).Style(
+		uikit.Skeleton(1, 1).Style(
 			mygostyle.Width(func() mygostyle.Length { return mygostyle.Px(sizeFn()) }),
 			mygostyle.Height(func() mygostyle.Length { return mygostyle.Px(sizeFn()) }),
 			mygostyle.Radius(radius),
@@ -1902,7 +1829,7 @@ func (a *App) skeletonTileCard(slot int, round bool, sizeFn func() float32) {
 				mygostyle.Height(tileTitleLineH),
 				mygostyle.Align(mygostyle.Center),
 			).Children(func() {
-				skeleton(1, 10).Style(
+				uikit.Skeleton(1, 10).Style(
 					mygostyle.Width(func() mygostyle.Length { return mygostyle.Px(sizeFn() * titleFrac) }),
 				)
 			})
@@ -1911,7 +1838,7 @@ func (a *App) skeletonTileCard(slot int, round bool, sizeFn func() float32) {
 					mygostyle.Height(tileSubLineH),
 					mygostyle.Align(mygostyle.Center),
 				).Children(func() {
-					skeleton(1, 8).Style(
+					uikit.Skeleton(1, 8).Style(
 						mygostyle.Width(func() mygostyle.Length { return mygostyle.Px(sizeFn() * subFrac) }),
 					)
 				})
@@ -1928,10 +1855,10 @@ func (a *App) skeletonSongCard(slot int, cwFn func() float32) {
 		mygostyle.Background(adaptiveInk.Wash),
 	}
 	ui.Row().Key(slot).Style(cardAttrs...).Children(func() {
-		skeleton(songHeight-2*padTile, songHeight-2*padTile).Style(mygostyle.Radius(radiusControl))
+		uikit.Skeleton(songHeight-2*padTile, songHeight-2*padTile).Style(mygostyle.Radius(radiusControl))
 		ui.Column().Style(mygostyle.Grow(1), mygostyle.Shrink(1), mygostyle.MinWidth(0), mygostyle.Gap(8)).Children(func() {
-			skeleton(float32(110+(slot*37)%60), 10).Style(mygostyle.MaxWidth(mygostyle.Percent(100)))
-			skeleton(float32(150+(slot*53)%70), 8).Style(mygostyle.MaxWidth(mygostyle.Percent(100)))
+			uikit.Skeleton(float32(110+(slot*37)%60), 10).Style(mygostyle.MaxWidth(mygostyle.Percent(100)))
+			uikit.Skeleton(float32(150+(slot*53)%70), 8).Style(mygostyle.MaxWidth(mygostyle.Percent(100)))
 		})
 	})
 }
@@ -1953,16 +1880,21 @@ func (a *App) songAlbumHit(h client.SearchHit, albumID, sf string, r *domain.Res
 	}
 	return client.SearchHit{
 		Type: "album", ID: albumID, URL: catalogAlbumURL(sf, albumID),
-		Name: firstNonEmptyStr(h.AlbumName, h.Name), ArtistName: h.ArtistName, ArtistID: h.ArtistID,
+		Name: uikit.FirstNonEmptyStr(h.AlbumName, h.Name), ArtistName: h.ArtistName, ArtistID: h.ArtistID,
 		ArtistCredits: h.ArtistCredits, ArtworkURL: h.ArtworkURL,
 		ArtworkBgColor: h.ArtworkBgColor, ArtworkTextColor1: h.ArtworkTextColor1, ArtworkTextColor2: h.ArtworkTextColor2,
 		ArtworkTextColor3: h.ArtworkTextColor3, ArtworkTextColor4: h.ArtworkTextColor4, Resource: r,
 	}
 }
 
-// openSongCard opens a clicked song card's active job, downloaded place, or
+// openSongCard opens a song card's active job, downloaded place, or
 // parent album page when its metadata or URL carries an album id, else downloads it.
-func (a *App) openSongCard(h client.SearchHit, mark store.MarkState, job string) {
+func (a *App) openSongCard(h client.SearchHit, inArtistLayer, byKeys bool) {
+	hk := a.hitKey(h)
+	mark, job := a.Store.HitMark(h)
+	a.rememberSearchDetailReturn(hk, inArtistLayer, byKeys)
+	a.openingFrom("song:" + hk)
+	defer a.Sync()
 	switch mark {
 	case store.MarkActive:
 		if job != "" {

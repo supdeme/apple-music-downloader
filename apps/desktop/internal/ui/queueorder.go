@@ -3,7 +3,6 @@ package ui
 import (
 	"fmt"
 	"math"
-	"runtime"
 	"slices"
 	"time"
 
@@ -11,6 +10,8 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"amdl/apps/desktop/internal/store"
+	"amdl/apps/desktop/internal/ui/orderlist"
+	"amdl/apps/desktop/internal/ui/uikit"
 	"amdl/apps/desktop/internal/widgets"
 	"amdl/apps/desktop/locales"
 	"amdl/internal/domain"
@@ -22,6 +23,9 @@ import (
 const (
 	queueRow      = 65
 	queueRowPhone = 76
+
+	// The cover reaches the toolbar after one tile gap of scrolling.
+	queueListTopInset = tileGap - uikit.QueueRowPadY
 )
 
 func (a *App) queueRowHeight() float32 {
@@ -45,7 +49,7 @@ var queueRowMotion = ui.Animation{Duration: 220 * time.Millisecond, Ease: ui.Cub
 
 // queueHint tells assistive technology how the keyboard moves a queued job.
 func queueHint() string {
-	if runtime.GOOS == "darwin" {
+	if uikit.MacKeys() {
 		return locales.QueueOrderHintMac()
 	}
 	return locales.QueueOrderHintOther()
@@ -95,8 +99,8 @@ func (d *queueDrag) setDragAt(at ui.Point) {
 	if d.needGrab && d.dragRow.Valid() {
 		rb := d.dragRow.Bounds()
 		if rb.W > 0 {
-			d.grabX = clampDragGrab(at.X-rb.X, rb.W)
-			d.grabY = clampDragGrab(at.Y-rb.Y, rb.H)
+			d.grabX = orderlist.ClampDragGrab(at.X-rb.X, rb.W)
+			d.grabY = orderlist.ClampDragGrab(at.Y-rb.Y, rb.H)
 		}
 		d.needGrab = false
 	}
@@ -154,7 +158,7 @@ func (a *App) laidUpNextSlot(id string) (int, bool) {
 // header's LayoutBounds, then a mounted Up next row anchored against the most
 // recently laid-out item order (so same-frame drag previews before layout never
 // mix new order indices with previous-frame LayoutBounds), and falling back to
-// listArea - scrollY + headerH.
+// the padded list origin plus the header height.
 func (a *App) upNextOrigin() (x, y float32, ok bool) {
 	if !a.qf.listArea.Valid() {
 		return 0, 0, false
@@ -187,7 +191,7 @@ func (a *App) upNextOrigin() (x, y float32, ok bool) {
 	if a.qf.listScroll != nil {
 		scrollY = a.qf.listScroll.Y()
 	}
-	return ab.X, ab.Y - scrollY + hdrH, true
+	return ab.X, ab.Y + queueListTopInset - scrollY + hdrH, true
 }
 
 func (a *App) cancelQueueDragAt(c *ui.Context, id string, at ui.Point) {
@@ -315,16 +319,16 @@ func (a *App) upNextHeader() {
 			switch {
 			case nRun > 0 && nOrd > 0:
 				ui.Text(locales.QueueOrderActive()).Style(style.FontSize(12), style.FontWeight(650), style.TextColor(adaptiveInk.Muted))
-				metaText(locales.QueueOrderRunningQueued(nRun, nOrd), 11).Style(style.TextColor(adaptiveInk.Faint))
+				uikit.MetaText(locales.QueueOrderRunningQueued(nRun, nOrd), 11).Style(style.TextColor(adaptiveInk.Faint))
 			case nRun > 0:
 				ui.Text(locales.QueueOrderDownloading()).Style(style.FontSize(12), style.FontWeight(650), style.TextColor(adaptiveInk.Muted))
 				if nRun > 1 {
-					mono(fmt.Sprint(nRun), 11).Style(style.TextColor(adaptiveInk.Faint))
+					uikit.Mono(fmt.Sprint(nRun), 11).Style(style.TextColor(adaptiveInk.Faint))
 				}
 			default:
 				ui.Text(locales.QueueOrderUpNext()).Style(style.FontSize(12), style.FontWeight(650), style.TextColor(adaptiveInk.Muted))
 				if nOrd > 0 {
-					mono(fmt.Sprint(nOrd), 11).Style(style.TextColor(adaptiveInk.Faint))
+					uikit.Mono(fmt.Sprint(nOrd), 11).Style(style.TextColor(adaptiveInk.Faint))
 				}
 			}
 		})
@@ -433,7 +437,7 @@ func (a *App) upNextRow(row, listRow ui.Element, id string, draggedMemo *ui.Memo
 				animY.Jump(0)
 				return
 			}
-			anim := ctxSlowed(c, queueRowMotion)
+			anim := uikit.CtxSlowed(c, queueRowMotion)
 			animX.Jump(d.land.X)
 			animY.Jump(d.land.Y + d.landSlideDelta)
 			if d.landSlideDelta != 0 {
@@ -497,8 +501,8 @@ func (a *App) upNextRow(row, listRow ui.Element, id string, draggedMemo *ui.Memo
 		}),
 		ui.LivePose(func() style.Transform {
 			return style.Transform{
-				X: snapAnimatedOffset(c, animX.Get()),
-				Y: snapAnimatedOffset(c, animY.Get()),
+				X: uikit.SnapAnimatedOffset(c, animX.Get()),
+				Y: uikit.SnapAnimatedOffset(c, animY.Get()),
 			}
 		}),
 	).DragFrom(func() any {
@@ -835,7 +839,7 @@ func (a *App) queueDragGhost() {
 					}
 				})
 				ui.Row().Children(func() {
-					monoFn(func() string {
+					uikit.MonoFn(func() string {
 						_ = a.jobRev(d.item)
 						_ = a.sig.revJobStatus.Get()
 						_ = a.sig.revQueueDrag.Get()

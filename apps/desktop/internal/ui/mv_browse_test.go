@@ -1,11 +1,15 @@
 package ui
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -14,6 +18,7 @@ import (
 	"amdl/apps/desktop/internal/testkit"
 	"amdl/apps/desktop/locales"
 	"amdl/internal/client"
+	"amdl/internal/demo"
 	"amdl/internal/domain"
 )
 
@@ -271,5 +276,335 @@ func TestArtistVideoShelfWithoutMotion(t *testing.T) {
 	tt.Frame()
 	if b := videoBounds(t, tt, "Clip 3"); b != afterKey || a.searchSections()[0].cols != 3 {
 		t.Errorf("default video-only shelf lost its grid: got %v want %v", b, afterKey)
+	}
+}
+
+func TestMVCardBodyOpensPreviewDetailWhileDownloadButtonQueuesDirectly(t *testing.T) {
+	t.Parallel()
+	ui.TakeTurn(t)
+
+	synctest.Test(t, testMVCardActions)
+}
+
+func testMVCardActions(t *testing.T) {
+	var mu sync.Mutex
+	var submitted []string
+	mvHits := []client.SearchHit{
+		{
+			Type: "music-video", ID: "900", Name: "Preview Clip",
+			URL:        "https://music.apple.com/jp/music-video/preview-clip/900",
+			ArtistName: "Artist", Genre: "J-Pop", ReleaseDate: "2024-05-12", DurationMS: 215000,
+		},
+		{
+			Type: "music-video", ID: "901", Name: "Direct Clip",
+			URL:        "https://music.apple.com/jp/music-video/direct-clip/901",
+			ArtistName: "Artist", Genre: "J-Pop", ReleaseDate: "2024-06-01", DurationMS: 185000,
+		},
+	}
+	result := client.SearchResult{Term: "clip", MusicVideos: &client.HitGroup{Items: mvHits}}
+	jobs := make(map[string]domain.Job)
+	routes := map[string]http.HandlerFunc{
+		"GET /api/v1/search": func(w http.ResponseWriter, _ *http.Request) {
+			testkit.Reply(w, http.StatusOK, result)
+		},
+		"POST /api/v1/downloads": func(w http.ResponseWriter, r *http.Request) {
+			var req domain.DownloadRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.URLs) != 1 {
+				t.Errorf("expected one MV per submit, got %v (decode error %v)", req.URLs, err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			submitted = append(submitted, req.URLs[0])
+			mu.Unlock()
+			j, ok := jobs[req.URLs[0]]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			testkit.Reply(w, http.StatusAccepted, domain.BatchSubmitResponse{
+				Accepted: 1, Results: []domain.SubmitResult{{
+					URL: req.URLs[0], Status: domain.SubmitAccepted, Job: &j,
+					Resource: &domain.ResourceRef{Kind: j.ResourceKind, ID: j.ResourceID},
+				}},
+			})
+		},
+	}
+	for _, h := range mvHits {
+		j := domain.Job{
+			ID: "mv-run-" + h.ID, Type: h.Type, Status: domain.JobRunning,
+			ResourceKind: domain.ResourceMusicVideo, ResourceID: h.ID,
+			Title: h.Name, ArtistName: h.ArtistName, TotalItems: 1,
+		}
+		jobs[h.URL] = j
+		routes["GET /api/v1/downloads/"+j.ID] = func(w http.ResponseWriter, _ *http.Request) {
+			testkit.Reply(w, http.StatusOK, client.DownloadDetail{Job: j})
+		}
+		routes["GET /api/v1/downloads/"+j.ID+"/events"] = func(_ http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}
+	}
+	rt := testkit.Override(demo.New(time.Now).Transport(), routes)
+	a, th := threadAppOn(t, remoteSettings(), testkit.Client(t, demo.Address, rt), rt)
+	s := a.Store
+	// Resolve the search owner before opening the grid. A late account
+	// refresh would invalidate the results while returning from a preview.
+	s.WatchAccounts()
+	th.Until(func() bool { return s.Loaded && len(s.Server.Accounts) > 0 })
+	a.Settings.HideSidebar = true
+	checkSubmissions := func(want ...string) {
+		t.Helper()
+		synctest.Wait()
+		th.Drain()
+		synctest.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		if !slices.Equal(submitted, want) {
+			t.Fatalf("submitted %v, want %v", submitted, want)
+		}
+	}
+	s.SetOmniText("clip")
+	s.SearchNow("clip")
+	th.Until(func() bool { return s.Search.Status == store.SearchReady })
+	s.FocusGroup("music-videos")
+	a.Sync()
+
+	tt := stillTester(a.View, 1280, 800)
+	defer tt.Close()
+	a.FocusField()
+	tt.Frame()
+	checkPreview := func(h client.SearchHit) {
+		t.Helper()
+		tt.Frame()
+		checkSubmissions()
+		d := s.Detail()
+		if a.Screen != ScreenAlbum || a.asking != nil || d == nil || !d.PreviewOnly ||
+			d.ResourceKind != domain.ResourceMusicVideo || d.ResourceID != h.ID || d.Input != h.URL {
+			t.Fatalf("opening MV %s: screen=%v asking=%v detail=%+v", h.ID, a.Screen, a.asking, d)
+		}
+	}
+
+	// Move off the first result so Enter must honor the selected card.
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	tt.Key(0, ui.KeyRight)
+	tt.Frame()
+	if !tt.Focused(mvHits[1].Name) {
+		t.Fatal("Right did not focus the second MV poster")
+	}
+	tt.Key(0, ui.KeyEnter)
+	checkPreview(mvHits[1])
+	a.Back()
+	tt.Frame()
+
+	if err := tt.Click(mvHits[0].Name); err != nil {
+		t.Fatal(err)
+	}
+	checkPreview(mvHits[0])
+	for _, want := range []string{"Preview Clip", "J-Pop", "3:35", locales.ActionDownload()} {
+		if !tt.HasText(want) {
+			t.Fatalf("MV preview detail missing %q in %q", want, tt.Texts())
+		}
+	}
+	if tt.HasText(locales.ActionRemove()) || tt.HasText(locales.ActionDelete()) {
+		t.Fatalf("MV preview detail leaked Remove/Delete button: %q", tt.Texts())
+	}
+
+	// Clicking explicit Download button on the MV preview detail starts download
+	// and promotes DetailID in-place to the live running job (5-stage pipeline).
+	if err := tt.Click(locales.ActionDownload()); err != nil {
+		t.Fatalf("click Download on MV preview detail: %v", err)
+	}
+	checkSubmissions(mvHits[0].URL)
+	if d := s.Detail(); d == nil || d.PreviewOnly || d.ID != jobs[mvHits[0].URL].ID || d.ResourceID != mvHits[0].ID {
+		t.Fatalf("preview did not promote to the submitted MV: %+v", d)
+	}
+	tt.Frame()
+	if !tt.HasText(locales.VideoStageDownload()) {
+		t.Fatalf("MV preview did not promote in-place to 5-stage pipeline: %q", tt.Texts())
+	}
+
+	// The card's download button queues the other MV without opening it.
+	a.Back()
+	tt.Frame()
+	if err := tt.Click(a.tileActionLabel(tileLabelDownload, mvHits[1].Name)); err != nil {
+		t.Fatalf("click MV card download action button: %v in %q", err, tt.Texts())
+	}
+	checkSubmissions(mvHits[0].URL, mvHits[1].URL)
+	if j := s.Job(jobs[mvHits[1].URL].ID); a.Screen != ScreenHome || j == nil || j.PreviewOnly || j.ResourceID != mvHits[1].ID {
+		t.Fatalf("direct MV download: screen=%v job=%+v", a.Screen, j)
+	}
+
+	// Artist and Library posters also open previews without new downloads.
+	s.Search.Artist = store.ArtistPages{
+		ID: "art-1", Artist: client.SearchHit{ID: "art-1", Type: "artist", Name: "Artist"},
+		Status: store.SearchReady, Include: domain.ArtistIncludeMusicVideos,
+		Albums: client.HitGroup{Items: []client.SearchHit{{
+			Type: "music-video", ID: "902", Name: "Shelf Clip",
+			URL:        "https://music.apple.com/jp/music-video/shelf-clip/902",
+			ArtistName: "Artist", DurationMS: 200000,
+		}}},
+	}
+	a.Sync()
+	tt.Frame()
+	if err := tt.Click("Shelf Clip"); err != nil {
+		t.Fatalf("click Artist shelf MV poster: %v in %q", err, tt.Texts())
+	}
+	tt.Frame()
+	if a.Screen != ScreenAlbum || s.Detail() == nil || !s.Detail().PreviewOnly || s.Detail().ResourceID != "902" {
+		t.Fatalf("Artist MV shelf click did not open preview detail: screen=%v detail=%+v", a.Screen, s.Detail())
+	}
+	checkSubmissions(mvHits[0].URL, mvHits[1].URL)
+
+	a.Back()
+	s.Server.Accounts = []client.Account{{ID: "acc-jp", Name: "jp", Region: "jp", Enabled: true, AppleLibrary: true, State: client.AccountActive}}
+	s.Library.AppleKind = "music-videos"
+	s.Library.AppleStatus = store.SearchReady
+	s.Library.Apple = client.AppleLibraryPage{
+		Kind: "music-videos", Total: 1,
+		Items: []domain.AppleLibraryItem{{
+			Kind: "music-videos", ID: "v.903", CatalogID: "903",
+			URL:  "https://music.apple.com/jp/music-video/lib-clip/903",
+			Name: "Library Clip", ArtistName: "Artist", DurationMS: 190000,
+		}},
+	}
+	a.Screen = ScreenLibrary
+	a.Sync()
+	tt.Frame()
+	if err := tt.Click("Library Clip"); err != nil {
+		t.Fatalf("click Apple Library MV poster: %v in %q", err, tt.Texts())
+	}
+	tt.Frame()
+	if a.Screen != ScreenAlbum || s.Detail() == nil || !s.Detail().PreviewOnly || s.Detail().ResourceID != "903" {
+		t.Fatalf("Apple Library MV click did not open preview detail: screen=%v detail=%+v", a.Screen, s.Detail())
+	}
+	checkSubmissions(mvHits[0].URL, mvHits[1].URL)
+}
+
+func TestMVPreviewOnlyNotHijackedByHistoricalFailedRunOnSnapshotReplay(t *testing.T) {
+	t.Parallel()
+	ui.TakeTurn(t)
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	const mvID = "905"
+
+	var (
+		mu        sync.Mutex
+		submitted int
+	)
+	failedOld := domain.Job{
+		ID: "mv-old-fail", Type: "music-video", Status: domain.JobFailed,
+		Input:        "https://music.apple.com/jp/music-video/replay-clip/" + mvID,
+		ResourceKind: domain.ResourceMusicVideo, ResourceID: mvID,
+		Title: "Replay Clip", ArtistName: "Artist", Storefront: "jp",
+		TotalItems: 1, FailedItems: 1, Error: "previous network timeout",
+		CreatedAt: now.Add(-10 * time.Minute), UpdatedAt: now.Add(-10 * time.Minute),
+	}
+	newRun := domain.Job{
+		ID: "mv-new-run", Type: "music-video", Status: domain.JobRunning,
+		Input:        "https://music.apple.com/jp/music-video/replay-clip/" + mvID,
+		ResourceKind: domain.ResourceMusicVideo, ResourceID: mvID,
+		Title: "Replay Clip", ArtistName: "Artist", Storefront: "jp",
+		TotalItems: 1, CreatedAt: now, UpdatedAt: now,
+	}
+
+	c := testkit.Serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/events") {
+			<-r.Context().Done()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/downloads":
+			mu.Lock()
+			submitted++
+			mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(domain.BatchSubmitResponse{
+				Accepted: 1,
+				Results: []domain.SubmitResult{{
+					URL:      newRun.Input,
+					Status:   domain.SubmitAccepted,
+					Resource: &domain.ResourceRef{Kind: domain.ResourceMusicVideo, ID: mvID},
+					Job:      &newRun,
+				}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/downloads/mv-new-run":
+			_ = json.NewEncoder(w).Encode(client.DownloadDetail{Job: newRun})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+
+	a, run := threadApp(t, remoteSettings(), c, nil)
+	s := a.Store
+	s.Conn.Phase = client.Live
+	s.Loaded = true
+	a.Settings.HideSidebar = true
+
+	// Seed a historical failed run for MV 905, then open MV 905 in PreviewOnly mode.
+	snap := client.DownloadList{
+		EventCursor:  10,
+		Total:        1,
+		StatusCounts: domain.JobStatusCounts{Failed: 1, Total: 1},
+		Downloads:    []domain.Job{failedOld},
+	}
+	s.ApplySnapshot(snap)
+	hit := client.SearchHit{
+		Type: "music-video", ID: mvID, Name: "Replay Clip",
+		URL:        "https://music.apple.com/jp/music-video/replay-clip/" + mvID,
+		ArtistName: "Artist", Genre: "J-Pop", DurationMS: 205000,
+	}
+	a.openVideoPreview(hit)
+	a.Sync()
+
+	tt := stillTester(a.View, 1280, 800)
+	defer tt.Close()
+	tt.Frame()
+
+	// Replaying a recovery snapshot (or regular snapshot / failed upsert) with the
+	// historical failed run must NOT hijack PreviewOnly into Failed / Retry / Remove.
+	s.ApplyRecoverySnapshot(client.DownloadList{
+		EventCursor:  11,
+		Total:        1,
+		StatusCounts: domain.JobStatusCounts{Failed: 1, Total: 1},
+		Downloads:    []domain.Job{failedOld},
+	})
+	s.ApplyMessage(domain.DownloadFeedMessage{
+		Type:         "download_upserted",
+		EventID:      12,
+		StatusCounts: domain.JobStatusCounts{Failed: 1, Total: 1},
+		Job:          &failedOld,
+	})
+	a.Sync()
+	tt.Frame()
+
+	d := s.Detail()
+	if d == nil || !d.PreviewOnly || d.ID == failedOld.ID {
+		t.Fatalf("[R4] recovery snapshot hijacked PreviewOnly MV detail: %+v", d)
+	}
+	if !tt.HasText(locales.ActionDownload()) {
+		t.Fatalf("[R4] PreviewOnly lost Download CTA after snapshot replay: %q", tt.Texts())
+	}
+	if tt.HasText(locales.ActionRetry()) || tt.HasText(locales.ActionRemove()) || tt.HasText("previous network timeout") {
+		t.Fatalf("[R4] historical failed run leaked Retry/Remove/Failed into PreviewOnly: %q", tt.Texts())
+	}
+
+	// Explicit click on Download promotes PreviewOnly cleanly to the new running job!
+	if err := tt.Click(locales.ActionDownload()); err != nil {
+		t.Fatalf("[R4] click Download on MV preview: %v in %q", err, tt.Texts())
+	}
+	run(func() bool {
+		cur := s.Detail()
+		return cur != nil && !cur.PreviewOnly && cur.ID == "mv-new-run"
+	})
+	tt.Frame()
+	if !tt.HasText(locales.VideoStageDownload()) {
+		t.Fatalf("[R4] explicit Download did not promote MV preview to running pipeline: %q", tt.Texts())
+	}
+	mu.Lock()
+	gotSubmitted := submitted
+	mu.Unlock()
+	if gotSubmitted != 1 {
+		t.Fatalf("[R4] submitted = %d, want 1", gotSubmitted)
 	}
 }

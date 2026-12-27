@@ -127,9 +127,9 @@ func runGPUDiffDeepCoverageSuites(sess *gpuDiffSession, theme string) {
 			},
 		}
 		for _, st := range steps {
-			if a.Screen != ScreenSetup || a.currentUpgradeStage() != st.stage || a.su.upgradeStep != st.step {
+			if a.Screen != ScreenSetup || a.currentUpgradeStage() != st.stage || a.su.UpgradeStep != st.step {
 				t.Fatalf("%s (%s): unexpected wizard state screen=%v stage=%q step=%d, want ScreenSetup/%q/%d",
-					st.id, gpuDiffLocale(), a.Screen, a.currentUpgradeStage(), a.su.upgradeStep, st.stage, st.step)
+					st.id, gpuDiffLocale(), a.Screen, a.currentUpgradeStage(), a.su.UpgradeStep, st.stage, st.step)
 			}
 			if hasWizardBtn(locales.NavHome()) {
 				t.Fatalf("%s (%s): exited upgrade wizard to Home", st.id, gpuDiffLocale())
@@ -222,7 +222,7 @@ func runGPUDiffDeepCoverageSuites(sess *gpuDiffSession, theme string) {
 	// C. Artist Detail Page + Shelf Tabs + 2D Keyboard Navigation (home_search.go, home_tiles.go)
 	if sess.wantSuite("desktop", []string{"core", "artist", "search", "actions", "tabs"}, "artist-detail-1280", "artist-detail-keynav-1280") {
 		artist := client.SearchHit{Type: "artist", ID: "9", Name: "Hoshimachi Suisei", URL: "https://music.apple.com/jp/artist/hoshimachi-suisei/9"}
-		a, run := demoOver(t, map[string]http.HandlerFunc{
+		a, run := gpuDiffDemoOver(t, map[string]http.HandlerFunc{
 			"GET /api/v1/artists/9/albums": func(w http.ResponseWriter, r *http.Request) {
 				inc := r.URL.Query().Get("include")
 				if inc == "" {
@@ -298,7 +298,7 @@ func runGPUDiffDeepCoverageSuites(sess *gpuDiffSession, theme string) {
 		playlists := []domain.AppleLibraryItem{
 			{ID: "p.1", CatalogID: "pl.1", URL: "https://music.apple.com/jp/playlist/p/pl.1", Name: "Night Drive Mix", TrackCount: 24},
 		}
-		a, run := demoOver(t, map[string]http.HandlerFunc{
+		a, run := gpuDiffDemoOver(t, map[string]http.HandlerFunc{
 			"GET /api/v1/apple-library/albums": func(w http.ResponseWriter, r *http.Request) {
 				testkit.Reply(w, http.StatusOK, client.AppleLibraryPage{Kind: "albums", Items: albums, Total: len(albums)})
 			},
@@ -329,8 +329,11 @@ func runGPUDiffDeepCoverageSuites(sess *gpuDiffSession, theme string) {
 	}
 
 	// E. Catalog Album + Download Options Modal (page.go, album.go, download.go)
-	if sess.wantSuite("desktop", []string{"core", "album", "modals", "actions", "hover"}, "catalog-album-1280", "catalog-album-download-modal-1280", "album-detail-track-hover-1280", "album-detail-track-rest-1280") {
-		a, run := demoApp(t)
+	if sess.wantSuite("desktop", []string{"core", "album", "modals", "actions", "hover"}, "catalog-album-1280", "catalog-album-download-modal-1280", "catalog-album-replace-1280", "album-detail-track-hover-1280", "album-detail-track-rest-1280") {
+		// The running album replays its timestamped queue event separately
+		// from the track listing. Capture both revisions at the same point.
+		backend, c := testkit.Demo(t, func() time.Time { return gpuDiffFixedNow })
+		a, run := threadApp(t, remoteSettings(), c, backend.Transport())
 		a.Theme = theme
 		art, _ := gpuDiffAttachDeterministicArt(a)
 		run(func() bool { return a.Store.Loaded })
@@ -340,7 +343,10 @@ func runGPUDiffDeepCoverageSuites(sess *gpuDiffSession, theme string) {
 		})
 		tt := ui.NewTester(a.View, 1280, 800)
 		gpuDiffConfigureTester(tt, theme, scale, true)
-		run(func() bool { return a.Store.Search.Album.Status == store.SearchReady })
+		run(func() bool {
+			j := a.Store.Detail()
+			return a.Store.Search.Album.Status == store.SearchReady && j != nil && len(j.Activity) > 0
+		})
 		gpuDiffSettleWithArt(art, tt, 5)
 		sess.capture(tt, gpuDiffCaptureOpts{
 			ID: "catalog-album-1280", Group: "desktop", Kind: "screen", Tags: []string{"core", "album"},
@@ -411,6 +417,30 @@ func runGPUDiffDeepCoverageSuites(sess *gpuDiffSession, theme string) {
 			Description: "Desktop 1280x800 Album download options modal",
 			Width:       1280, Height: 800, Theme: theme,
 		})
+		// The demo's interrupted album has two saved tracks. Only an explicit
+		// switch from filling gaps to downloading all should offer replacement.
+		if tt.HasText(locales.DownloadSheetOverwriteMany(2)) {
+			t.Fatal("filling gaps offered to overwrite saved tracks")
+		}
+		if err := tt.Click(locales.DownloadSheetAllTracks()); err != nil {
+			t.Fatalf("select all tracks for replacement: %v", err)
+		}
+		if a.asking == nil || a.asking.overwriteSig == nil {
+			t.Fatal("selecting all tracks must open the replacement preview")
+		}
+		run(func() bool {
+			ov := a.asking.overwriteSig.Peek()
+			return ov.Loaded || ov.Err != ""
+		})
+		gpuDiffSettle(tt, 4)
+		if btn, ok := tt.AccessByRole(ui.RoleButton, locales.ActionDownloadAgain()); !ok || btn.Offscreen || btn.Disabled || !tt.HasText(locales.DownloadSheetOverwriteMany(2)) {
+			t.Fatalf("missing two-file replacement confirmation: %q", tt.Texts())
+		}
+		sess.capture(tt, gpuDiffCaptureOpts{
+			ID: "catalog-album-replace-1280", Group: "desktop", Kind: "action", Tags: []string{"core", "album", "modals", "actions"},
+			Description: "Album confirmation shows which saved files would be replaced",
+			Width:       1280, Height: 800, Theme: theme,
+		})
 		tt.Key(0, ui.KeyEscape)
 		gpuDiffSettle(tt, 4)
 		if a.sig.downloadOpen.Peek() || a.asking != nil {
@@ -443,7 +473,7 @@ func runGPUDiffDeepCoverageSuites(sess *gpuDiffSession, theme string) {
 				{Slot: playerstate.SlotHigh, Codec: "aac", BitRate: 256000, SampleRate: 44100},
 			}, nil
 		}
-		a.Player.expanded.Set(true)
+		a.Player.Expanded.Set(true)
 		tt := ui.NewTester(a.View, 1280, 800)
 		gpuDiffConfigureTester(tt, theme, scale, true)
 		gpuDiffSettleWithArt(art, tt, 6)
@@ -562,13 +592,13 @@ func runGPUDiffDeepCoverageSuites(sess *gpuDiffSession, theme string) {
 		a.openThemeEditor(BuiltinThemeByID("default"), false, a.uiCtx())
 		blur := float32(12)
 		wpURL := srv.URL + "/wallpaper.png"
-		a.ensureThemeEditor().draft.Background = &themes.Background{Mode: "image", ImageURL: wpURL, Blur: &blur}
+		a.ensureThemeEditor().Draft.Background = &themes.Background{Mode: "image", ImageURL: wpURL, Blur: &blur}
 		bumpSignal(a.sig.revThemeDraft)
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
 			tt.Frame()
 			tt.Advance(16 * time.Millisecond)
-			if ent, _ := a.wallpapers.getCached(wpURL); ent != nil && a.wallpapers.hasImage(ent) && a.wallpapers.blurPair(ent, 12) != nil {
+			if ent, _ := a.wallpapers.GetCached(wpURL); ent != nil && a.wallpapers.HasImage(ent) && a.wallpapers.BlurPair(ent, 12) != nil {
 				break
 			}
 		}
@@ -584,10 +614,10 @@ func runGPUDiffDeepCoverageSuites(sess *gpuDiffSession, theme string) {
 		for time.Now().Before(deadline) {
 			tt.Frame()
 			tt.Advance(16 * time.Millisecond)
-			if ent, _ := a.wallpapers.getCached(wpURL); ent != nil {
-				a.wallpapers.mu.Lock()
-				hasFull := ent.bmp != nil
-				a.wallpapers.mu.Unlock()
+			if ent, _ := a.wallpapers.GetCached(wpURL); ent != nil {
+				a.wallpapers.Mu.Lock()
+				hasFull := ent.Bmp != nil
+				a.wallpapers.Mu.Unlock()
 				if hasFull {
 					break
 				}
@@ -648,7 +678,7 @@ func runGPUDiffDeepCoverageSuites(sess *gpuDiffSession, theme string) {
 		if !a.clearOpen || a.clearAsk == nil || !a.sig.clearOpen.Peek() {
 			t.Fatalf("queue-clear-modal-1280 (%s): queue clear confirmation dialog did not open", gpuDiffLocale())
 		}
-		if dlg, ok := tt.AccessByRole(ui.RoleDialog, ""); !ok || dlg.Offscreen || dlg.Bounds.W <= 0 || dlg.Bounds.H <= 0 {
+		if !gpuDiffDialogHasVisible(tt) {
 			t.Fatalf("queue-clear-modal-1280 (%s): missing visible dialog node", gpuDiffLocale())
 		}
 		for _, want := range []string{locales.QueueClearCompletedTitle(doneCount), locales.QueueClearHistoryBody()} {
@@ -671,7 +701,7 @@ func runGPUDiffDeepCoverageSuites(sess *gpuDiffSession, theme string) {
 		if a.clearOpen || a.sig.clearOpen.Peek() {
 			t.Fatalf("queue-clear-modal-1280 (%s): queue clear confirmation dialog stayed open after Escape", gpuDiffLocale())
 		}
-		if dlg, ok := tt.AccessByRole(ui.RoleDialog, ""); ok && !dlg.Offscreen && dlg.Bounds.W > 0 {
+		if gpuDiffDialogHasVisible(tt) {
 			t.Fatalf("queue-clear-modal-1280 (%s): dialog node stayed visible after Escape", gpuDiffLocale())
 		}
 		tt.Close()
@@ -713,7 +743,7 @@ func runGPUDiffDeepCoverageSuites(sess *gpuDiffSession, theme string) {
 			Total:      1,
 			Duplicates: []domain.CloudUploadDuplicate{{Key: "dup", CloudID: 101, Title: "Fiend"}},
 		}
-		a.cloud.upload.metaExpanded.Set(true)
+		a.cloud.Upload.MetaExpanded.Set(true)
 		a.SyncStore()
 		a.sig.revCloud.Set(a.sig.revCloud.Peek() + 1)
 		gpuDiffSettle(tt, 6)
@@ -768,7 +798,7 @@ func runGPUDiffDeepCoverageSuites(sess *gpuDiffSession, theme string) {
 		})
 
 		// 3. Cross-region transfer modal: mixed (3 catalog + 2 restricted) with ALAC warning.
-		a.cloud.transfer.quality.Set(1)
+		a.cloud.Transfer.Quality.Set(1)
 		a.Store.Cloud.Preview = &domain.CloudTransferPreview{
 			AccountID: "a-jp", SourceAccountID: "a-cn", SourceStorefront: "cn", TargetStorefront: "jp",
 			Title: "Burning - EP", Summary: domain.CloudTransferPreviewSummary{Total: 5, CatalogAdd: 3, Upload: 2},
@@ -866,7 +896,7 @@ func runGPUDiffDeepCoverageSuites(sess *gpuDiffSession, theme string) {
 
 		// Mobile 390x844 Portrait Fullscreen Player (Now Playing | Lyrics | Queue | Spatial)
 		tt.Resize(390, 844)
-		a.Player.expanded.Set(true)
+		a.Player.Expanded.Set(true)
 		gpuDiffSettleWithArt(art, tt, 6)
 		sess.capture(tt, gpuDiffCaptureOpts{
 			ID: "mobile-player-portrait-390", Group: "mobile", Kind: "screen", Tags: []string{"mobile", "player"},
@@ -890,7 +920,7 @@ func runGPUDiffDeepCoverageSuites(sess *gpuDiffSession, theme string) {
 		}
 
 		// Mobile Settings Level 1 -> Level 2 drill-down + Safe Area / Soft Keyboard inset!
-		a.Player.expanded.Set(false)
+		a.Player.Expanded.Set(false)
 		a.GoSettings("status")
 		gpuDiffSettle(tt, 5)
 		sess.capture(tt, gpuDiffCaptureOpts{

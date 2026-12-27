@@ -6,6 +6,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"amdl/apps/desktop/internal/ui/uikit"
 	"amdl/apps/desktop/locales"
 )
 
@@ -168,13 +169,15 @@ func (a *App) clearDialog() {
 			confirmLabel = locales.QueueClearConfirmCount(ask.count)
 		}
 
+		panel.Role(ui.RoleAlertDialog).Label(title)
 		ui.Text(title).Style(s.FontSize(15), s.FontWeight(650), s.MaxLines(2), s.Ellipsis("…"))
-		ui.Text(body).Style(s.FontSize(12.5), s.TextColor(adaptiveInk.Muted), s.LineHeight(1.5))
+		bodyEl := ui.Text(body).Style(s.FontSize(12.5), s.TextColor(adaptiveInk.Muted), s.LineHeight(1.5))
+		panel.DescribedBy(bodyEl)
 
 		if ask.kind == clearKindQueue && ask.running > 0 && counts.Queued+counts.Pending > 0 {
-			insetRow("").Children(func() {
+			uikit.InsetRow("").Children(func() {
 				ui.Text(locales.QueueClearIncludeRunning(ask.running)).Style(s.FontSize(12.5), s.TextColor(adaptiveInk.Fg), s.Grow(1), s.Shrink(1), s.MinWidth(0))
-				toggle("clear-include-running", includeSig, locales.QueueClearIncludeRunning(ask.running))
+				uikit.Toggle("clear-include-running", includeSig, locales.QueueClearIncludeRunning(ask.running))
 			})
 		}
 

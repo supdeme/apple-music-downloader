@@ -8,6 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"amdl/apps/desktop/internal/store"
+	"amdl/apps/desktop/internal/ui/uikit"
 	"amdl/apps/desktop/internal/widgets"
 	"amdl/apps/desktop/locales"
 	"amdl/internal/format"
@@ -70,18 +71,20 @@ func (a *App) latestHero(initial *store.Job, compact bool) {
 				}
 				pal := jobPalette(j, video != nil)
 				return widgets.Cover{
-					ArtTemplate: j.ArtworkURL,
-					ArtPx:       int(width * 2),
-					HoldArt:     holdArt,
-					ArtKey:      artKey,
-					Placeholder: pal.Bg,
-					Size:        width,
-					Wide:        initial.IsMusicVideo(),
-					Radius:      radiusCover,
-					Color:       1,
-					Shadow:      0,
-					Video:       video,
-					HoldVideo:   holdMotion,
+					ArtTemplate:     j.ArtworkURL,
+					ArtPx:           int(width * 2),
+					HoldArt:         holdArt,
+					ArtKey:          artKey,
+					UpdateArtSource: a.updateArtSource,
+					EntityKey:       "job:" + j.ID,
+					Placeholder:     pal.Bg,
+					Size:            width,
+					Wide:            initial.IsMusicVideo(),
+					Radius:          radiusCover,
+					Color:           1,
+					Shadow:          0,
+					Video:           video,
+					HoldVideo:       holdMotion,
 				}
 			})
 		})
@@ -136,22 +139,27 @@ func (a *App) latestHero(initial *store.Job, compact bool) {
 					_ = a.sig.appRuntime.Get()
 					return a.revealDir(curJob())
 				}, func(dir string) {
-					openDetails := func() {
-						a.openingFrom(heroFrom(curJob()))
-						a.OpenJob(jobID)
+					openDetails := func(src ui.Element) func() {
+						return func() {
+							a.rememberDetailReturn(src, src.FocusVisible())
+							a.openingFrom(heroFrom(curJob()))
+							a.OpenJob(jobID)
+						}
 					}
 					if dir == "" {
 						b := ui.ButtonBase().Style(
 							s.Height(30), s.Padding(0, 12, 0, 12), s.Radius(radiusControl),
 							s.Align(s.Center), s.Justify(s.Center),
 							s.Background(hcLive.title.Get), s.Hover(s.Opacity(0.92)), s.Cursor(s.CursorPointer),
-						).OnClick(openDetails)
+						)
+						b.OnClick(openDetails(b))
 						b.Children(func() {
 							ui.Text(locales.ActionDetails()).Style(s.FontSize(12.5), s.FontWeight(650), s.TextColor(hcLive.ink.Get), s.SingleLine(true))
 						})
 						return
 					}
-					button(buttonOnArt, locales.ActionDetails(), nil).OnClick(openDetails)
+					detBtn := button(buttonOnArt, locales.ActionDetails(), nil)
+					detBtn.OnClick(openDetails(detBtn))
 					b := ui.ButtonBase().Style(
 						s.Height(30), s.Padding(0, 12, 0, 12), s.Radius(radiusControl),
 						s.Align(s.Center), s.Justify(s.Center),
@@ -174,7 +182,7 @@ func (a *App) latestHero(initial *store.Job, compact bool) {
 func (a *App) recentWall(compact func() bool, holdWhile func() bool) {
 	c := ui.Current()
 	winSize := c.Size()
-	padX := func() float32 { return pick[float32](a.isPhone(), 16, 28) }
+	padX := func() float32 { return uikit.Pick[float32](a.isPhone(), 16, 28) }
 	maxCoverSlots := ui.NewMemo(func() int {
 		size := float32(wallTile)
 		if compact() {
@@ -289,7 +297,7 @@ func (a *App) wallCover(item *ui.Store[wallJobSnap], size float32) {
 	})
 	hover := ui.NewSignal(false)
 	lift := ui.AnimateTo(func() float32 {
-		return pick[float32](hover.Get(), 1, 0)
+		return uikit.Pick[float32](hover.Get(), 1, 0)
 	}, ui.Snappy)
 	t := ui.ButtonBase().Key(jobID).Style(
 		s.Width(size), s.Height(size), s.Cursor(s.CursorPointer),
@@ -344,16 +352,18 @@ func (a *App) wallCover(item *ui.Store[wallJobSnap], size float32) {
 					video = a.motionPlayer(cv.motionURL)
 				}
 				return widgets.Cover{
-					ArtTemplate: cv.artURL,
-					ArtPx:       int(size * 2),
-					HoldArt:     holdArt,
-					ArtKey:      artKey,
-					Placeholder: ParsePalette(cv.bg, "", "", "", "").Bg,
-					Size:        size,
-					Radius:      radiusControl,
-					Color:       1,
-					Video:       video,
-					HoldVideo:   holdMotion,
+					ArtTemplate:     cv.artURL,
+					ArtPx:           int(size * 2),
+					HoldArt:         holdArt,
+					ArtKey:          artKey,
+					UpdateArtSource: a.updateArtSource,
+					EntityKey:       "job:" + jobID,
+					Placeholder:     ParsePalette(cv.bg, "", "", "", "").Bg,
+					Size:            size,
+					Radius:          radiusControl,
+					Color:           1,
+					Video:           video,
+					HoldVideo:       holdMotion,
 				}
 			})
 		}

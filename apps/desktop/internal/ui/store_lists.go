@@ -7,6 +7,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"amdl/apps/desktop/internal/store"
+	"amdl/apps/desktop/internal/ui/ruleshooks"
 	"amdl/internal/domain"
 )
 
@@ -14,53 +15,6 @@ import (
 // strings only — no time.Time, error, slices, maps, pointers, interfaces, or
 // localized strings) so MyGo's ui.NewStore + ui.Reconcile diff fields by ==
 // and wake only changed rows.
-
-type hookSnap struct {
-	Key           string
-	Name          string
-	Type          string
-	Preset        string
-	Origin        string
-	Enabled       bool
-	HooksEnabled  bool
-	PresetFound   bool
-	PresetKind    string
-	PresetName    string
-	EventsMask    uint16
-	JobTypesMask  uint8
-	StatsOK       int
-	StatsFail     int
-	TestHas       bool
-	TestRunning   bool
-	TestSucceeded bool
-	TestErr       string
-	TestAtNano    int64
-}
-
-type accountSnap struct {
-	ID                 string
-	Name               string
-	Region             string
-	State              string
-	Default            bool
-	IsDefaultRow       bool
-	Position           int
-	Enabled            bool
-	LibrarySync        bool
-	AppleLibrary       bool
-	NeedsLogin         bool
-	DeviceLimitReached bool
-	Locked             bool
-	SubKind            uint8
-	SubExpiresNano     int64
-}
-
-const (
-	accountSubNone uint8 = iota
-	accountSubActive
-	accountSubExpired
-	accountSubInactive
-)
 
 type failedAddSnap struct {
 	ID         int64
@@ -70,31 +24,47 @@ type failedAddSnap struct {
 	LastError  string
 }
 
+const maxOmniArtistShelves = 6
+
+type omniArtistShelfSnap struct {
+	ID         string
+	Label      string
+	Count      int
+	TrackCount int
+	Selected   bool
+}
+
 type omniLinkSnap struct {
-	URL           string
-	State         store.LinkState
-	Err           string
-	ErrCode       string
-	LookupType    string
-	LookupID      string
-	Title         string
-	ArtistName    string
-	CuratorName   string
-	ArtworkURL    string
-	BgColor       string
-	TextColor1    string
-	TextColor2    string
-	TextColor3    string
-	TextColor4    string
-	TrackCount    int
-	DurationMS    int
-	Storefront    string
-	ContentRating string
-	Refused       string
-	HasClient     bool
-	Running       bool
-	Held          bool
-	Openable      bool
+	URL              string
+	State            store.LinkState
+	Err              string
+	ErrCode          string
+	LookupType       string
+	LookupID         string
+	Title            string
+	ArtistName       string
+	CuratorName      string
+	ArtworkURL       string
+	BgColor          string
+	TextColor1       string
+	TextColor2       string
+	TextColor3       string
+	TextColor4       string
+	TrackCount       int
+	DurationMS       int
+	Storefront       string
+	ContentRating    string
+	Refused          string
+	HasClient        bool
+	Running          bool
+	Held             bool
+	Openable         bool
+	ArtistReleases   int
+	ArtistTracks     int
+	ArtistVideos     int
+	ArtistNoShelves  bool
+	ArtistShelfCount int
+	ArtistShelves    [maxOmniArtistShelves]omniArtistShelfSnap
 }
 
 type panelMiniSnap struct {
@@ -191,14 +161,14 @@ func (a *App) snapshotHooks() []hookSnap {
 	out := make([]hookSnap, len(h.Entries))
 	for i, e := range h.Entries {
 		var evMask uint16
-		for idx, ev := range allHookEvents {
-			if slices.Contains(e.Events, ev.id) {
+		for idx, ev := range ruleshooks.AllHookEvents {
+			if slices.Contains(e.Events, ev.Id) {
 				evMask |= 1 << idx
 			}
 		}
 		var typeMask uint8
-		for idx, tp := range hookTypes {
-			if slices.Contains(e.JobTypes, tp.id) {
+		for idx, tp := range ruleshooks.HookTypes {
+			if slices.Contains(e.JobTypes, tp.Id) {
 				typeMask |= 1 << idx
 			}
 		}
@@ -222,7 +192,7 @@ func (a *App) snapshotHooks() []hookSnap {
 			HooksEnabled: h.Enabled,
 			PresetFound:  pFound,
 			PresetKind:   p.Kind,
-			PresetName:   p.Name,
+			PresetName:   ruleshooks.HookPresetName(p),
 			EventsMask:   evMask,
 			JobTypesMask: typeMask,
 			StatsOK:      okCnt,
@@ -314,7 +284,7 @@ func (a *App) snapshotOmniLinks() []omniLinkSnap {
 	hasClient := s.Client() != nil
 	for i, l := range links {
 		lk := l.Lookup
-		out[i] = omniLinkSnap{
+		snap := omniLinkSnap{
 			URL:           l.URL,
 			State:         l.State,
 			Err:           l.Err,
@@ -340,6 +310,23 @@ func (a *App) snapshotOmniLinks() []omniLinkSnap {
 			Held:          s.Held(l),
 			Openable:      a.linkOpenAction(l) != nil,
 		}
+		if lk.Type == "artist" && len(l.ArtistSections) > 0 {
+			snap.ArtistReleases, snap.ArtistTracks, snap.ArtistVideos = l.ArtistSelectedCounts()
+			snap.ArtistNoShelves = l.ArtistInclude() == ""
+			n := min(len(l.ArtistSections), maxOmniArtistShelves)
+			snap.ArtistShelfCount = n
+			for j := range n {
+				sec := l.ArtistSections[j]
+				snap.ArtistShelves[j] = omniArtistShelfSnap{
+					ID:         sec.ID,
+					Label:      sec.Label,
+					Count:      sec.Count,
+					TrackCount: sec.TrackCount,
+					Selected:   l.SelectedShelves[sec.ID],
+				}
+			}
+		}
+		out[i] = snap
 	}
 	return out
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"amdl/apps/desktop/internal/store"
+	"amdl/apps/desktop/internal/ui/uikit"
 	"amdl/apps/desktop/internal/widgets"
 	"amdl/apps/desktop/locales"
 	"amdl/internal/client"
@@ -101,14 +102,14 @@ func (a *App) recordRow(ref domain.ResourceRef, initial *store.Record, compact f
 		if a.isPhone() {
 			return style.Of(
 				style.Height(queueRowPhone),
-				style.Padding(10, 16),
+				style.Padding(uikit.QueueRowPadY, 16),
 				style.Gap(12),
 				style.Align(style.Center),
 				style.BorderColor(adaptiveInk.Line),
 				style.BorderWidth(0, 0, 1, 0),
 			)
 		}
-		return stQueueRow
+		return uikit.StQueueRow
 	})).Focusable().Label(func() string {
 		_ = a.recordRev(ref)
 		_ = a.sig.revQueue.Get()
@@ -116,6 +117,7 @@ func (a *App) recordRow(ref domain.ResourceRef, initial *store.Record, compact f
 	})
 	a.paintRowHover(row, adaptiveInk.Track.Alpha(0.5), nil)
 	row.OnClick(func() {
+		a.rememberDetailReturn(row, row.FocusVisible())
 		r := curRecord()
 		a.showDetails(r, nil, from)
 	})
@@ -138,7 +140,7 @@ func (a *App) recordRow(ref domain.ResourceRef, initial *store.Record, compact f
 						_ = a.recordRev(ref)
 						_ = a.sig.revQueue.Get()
 						return a.recordDisplayName(curRecord())
-					}).Style(stRowTitle)
+					}).Style(uikit.StRowTitle)
 					metaLine := func() string {
 						_ = a.recordRev(ref)
 						_ = a.sig.revQueue.Get()
@@ -183,7 +185,7 @@ func (a *App) recordRow(ref domain.ResourceRef, initial *store.Record, compact f
 								regionTag(reg)
 							}
 						})
-						ui.Text(metaLine).Style(stRowSub, style.TextColor(metaCol), style.Shrink(1))
+						ui.Text(metaLine).Style(uikit.StRowSub, style.TextColor(metaCol), style.Shrink(1))
 					})
 					ui.Show(func() bool {
 						_ = a.recordRev(ref)
@@ -210,7 +212,7 @@ func (a *App) recordRow(ref domain.ResourceRef, initial *store.Record, compact f
 						})
 					})
 				})
-				moreIconButton("more", menu).Style(style.Width(40), style.Height(40)).Label(a.moreActionsLabel())
+				uikit.MoreIconButton("more", menu).Style(style.Width(40), style.Height(40)).Label(a.moreActionsLabel())
 				return
 			}
 			ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(2)).Children(func() {
@@ -218,7 +220,7 @@ func (a *App) recordRow(ref domain.ResourceRef, initial *store.Record, compact f
 					_ = a.recordRev(ref)
 					_ = a.sig.revQueue.Get()
 					return a.recordDisplayName(curRecord())
-				}).Style(stRowTitle)
+				}).Style(uikit.StRowTitle)
 				a.rowSubFn(func() string {
 					_ = a.recordRev(ref)
 					_ = a.sig.revQueue.Get()
@@ -253,7 +255,7 @@ func (a *App) recordRow(ref domain.ResourceRef, initial *store.Record, compact f
 						}
 					})
 					ui.Row().Children(func() {
-						monoFn(func() string {
+						uikit.MonoFn(func() string {
 							_ = a.recordRev(ref)
 							_ = a.sig.revQueue.Get()
 							r := curRecord()
@@ -289,8 +291,28 @@ func (a *App) recordRow(ref domain.ResourceRef, initial *store.Record, compact f
 					})
 				})
 			}
+			renderResumeBtn := func() {
+				b := ui.ButtonBase().Key("resume-"+ref.ID).Label(locales.ActionResume()).Tooltip(locales.ActionResume()).Style(
+					style.Width(28), style.Height(28), style.NoShrink(true),
+					style.Radius(radiusControl), style.Align(style.Center), style.Justify(style.Center),
+					style.Cursor(style.CursorPointer),
+					style.Hover(style.Background(adaptiveInk.Track)),
+				).OnClick(func() {
+					s.Resume(ref)
+					a.Sync()
+				})
+				b.Children(func() {
+					ui.Icon(icPlayerPlay).Style(style.FontSize(13), style.TextColor(adaptiveInk.Fg))
+				})
+			}
+			isPausedIncomplete := func() bool {
+				_ = a.recordRev(ref)
+				_ = a.sig.revQueue.Get()
+				r := curRecord()
+				return r != nil && r.Paused && r.State != domain.RecordComplete
+			}
 			ui.Show(func() bool { return !compact() }, func() {
-				ui.Row().Style(style.Width(pillColumn), style.Align(style.Center)).Children(func() {
+				ui.Row().Style(style.Width(pillColumn), style.Gap(6), style.Align(style.Center)).Children(func() {
 					ui.DynamicOn(func() recordPillKey {
 						_ = a.recordRev(ref)
 						_ = a.sig.revQueue.Get()
@@ -309,9 +331,13 @@ func (a *App) recordRow(ref domain.ResourceRef, initial *store.Record, compact f
 					}, func(_ recordPillKey) {
 						a.recordPill(*curRecord())
 					})
+					ui.Show(isPausedIncomplete, renderResumeBtn)
 				})
 			})
-			moreIconButton("more", menu).Label(a.moreActionsLabel())
+			ui.Show(func() bool {
+				return compact() && isPausedIncomplete()
+			}, renderResumeBtn)
+			uikit.MoreIconButton("more", menu).Label(a.moreActionsLabel())
 		})
 	})
 }
@@ -351,15 +377,16 @@ func (a *App) rowCover(read func() rowCoverState) ui.Element {
 				ground = adaptiveInk.Track
 			}
 			return widgets.Cover{
-				ArtTemplate: st.url,
-				ArtPx:       88,
-				HoldArt:     a.holdArt,
-				ArtKey:      artKey,
-				Placeholder: ground,
-				Size:        44,
-				Radius:      radiusInner,
-				Color:       st.color,
-				Dim:         st.dim,
+				ArtTemplate:     st.url,
+				ArtPx:           88,
+				HoldArt:         a.holdArt,
+				ArtKey:          artKey,
+				UpdateArtSource: a.updateArtSource,
+				Placeholder:     ground,
+				Size:            44,
+				Radius:          radiusInner,
+				Color:           st.color,
+				Dim:             st.dim,
 			}
 		})
 		ui.Show(noURL.Get, func() {
@@ -401,7 +428,7 @@ func (a *App) recordDisplayName(r *store.Record) string {
 			}
 		}
 	}
-	return recordName(*r)
+	return uikit.RecordName(*r)
 }
 
 // recordSub is a record's second line: its artist or curator and its kind,
@@ -418,7 +445,7 @@ func (a *App) recordSub(r *store.Record) string {
 		if last := a.Store.LastRun(r.Ref); last != nil {
 			_ = a.jobRev(last.ID)
 			if track := a.singleTrackTitle(last, r); track != "" {
-				alb := recordName(*r)
+				alb := uikit.RecordName(*r)
 				if alb != "" && !strings.EqualFold(alb, track) {
 					if r.By != "" {
 						return r.By + " · " + alb
@@ -473,16 +500,16 @@ func (a *App) rowSubFn(sub, region func() string) {
 				regionTag(reg)
 			}
 		})
-		ui.Text(sub).Style(stRowSub, style.TextColor(adaptiveInk.Muted), style.Shrink(1))
+		ui.Text(sub).Style(uikit.StRowSub, style.TextColor(adaptiveInk.Muted), style.Shrink(1))
 	})
 }
 
 // regionTag is a storefront as a small tag, as an audio fact's.
 func regionTag(region string) {
-	el, ink := tagBox(0, adaptiveInk.Muted)
+	el, ink := uikit.TagBox(0, adaptiveInk.Muted)
 	el.Style(style.Height(15), style.Padding(0, 5, 0, 5))
 	el.Children(func() {
-		mono(region, 9.5).Style(style.FontWeight(650), style.TextColor(ink))
+		uikit.Mono(region, 9.5).Style(style.FontWeight(650), style.TextColor(ink))
 	})
 }
 
@@ -502,44 +529,32 @@ func (a *App) region(sf string) string {
 
 func (a *App) recordRegion(r *store.Record) string { return a.region(r.Storefront) }
 
-// recordName is a record's name, or its id while it was never read.
-func recordName(r store.Record) string {
-	if r.Name != "" {
-		if r.Ref.Kind == domain.ResourceAlbum {
-			_, name := store.AlbumKind(r.Name)
-			return name
-		}
-		return r.Name
-	}
-	return locales.RecordNotReadYetID(r.Ref.ID)
-}
-
 // recordPill is a record's state: in the queue wins, then paused, then
 // gone from Apple, then failed tracks, then how much is downloaded.
 func (a *App) recordPill(r store.Record) {
 	switch {
 	case r.ActiveJobID != "":
-		pill(pillRun, icDown, locales.TileInQueue())
+		uikit.Pill(pillRun, icDown, locales.TileInQueue())
 	case r.Paused && r.State != domain.RecordComplete:
-		pill(pillWait, icPause, locales.TilePaused())
+		uikit.Pill(pillWait, icPause, locales.TilePaused())
 	case r.Catalog == domain.CatalogGone:
-		pill(pillWarn, icWarn, locales.RecordStatusGoneFromApple())
+		uikit.Pill(pillWarn, icWarn, locales.RecordStatusGoneFromApple())
 	case r.Catalog == domain.CatalogNotInStorefront:
-		pill(pillWarn, icWarn, locales.RecordStatusNotInRegion())
+		uikit.Pill(pillWarn, icWarn, locales.RecordStatusNotInRegion())
 	case r.TracksFailed+r.TracksGivenUp > 0:
-		pill(pillBad, icCross, locales.QueueStatusFailed())
+		uikit.Pill(pillBad, icCross, locales.QueueStatusFailed())
 	case r.TracksMissing > 0:
-		pill(pillWarn, icWarn, locales.RecordStatusMissing())
+		uikit.Pill(pillWarn, icWarn, locales.RecordStatusMissing())
 	case r.State == domain.RecordComplete:
-		pill(pillOK, icCheck, locales.QueueStatusDone())
+		uikit.Pill(pillOK, icCheck, locales.QueueStatusDone())
 	case r.State == domain.RecordPartial:
-		pill(pillWait, nil, a.texts.rowCount.of(rowCountKey{total: r.TracksWanted, done: r.TracksDone, percent: -1}, func(n rowCountKey) string {
+		uikit.Pill(pillWait, nil, a.texts.rowCount.of(rowCountKey{total: r.TracksWanted, done: r.TracksDone, percent: -1}, func(n rowCountKey) string {
 			return locales.SidebarTracksProgress(n.done, n.total)
 		}))
 	case !r.ResolvedAt:
-		pill(pillWait, icClock, locales.RecordStatusNotReadYet())
+		uikit.Pill(pillWait, icClock, locales.RecordStatusNotReadYet())
 	default:
-		pill(pillWait, nil, locales.RecordStatusNotDownloaded())
+		uikit.Pill(pillWait, nil, locales.RecordStatusNotDownloaded())
 	}
 }
 
@@ -563,49 +578,32 @@ func recordHit(r store.Record) client.SearchHit {
 		DurationMS: r.DurationMS, TrackCount: r.TrackCount(), Resource: r.Mark()}
 }
 
-// showDetails opens what shows a row: a live run opens its own run page
-// (matching clicking an active jobRow), a settled album or playlist record
-// opens its page, else a music-video or station run. from names the cover the
-// page flies from.
+// showDetails uniformly opens the job detail page for any queue row (running,
+// queued, paused, completed, failed, or unresolved) across albums, playlists,
+// music videos, and stations. from names the cover the page flies from.
 func (a *App) showDetails(r *store.Record, j *store.Job, from string) {
-	if j != nil && !j.Status.IsTerminal() {
-		a.openingFrom(from)
-		a.OpenJob(j.ID)
-		return
-	}
-	if r != nil && (r.Ref.Kind == domain.ResourceAlbum || r.Ref.Kind == domain.ResourcePlaylist) {
-		hit := recordHit(*r)
-		if hit.URL == "" {
-			if run := a.Store.LiveRun(r); run != nil && strings.HasPrefix(run.Input, "http") {
-				hit.URL = run.Input
-			} else if last := a.Store.LastRun(r.Ref); last != nil && strings.HasPrefix(last.Input, "http") {
-				hit.URL = last.Input
+	a.openRowSeq++
+	seq := a.openRowSeq
+	screen := a.Screen
+	var rec store.Record
+	open := func(found *store.Job) {
+		if found == nil || seq != a.openRowSeq || screen != a.Screen {
+			return
+		}
+		if !found.RecordOnly && rec.Ref.Kind == domain.ResourceMusicVideo {
+			if f := rec.VideoFile; f != nil && f.LastJobID == found.ID {
+				found.VideoFile = f
 			}
 		}
 		a.openingFrom(from)
-		a.OpenAlbum(hit)
-		return
-	}
-	if j == nil && r != nil && r.Ref.Kind == domain.ResourceMusicVideo {
-		screen := a.Screen
-		a.Store.LoadVideoRun(r, func(found *store.Job) {
-			if found == nil || screen != a.Screen {
-				return
-			}
-			if !found.RecordOnly {
-				if f := r.VideoFile; f != nil && f.LastJobID == found.ID {
-					found.VideoFile = f
-				}
-			}
-			a.openingFrom(from)
-			a.OpenJob(found.ID)
-			a.Sync()
-		})
-		return
+		a.OpenJob(found.ID)
+		a.Sync()
 	}
 	if j != nil {
-		a.openingFrom(from)
-		a.OpenJob(j.ID)
+		a.Store.LoadRun(j.ID, open)
+	} else if r != nil {
+		rec = *r
+		a.Store.LoadRecordRun(&rec, open)
 	}
 }
 
@@ -648,6 +646,14 @@ func (a *App) rowMenu(m *ui.Menu, r *store.Record, j *store.Job) {
 			a.showDetails(r, j, from)
 		})
 	}
+	if j != nil && j.Status == domain.JobRunning && len(s.RunningJobs()) > 1 {
+		if now := s.Now(); now == nil || now.ID != j.ID {
+			m.Item(locales.QueueFocusHero()).OnClick(func() {
+				s.FocusNow(j.ID)
+				a.Sync()
+			})
+		}
+	}
 	if j != nil && j.Status == domain.JobQueued {
 		if q := s.Queued(); len(q) > 1 {
 			at := slices.Index(q, j)
@@ -668,7 +674,7 @@ func (a *App) rowMenu(m *ui.Menu, r *store.Record, j *store.Job) {
 	}
 	name := ""
 	if r != nil {
-		name = recordName(*r)
+		name = uikit.RecordName(*r)
 	}
 	paused := r != nil && r.Paused && r.State != domain.RecordComplete
 	switch {
@@ -711,9 +717,9 @@ func (a *App) rowMenu(m *ui.Menu, r *store.Record, j *store.Job) {
 			m.Item(locales.CloudRecord()).OnClick(func() { a.openCloudUploadRecord(rec) })
 		}
 		if !paused {
+			rec := *r
 			m.Item(locales.ActionDownloadAgain()).OnClick(func() {
-				s.Reset(r.Ref, nil, nil, name)
-				a.Sync()
+				a.downloadAgainRecord(&rec)
 			})
 		}
 	}
@@ -757,6 +763,22 @@ func (a *App) rowMenu(m *ui.Menu, r *store.Record, j *store.Job) {
 	}
 }
 
+// downloadAgainRecord opens the redownload overwrite confirmation sheet for
+// queue record r instead of resetting its files without confirmation.
+func (a *App) downloadAgainRecord(r *store.Record) {
+	if r == nil {
+		return
+	}
+	hit := recordHit(*r)
+	if hit.URL == "" {
+		hit.URL = r.Link()
+	}
+	if p := &a.Store.Search.Album; p.ID == r.Ref.ID && p.Kind() == r.Ref.Kind && p.Status == store.SearchReady && len(p.Album.AudioTraits) > 0 {
+		hit.AudioTraits = p.Album.AudioTraits
+	}
+	a.downloadAgain(hit)
+}
+
 // removeDialog confirms a record's removal, which keeps its files.
 func (a *App) removeDialog() {
 	a.ensureSignals()
@@ -771,9 +793,11 @@ func (a *App) removeDialog() {
 		if r == nil {
 			return
 		}
-		panel.Key("remove").Style(a.dialogWidth(440))
-		ui.Text(locales.RecordRemoveTitle(clip(recordName(*r), 48))).Style(style.FontSize(15), style.FontWeight(650), style.MaxLines(2), style.Ellipsis("…"))
-		ui.Text(locales.RecordRemoveBody()).Style(style.FontSize(12.5), style.TextColor(adaptiveInk.Muted), style.LineHeight(1.5))
+		title := locales.RecordRemoveTitle(clip(uikit.RecordName(*r), 48))
+		panel.Key("remove").Role(ui.RoleAlertDialog).Label(title).Style(a.dialogWidth(440))
+		ui.Text(title).Style(style.FontSize(15), style.FontWeight(650), style.MaxLines(2), style.Ellipsis("…"))
+		bodyEl := ui.Text(locales.RecordRemoveBody()).Style(style.FontSize(12.5), style.TextColor(adaptiveInk.Muted), style.LineHeight(1.5))
+		panel.DescribedBy(bodyEl)
 		ui.Row().Style(style.Gap(8), style.Wrap(true), style.Justify(style.End), style.Padding(6, 0, 0, 0)).Children(func() {
 			button(buttonPlain, locales.ActionCancel(), nil).OnClick(func() {
 				a.removeOpen = false
@@ -781,7 +805,7 @@ func (a *App) removeDialog() {
 				a.Sync()
 			})
 			button(buttonPrimary, locales.ActionRemove(), nil).Style(style.Background(adaptiveInk.Bad)).OnClick(func() {
-				a.Store.RemoveRecord(r.Ref, recordName(*r))
+				a.Store.RemoveRecord(r.Ref, uikit.RecordName(*r))
 				a.removeOpen = false
 				a.removing = nil
 				a.Sync()
@@ -841,7 +865,7 @@ func (a *App) failedAdds() {
 			kindMemo := item.Select(func(p *failedAddSnap) string { return pendingWord(p.Kind) })
 			catIDMemo := item.Select(func(p *failedAddSnap) string { return p.CatalogID })
 			errMemo := item.Select(func(p *failedAddSnap) string { return p.LastError })
-			inlineBanner(id, bannerBad, style.Wrap(true)).Children(func() {
+			uikit.InlineBanner(id, bannerBad, style.Wrap(true)).Children(func() {
 				ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(2)).Children(func() {
 					ui.Row().Style(style.Gap(6), style.Align(style.Center)).Children(func() {
 						ui.DynamicOn(regionMemo.Get, func(reg string) {

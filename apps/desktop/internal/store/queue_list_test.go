@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -49,18 +50,46 @@ func (f *queueFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/v1/library/albums":
 		var items []client.AlbumRecord
 		for _, a := range f.albums {
-			if q.Get("state") == "" || string(a.State) == q.Get("state") {
-				items = append(items, a)
+			states := q["state"]
+			flags := q["flag"]
+			if len(states) > 0 && !slices.Contains(states, string(a.State)) {
+				continue
 			}
+			if len(flags) > 0 {
+				if slices.Contains(flags, FilterPaused) && !a.Paused {
+					continue
+				}
+			}
+			items = append(items, a)
 		}
 		from, to := page(len(items))
 		reply(map[string]any{"items": items[from:to], "total": len(items)})
 	case "/api/v1/library/playlists":
-		from, to := page(len(f.playlists))
-		reply(map[string]any{"items": f.playlists[from:to], "total": len(f.playlists)})
+		var items []client.PlaylistRecord
+		for _, p := range f.playlists {
+			if len(q["state"]) > 0 && !slices.Contains(q["state"], string(p.State)) {
+				continue
+			}
+			if len(q["flag"]) > 0 && slices.Contains(q["flag"], FilterPaused) && !p.Paused {
+				continue
+			}
+			items = append(items, p)
+		}
+		from, to := page(len(items))
+		reply(map[string]any{"items": items[from:to], "total": len(items)})
 	case "/api/v1/library/music-videos":
-		from, to := page(len(f.musicVideos))
-		reply(map[string]any{"items": f.musicVideos[from:to], "total": len(f.musicVideos)})
+		var items []client.MusicVideoRecord
+		for _, m := range f.musicVideos {
+			if len(q["state"]) > 0 && !slices.Contains(q["state"], string(m.State)) {
+				continue
+			}
+			if len(q["flag"]) > 0 && slices.Contains(q["flag"], FilterPaused) && !m.Paused {
+				continue
+			}
+			items = append(items, m)
+		}
+		from, to := page(len(items))
+		reply(map[string]any{"items": items[from:to], "total": len(items)})
 	case "/api/v1/downloads":
 		from, to := page(len(f.stations))
 		reply(client.DownloadList{Downloads: f.stations[from:to], Total: len(f.stations)})
@@ -197,8 +226,11 @@ func TestTheQueueCountsDoneAndFailed(t *testing.T) {
 			flags = append(flags, strings.Join(q["flag"], ","))
 			mu.Unlock()
 			n := 0
-			if q.Get("flag") != "" && r.URL.Path == "/api/v1/library/albums" {
+			fl := strings.Join(q["flag"], ",")
+			if fl == "failed,given_up,missing" && r.URL.Path == "/api/v1/library/albums" {
 				n = 4
+			} else if fl == "paused" && r.URL.Path == "/api/v1/library/albums" {
+				n = 2
 			}
 			reply(map[string]any{"items": []any{}, "total": n})
 		case "/api/v1/downloads":
@@ -221,14 +253,14 @@ func TestTheQueueCountsDoneAndFailed(t *testing.T) {
 	s, settle := live(t, h)
 	s.OpenQueue(TabAll)
 	settle(func() bool { return s.Queue.counted })
-	if d, f := s.QueueCount(TabDone), s.QueueCount(TabFailed); d != 10 || f != 5 {
-		t.Errorf("Done · %d, Failed · %d; want 10 (8 records, 2 stations) and 5 (4 records, 1 add)", d, f)
+	if a, d, f := s.QueueCount(TabActive), s.QueueCount(TabDone), s.QueueCount(TabFailed); a != 2 || d != 10 || f != 5 {
+		t.Errorf("Active · %d, Done · %d, Failed · %d; want 2 (paused), 10 (8 records, 2 stations) and 5 (4 records, 1 add)", a, d, f)
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	for _, fl := range flags {
-		if fl != "" && fl != "failed,given_up,missing" {
-			t.Errorf("a record list read with flag %q, want the three in one read", fl)
+		if fl != "" && fl != "failed,given_up,missing" && fl != "paused" {
+			t.Errorf("a record list read with flag %q, want failed trio or paused", fl)
 		}
 	}
 }
@@ -1019,7 +1051,7 @@ func TestQueueClearCountsExcludesActiveStations(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/v1/library/albums":
 			n := 0
-			if r.URL.Query().Get("flag") != "" {
+			if slices.Contains(r.URL.Query()["flag"], FilterFailed) {
 				n = 1
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "total": n})
@@ -1044,5 +1076,355 @@ func TestQueueClearCountsExcludesActiveStations(t *testing.T) {
 	settle(func() bool { return s.Queue.counted })
 	if s.Queue.history != 2 {
 		t.Fatalf("live count() q.history = %d, want 2", s.Queue.history)
+	}
+}
+
+func TestPausedPaginationStalePageDoesNotResurrectDoneRecord(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+
+	const totalPaused = 101
+	pausedAlbums := make([]client.AlbumRecord, totalPaused)
+	for i := range totalPaused {
+		id := fmt.Sprintf("p-%03d", i+1)
+		pausedAlbums[i] = client.AlbumRecord{
+			Album: domain.Album{
+				ID:         id,
+				Name:       fmt.Sprintf("Paused %03d", i+1),
+				ArtistName: "Band",
+				ResolvedAt: &now,
+				Paused:     true,
+				Rollup:     domain.Rollup{State: domain.RecordPartial, TracksDone: 1, TracksWanted: 5},
+			},
+			ActivityAt: now.Add(-time.Duration(i) * time.Minute),
+		}
+	}
+
+	var (
+		mu          sync.Mutex
+		doneCount   = 0
+		pausedCount = totalPaused
+	)
+	page2Started := make(chan struct{}, 1)
+	page2Served := make(chan struct{}, 1)
+	releasePage2 := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(releasePage2) }) })
+
+	s, settle := live(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		q := r.URL.Query()
+		switch r.URL.Path {
+		case "/api/v1/downloads":
+			_ = json.NewEncoder(w).Encode(client.DownloadList{})
+		case "/api/v1/library/summary":
+			mu.Lock()
+			pc, dc := pausedCount, doneCount
+			mu.Unlock()
+			var sum client.LibrarySummary
+			sum.Albums.Total = totalPaused
+			sum.Albums.States = map[domain.RecordState]int{
+				domain.RecordPartial:  pc,
+				domain.RecordComplete: dc,
+			}
+			sum.Albums.Flags = map[string]int{FilterPaused: pc}
+			_ = json.NewEncoder(w).Encode(sum)
+		case "/api/v1/library/albums":
+			if slices.Contains(q["flag"], FilterPaused) {
+				offset, _ := strconv.Atoi(q.Get("offset"))
+				limit, _ := strconv.Atoi(q.Get("limit"))
+				mu.Lock()
+				snapshot := pausedAlbums[:pausedCount]
+				mu.Unlock()
+				if offset >= 100 {
+					// Capture the stale 101-item snapshot BEFORE blocking so releasing
+					// page 2 delivers the stale response containing p-101 as Paused.
+					select {
+					case page2Started <- struct{}{}:
+					default:
+					}
+					select {
+					case <-releasePage2:
+					case <-r.Context().Done():
+						return
+					}
+				}
+				from := min(offset, len(snapshot))
+				to := len(snapshot)
+				if limit > 0 {
+					to = min(from+limit, len(snapshot))
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": snapshot[from:to], "total": len(snapshot)})
+				if offset >= 100 {
+					select {
+					case page2Served <- struct{}{}:
+					default:
+					}
+				}
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "total": 0})
+		case "/api/v1/library/playlists", "/api/v1/library/music-videos", "/api/v1/library/pending":
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "total": 0})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	s.OpenQueue(TabDone)
+	s.OpenQueue(TabActive)
+	settle(func() bool {
+		rows, _ := s.QueueRows(TabActive)
+		return len(rows) == 100 && s.PausedCount() == totalPaused && s.Queue.List(TabDone).read
+	})
+
+	// Request page 2 (containing p-101) and wait until it is blocked in flight.
+	s.MoreQueue(TabActive)
+	select {
+	case <-page2Started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("page 2 paused request never reached server")
+	}
+
+	// While stale page 2 is still in flight, SSE completes p-101 (unpaused + Complete).
+	mu.Lock()
+	pausedCount = 100
+	doneCount = 1
+	mu.Unlock()
+	doneRec := client.AlbumRecord{
+		Album: domain.Album{
+			ID:         "p-101",
+			Name:       "Paused 101",
+			ArtistName: "Band",
+			ResolvedAt: &now,
+			Paused:     false,
+			Rollup:     domain.Rollup{State: domain.RecordComplete, TracksDone: 5, TracksWanted: 5},
+		},
+		ActivityAt: now.Add(time.Second),
+	}
+	s.ApplyMessage(domain.DownloadFeedMessage{
+		Type:         "resource_updated",
+		ResourceKind: domain.ResourceAlbum,
+		ResourceID:   "p-101",
+		Resource:     doneRec,
+	})
+	settle(func() bool { return s.PausedCount() == 100 })
+
+	// Release the stale page 2 response still listing p-101 as Paused+Partial.
+	releaseOnce.Do(func() { close(releasePage2) })
+	select {
+	case <-page2Served:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stale page 2 response did not finish")
+	}
+	settle(func() bool { return s.Queue.List(TabActive).More == PageIdle })
+
+	activeRows, _ := s.QueueRows(TabActive)
+	doneRows, _ := s.QueueRows(TabDone)
+	if len(activeRows) != 100 {
+		t.Fatalf("[R3] Active tab resurrected completed p-101: len(activeRows) = %d, want 100", len(activeRows))
+	}
+	if got := s.PausedCount(); got != 100 {
+		t.Fatalf("[R3] PausedCount after stale page 2 = %d, want 100", got)
+	}
+	for _, r := range activeRows {
+		if r.Record != nil && r.Record.Ref.ID == "p-101" {
+			t.Fatalf("[R3] completed record p-101 appeared in Active tab rows")
+		}
+	}
+	if len(doneRows) != 1 || doneRows[0].Record == nil || doneRows[0].Record.Ref.ID != "p-101" {
+		t.Fatalf("[R3] Done tab rows = %+v, want single p-101 record", doneRows)
+	}
+}
+
+func TestLoadRecordRunPausedWithFailedTracksMatchesCancelledRunAndRejectsStaleHistory(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 27, 1, 0, 0, 0, time.UTC)
+	ref := domain.ResourceRef{Kind: domain.ResourceAlbum, ID: "123"}
+	pausedWithFailure := Record{
+		Ref: ref, Name: "Four Tracks", By: "Band", ResolvedAt: true, Paused: true, ActivityAt: now,
+		Rollup: domain.Rollup{State: domain.RecordPartial, TracksWanted: 4, TracksDone: 1, TracksFailed: 1},
+	}
+	realCancelled := domain.Job{
+		ID: "job-paused-real", Type: "album", Status: domain.JobCancelled,
+		ResourceKind: domain.ResourceAlbum, ResourceID: "123", Title: "Four Tracks",
+		TotalItems: 4, CompletedItems: 1, FailedItems: 1, CancelledItems: 2,
+		Error: "paused", CreatedAt: now, UpdatedAt: now, FinishedAt: &now,
+	}
+	staleFailed := domain.Job{
+		ID: "job-old-failed", Type: "album", Status: domain.JobFailed,
+		ResourceKind: domain.ResourceAlbum, ResourceID: "123", Title: "Four Tracks",
+		TotalItems: 4, CompletedItems: 1, FailedItems: 1,
+		Error: "old error", CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour),
+	}
+	staleDone := domain.Job{
+		ID: "job-old-done", Type: "album", Status: domain.JobCompleted,
+		ResourceKind: domain.ResourceAlbum, ResourceID: "123", Title: "Four Tracks",
+		TotalItems: 1, CompletedItems: 1,
+		CreatedAt: now.Add(-2 * time.Hour), UpdatedAt: now.Add(-2 * time.Hour),
+	}
+
+	t.Run("cached_cancelled_run_matches_paused_record_with_failed_track", func(t *testing.T) {
+		t.Parallel()
+		s := New(func(fn func()) { fn() }, nil)
+		s.ApplySnapshot(client.DownloadList{Downloads: []domain.Job{realCancelled}, StatusCounts: domain.JobStatusCounts{Cancelled: 1, Total: 1}})
+		var got *Job
+		s.LoadRecordRun(&pausedWithFailure, func(j *Job) { got = j })
+		if got == nil || got.ID != realCancelled.ID || got.RecordOnly {
+			t.Fatalf("LoadRecordRun(cached paused+failed) = %+v, want real job %q", got, realCancelled.ID)
+		}
+	})
+
+	t.Run("uncached_cancelled_run_reads_back_from_backend_even_when_stale_history_cached", func(t *testing.T) {
+		t.Parallel()
+		var listCalls int
+		var mu sync.Mutex
+		s, settle := live(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v1/downloads":
+				if r.URL.Query().Get("resource_id") == "123" {
+					mu.Lock()
+					listCalls++
+					mu.Unlock()
+					_ = json.NewEncoder(w).Encode(client.DownloadList{Downloads: []domain.Job{realCancelled}, Total: 1})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(client.DownloadList{Downloads: []domain.Job{staleFailed}, Total: 201})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "total": 0})
+			}
+		}))
+		settle(func() bool { return s.Job(staleFailed.ID) != nil })
+
+		var got *Job
+		s.LoadRecordRun(&pausedWithFailure, func(j *Job) { got = j })
+		settle(func() bool { return got != nil })
+		if got.ID != realCancelled.ID || got.RecordOnly {
+			t.Fatalf("LoadRecordRun(stale cached + backend cancelled) = %+v, want real %q", got, realCancelled.ID)
+		}
+		mu.Lock()
+		calls := listCalls
+		mu.Unlock()
+		if calls != 1 {
+			t.Fatalf("backend read-back calls = %d, want 1", calls)
+		}
+	})
+
+	t.Run("stale_history_never_hijacks_paused_or_failed_record", func(t *testing.T) {
+		t.Parallel()
+		// Backend only has stale JobFailed / JobCompleted for a paused record -> must fall back to synthetic record, NOT hijack.
+		for _, stale := range []domain.Job{staleFailed, staleDone} {
+			stale := stale
+			s, settle := live(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/api/v1/downloads" && r.URL.Query().Get("resource_id") == "123" {
+					_ = json.NewEncoder(w).Encode(client.DownloadList{Downloads: []domain.Job{stale}, Total: 1})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(client.DownloadList{})
+			}))
+			settle(func() bool { return s.snapshotIn })
+			var got *Job
+			s.LoadRecordRun(&pausedWithFailure, func(j *Job) { got = j })
+			settle(func() bool { return got != nil })
+			if !got.RecordOnly || got.ID != "record:album:123" || got.Status != domain.JobCancelled {
+				t.Fatalf("paused record with only stale %v returned %+v, want synthetic cancelled record:album:123", stale.Status, got)
+			}
+			if s.Job(stale.ID) != nil {
+				t.Fatalf("unmatched stale %v run %q polluted s.byID", stale.Status, stale.ID)
+			}
+		}
+
+		// Non-paused failed record must still reject stale JobCancelled and JobCompleted.
+		unpausedFailed := pausedWithFailure
+		unpausedFailed.Paused = false
+		for _, stale := range []domain.Job{realCancelled, staleDone} {
+			s := New(func(fn func()) { fn() }, nil)
+			s.ApplySnapshot(client.DownloadList{Downloads: []domain.Job{stale}})
+			var got *Job
+			s.LoadRecordRun(&unpausedFailed, func(j *Job) { got = j })
+			if got == nil || !got.RecordOnly || got.ID != "record:album:123" || got.Status != domain.JobFailed {
+				t.Fatalf("unpaused failed record with stale %v returned %+v, want synthetic failed record:album:123", stale.Status, got)
+			}
+		}
+	})
+}
+
+func TestLoadRunFetchesOlderStationByIDAndHandles404AndDeletion(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 27, 1, 0, 0, 0, time.UTC)
+	oldStation := domain.Job{
+		ID: "st-old-205", Type: "station", Status: domain.JobFailed,
+		Title: "Night Drive Radio", Storefront: "jp",
+		TotalItems: 5, CompletedItems: 1, FailedItems: 1,
+		Error: "stream expired", CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour),
+	}
+	missingStation := domain.Job{
+		ID: "st-gone-206", Type: "station", Status: domain.JobFailed,
+		Title: "Deleted Radio", CreatedAt: now.Add(-2 * time.Hour), UpdatedAt: now.Add(-2 * time.Hour),
+	}
+
+	s, settle := live(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/v1/downloads" && r.URL.Query().Get("resource_kind") == "none":
+			_ = json.NewEncoder(w).Encode(client.DownloadList{Downloads: []domain.Job{oldStation, missingStation}, Total: 2})
+		case r.URL.Path == "/api/v1/downloads":
+			_ = json.NewEncoder(w).Encode(client.DownloadList{Total: 250, StatusCounts: domain.JobStatusCounts{Failed: 2, Total: 250}})
+		case r.URL.Path == "/api/v1/downloads/"+oldStation.ID:
+			_ = json.NewEncoder(w).Encode(client.DownloadDetail{
+				Job: oldStation,
+				Items: []domain.JobItem{
+					{ID: "st-item-1", JobID: oldStation.ID, Index: 1, Title: "Track A", Status: domain.ItemFailed, Error: "stream expired"},
+				},
+				EventCursor: 42,
+			})
+		case r.URL.Path == "/api/v1/downloads/"+missingStation.ID:
+			http.NotFound(w, r)
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}, "total": 0})
+		}
+	}))
+	// The initial feed snapshot replaces byID and opens the queue. Wait for
+	// both before loading a station outside that snapshot's recent window.
+	settle(func() bool { return s.Loaded })
+	if s.Queue.FindRun(oldStation.ID) == nil || s.Queue.FindRun(missingStation.ID) == nil {
+		t.Fatal("initial queue did not include both older stations")
+	}
+	if s.Job(oldStation.ID) != nil {
+		t.Fatalf("expected %q outside feed snapshot before LoadRun", oldStation.ID)
+	}
+
+	var got *Job
+	var called bool
+	s.LoadRun(oldStation.ID, func(j *Job) {
+		got = j
+		called = true
+	})
+	settle(func() bool { return called })
+	if got == nil || got.ID != oldStation.ID || len(got.Items) != 1 || got.Items[0].Error != "stream expired" {
+		t.Fatalf("LoadRun(%q) = %+v, want loaded station with error item", oldStation.ID, got)
+	}
+	if s.Job(oldStation.ID) == nil {
+		t.Fatalf("LoadRun(%q) did not populate s.byID", oldStation.ID)
+	}
+
+	// 404 removes the stale station row from the queue and sets a notice.
+	var got404 *Job
+	var called404 bool
+	s.LoadRun(missingStation.ID, func(j *Job) {
+		got404 = j
+		called404 = true
+	})
+	settle(func() bool { return called404 })
+	if got404 != nil {
+		t.Fatalf("LoadRun(404) = %+v, want nil", got404)
+	}
+	if s.Queue.FindRun(missingStation.ID) != nil {
+		t.Fatalf("404 station %q remained in Queue.FindRun", missingStation.ID)
+	}
+	if !s.Notice.Error || s.Notice.Text == "" {
+		t.Fatalf("404 LoadRun did not set error notice: %+v", s.Notice)
 	}
 }

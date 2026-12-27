@@ -6,6 +6,9 @@ import (
 
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+
+	"amdl/apps/desktop/internal/ui/textmorph"
+	"amdl/apps/desktop/internal/widgets"
 )
 
 // flyEdge marks el, the top of the list of the screen under the page,
@@ -29,66 +32,74 @@ func (a *App) flyEdge(el ui.Element) {
 	})
 }
 
-// flyPanel shows the album page's opaque lower panel as this frame of a
-// flight has it: its top, a sharp edge, flies from the top of the list
-// under the page (flyEdge), or, with none, rises with the page; its ground
-// changes color with the page, and covers that list as the rows appear.
+// detailPanelFeather is the vertical band at the top of the album lower panel
+// over which the hero ambient glow dissolves into detailGround with zero hard
+// horizontal seam on classic non-wallpaper themes.
+const detailPanelFeather float32 = 120
+
+// flyPanel shows the album page's lower panel as this frame of a flight has it:
+// on classic themes its top feathers smoothly into detailGround so the ambient
+// hero glow dissolves naturally without a hard y=350px cut; on wallpaper themes
+// detailGround is transparent so the single full-window wallpaper layer stays
+// continuous across hero and tracks. Each list composites its own glass
+// and fades together, so wrapping the panel would add a second pass.
 func (a *App) flyPanel(el ui.Element) {
 	a.ensureSignals()
 	c := ui.Current()
 	f := &a.fly
-	a.glassSurface(el)
+	var (
+		drawCol   style.Color
+		drawAlpha float32
+		hasFill   bool
+	)
+	featherDraw := widgets.GroundFeatherAlpha(detailGround(), func() float32 { return drawAlpha })
+	el.Draw(func(p *ui.Painter, r ui.Rect) {
+		if !hasFill || drawAlpha <= 0.001 || r.W <= 0 || r.H <= 0 {
+			return
+		}
+		fh := min(detailPanelFeather, r.H)
+		if fh > 0 {
+			topRect := ui.Rect{X: r.X, Y: r.Y, W: r.W, H: fh}
+			if !f.moving || f.growing() {
+				featherDraw(p, topRect)
+			} else {
+				// During flight, interpolate color and alpha smoothly with
+				// zero hard top edge so landing matches the resting feather 1:1.
+				stops := make([]ui.GradientStop, 0, 9)
+				for i := 0; i <= 8; i++ {
+					t := float32(i) / 8
+					k := t * t * t * (t*(6*t-15) + 10)
+					stops = append(stops, ui.GradientStop{At: t, Color: drawCol.Alpha(drawAlpha * k)})
+				}
+				p.FillGradient(topRect, ui.LinearGradient{Angle: 180, Stops: stops}, 0)
+			}
+		}
+		if r.H > fh {
+			p.Fill(ui.Rect{X: r.X, Y: r.Y + fh, W: r.W, H: r.H - fh}, drawCol.Alpha(drawAlpha), 0)
+		}
+	})
+	ui.Effect(func() {
+		_ = a.sig.fly.Get()
+		_ = a.sig.revThemes.Get()
+		_ = a.sig.revThemeDraft.Get()
+		dark := a.isDark(c)
+		if ThemeHasWallpaperFor(a.activeThemeDef(), dark) {
+			hasFill = false
+			drawAlpha = 0
+			el.Repaint()
+			return
+		}
+		hasFill = true
+		if !f.moving || f.growing() {
+			drawCol = resolveColorFor(c, detailGround(), dark)
+			drawAlpha = 1
+		} else {
+			drawCol = mixResolvedFor(c, adaptiveInk.Ground, detailGround(), f.light(), dark)
+			drawAlpha = f.groundShown(false)
+		}
+		el.Repaint()
+	})
 	el.Style(
-		style.Dynamic(func() style.Attr {
-			_ = a.sig.fly.Get()
-			_ = a.sig.revThemes.Get()
-			_ = a.sig.revThemeDraft.Get()
-			if !f.moving || f.growing() {
-				return style.Background(detailGround())
-			}
-			dark := a.isDark(c)
-			if ThemeHasWallpaper(a.activeThemeDef()) {
-				panelOp := f.wallpaperPanelShown()
-				if panelOp <= 0.001 {
-					return style.Background(style.Transparent)
-				}
-				dg := resolveColorFor(c, detailGround(), dark)
-				if panelOp >= 0.999 || f.still {
-					return style.Background(dg.Alpha(panelOp))
-				}
-				// Soften the translucent glass top edge with a collapsing mist
-				// gradient during flight so no razor-sharp horizontal cut slices
-				// across the wallpaper or flying cover (works identically on
-				// native and Wasm with zero offscreen blur vignette).
-				topOp := panelOp * panelOp * panelOp
-				featherEnd := (1 - panelOp) * 0.28
-				return style.Of(
-					style.Background(style.Transparent),
-					ui.GradientFill(ui.LinearGradient{
-						From:  dg.Alpha(topOp),
-						To:    dg.Alpha(panelOp),
-						Angle: 180,
-						Start: 0,
-						End:   featherEnd,
-					}),
-				)
-			}
-			shown := f.groundShown(false)
-			return style.Background(mixResolvedFor(c, adaptiveInk.Ground, detailGround(), f.light(), dark).Alpha(shown))
-		}),
-		style.BorderColor(func() style.Color {
-			_ = a.sig.fly.Get()
-			_ = a.sig.revThemes.Get()
-			_ = a.sig.revThemeDraft.Get()
-			if !f.moving || f.growing() {
-				return adaptiveInk.Line
-			}
-			if ThemeHasWallpaper(a.activeThemeDef()) {
-				return adaptiveInk.Line.Alpha(smoothstep(0.60, 0.98, f.wallpaperPanelShown()))
-			}
-			shown := f.groundShown(false)
-			return adaptiveInk.Line.Alpha(shown * unit((f.q-panelLined)/(1-panelLined)))
-		}),
 		ui.LivePose(func() style.Transform {
 			_ = a.sig.fly.Get()
 			_ = a.sig.revThemes.Get()
@@ -98,9 +109,9 @@ func (a *App) flyPanel(el ui.Element) {
 			}
 			t := f.travel()
 			y := flightRise * (1 - t)
-			wallpaper := ThemeHasWallpaper(a.activeThemeDef())
+			wallpaper := a.hasWallpaper(c)
 			if dst := el.LayoutBounds(); dst.H > 0 && f.tracksEdge(dst.Y, wallpaper) {
-				y = lerp(f.edge, dst.Y, t) - dst.Y
+				y = textmorph.Lerp(f.edge, dst.Y, t) - dst.Y
 			}
 			return style.Transform{Y: y}
 		}),
@@ -111,12 +122,13 @@ func (a *App) flyPanel(el ui.Element) {
 // flight. Keep them hidden until the edge passes, then reveal them once.
 // Otherwise a sliver of the selected tab flashes above the track list.
 func (a *App) flyQueueToolbar(el ui.Element) {
+	c := ui.Current()
 	f := &a.fly
 	el.Style(ui.LiveOpacity(func() float32 {
 		_ = a.sig.fly.Get()
 		_ = a.sig.revThemes.Get()
 		_ = a.sig.revThemeDraft.Get()
-		if f.moving && f.blendQueue(ThemeHasWallpaper(a.activeThemeDef())) {
+		if f.moving && f.blendQueue(a.hasWallpaper(c)) {
 			return 1 - f.queueToolbarHidden()
 		}
 		return 1
@@ -127,9 +139,9 @@ func (a *App) flyQueueToolbar(el ui.Element) {
 // album lower panel (0 when the toolbar is fully visible, 1 when hidden).
 func (f *flight) queueToolbarHidden() float32 {
 	if f.out {
-		return smoothstep(0.24, 0.50, f.q)
+		return textmorph.Smoothstep(0.24, 0.50, f.q)
 	}
-	return smoothstep(0.10, 0.30, f.q)
+	return textmorph.Smoothstep(0.10, 0.30, f.q)
 }
 
 // queueToolbarShadowHandoff reports whether a Queue hero flight has no
@@ -145,7 +157,7 @@ func (f *flight) queueToolbarShadowHandoff(wallpaper bool) (active bool, over fl
 		return false, 1
 	}
 	if wallpaper {
-		return true, smoothstep(0, 0.5, f.cross())
+		return true, textmorph.Smoothstep(0, 0.5, f.cross())
 	}
 	return true, f.queueToolbarHidden()
 }
@@ -168,13 +180,13 @@ func (f *flight) blendQueue(wallpaper bool) bool {
 }
 
 func easeOutCubic(e0, e1, x float32) float32 {
-	t := unit((x - e0) / (e1 - e0))
+	t := textmorph.Unit((x - e0) / (e1 - e0))
 	u := 1 - t
 	return 1 - u*u*u
 }
 
 func easeInQuart(e0, e1, x float32) float32 {
-	t := unit((x - e0) / (e1 - e0))
+	t := textmorph.Unit((x - e0) / (e1 - e0))
 	t2 := t * t
 	return t2 * t2
 }
@@ -190,9 +202,9 @@ func (f *flight) groundShown(wallpaper bool) float32 {
 		if f.out {
 			return easeInQuart(0.19, 0.41, f.q)
 		}
-		return smoothstep(0.05, 0.38, f.q)
+		return textmorph.Smoothstep(0.05, 0.38, f.q)
 	}
-	return unit(2 * f.cross())
+	return textmorph.Unit(2 * f.cross())
 }
 
 // wallpaperPanelShown eases the album lower glass panel cohesively with the
@@ -205,25 +217,25 @@ func (f *flight) groundShown(wallpaper bool) float32 {
 //     instead of hanging frozen after the hero disappears.
 func (f *flight) wallpaperPanelShown() float32 {
 	if f.out {
-		return smoothstep(0.42, 0.98, f.q)
+		return textmorph.Smoothstep(0.42, 0.98, f.q)
 	}
-	return smoothstep(0.24, 0.92, f.q)
+	return textmorph.Smoothstep(0.24, 0.92, f.q)
 }
 
 func (f *flight) rowsShown(wallpaper bool) float32 {
 	if wallpaper {
 		if f.out {
-			return smoothstep(0.56, 0.98, f.q)
+			return textmorph.Smoothstep(0.56, 0.98, f.q)
 		}
-		return smoothstep(0.32, 0.95, f.q)
+		return textmorph.Smoothstep(0.32, 0.95, f.q)
 	}
 	if f.blendQueue(wallpaper) {
 		if f.out {
 			return easeOutCubic(0.375, 0.72, f.q)
 		}
-		return smoothstep(0.14, 0.82, f.q)
+		return textmorph.Smoothstep(0.14, 0.82, f.q)
 	}
-	return smoothstep(.5, 1, f.cross())
+	return textmorph.Smoothstep(.5, 1, f.cross())
 }
 
 // flightBlurRadius returns the blur radius for a fading flight element at
@@ -255,7 +267,7 @@ func (a *App) flyRows(el ui.Element) {
 			return a.lateShown()
 		}
 		if f.moving {
-			return f.rowsShown(ThemeHasWallpaper(a.activeThemeDef()))
+			return f.rowsShown(a.hasWallpaper(a.uiCtx()))
 		}
 		return 1
 	}))
@@ -265,7 +277,7 @@ func (a *App) flyRows(el ui.Element) {
 			_ = a.sig.revThemes.Get()
 			_ = a.sig.revThemeDraft.Get()
 			if f.moving && !f.growing() && !f.still && !f.grow {
-				return flightBlurRadius(f.rowsShown(ThemeHasWallpaper(a.activeThemeDef())))
+				return flightBlurRadius(f.rowsShown(a.hasWallpaper(a.uiCtx())))
 			}
 			return 0
 		})
@@ -291,7 +303,7 @@ func (a *App) flyBand(el ui.Element) {
 			}
 			if f.moving {
 				from := f.partsFrom()
-				return unit((f.q - from) / (1 - from))
+				return textmorph.Unit((f.q - from) / (1 - from))
 			}
 			return 1
 		}),
@@ -299,7 +311,7 @@ func (a *App) flyBand(el ui.Element) {
 			_ = a.sig.fly.Get()
 			if f.moving && !f.growing() && !f.still {
 				from := f.partsFrom()
-				op := unit((f.q - from) / (1 - from))
+				op := textmorph.Unit((f.q - from) / (1 - from))
 				return style.Transform{Y: bandRise * (1 - op)}
 			}
 			return style.Transform{}
@@ -310,7 +322,7 @@ func (a *App) flyBand(el ui.Element) {
 			_ = a.sig.fly.Get()
 			if f.moving && !f.growing() && !f.still && !f.grow {
 				from := f.partsFrom()
-				return flightBlurRadius(unit((f.q - from) / (1 - from)))
+				return flightBlurRadius(textmorph.Unit((f.q - from) / (1 - from)))
 			}
 			return 0
 		})
@@ -329,7 +341,7 @@ func (a *App) flyFade(el ui.Element) {
 		}
 		if f.moving {
 			from := f.partsFrom()
-			return unit((f.q - from) / (1 - from))
+			return textmorph.Unit((f.q - from) / (1 - from))
 		}
 		return 1
 	}))
@@ -338,7 +350,7 @@ func (a *App) flyFade(el ui.Element) {
 			_ = a.sig.fly.Get()
 			if f.moving && !f.growing() && !f.still && !f.grow {
 				from := f.partsFrom()
-				return flightBlurRadius(unit((f.q - from) / (1 - from)))
+				return flightBlurRadius(textmorph.Unit((f.q - from) / (1 - from)))
 			}
 			return 0
 		})
@@ -363,7 +375,7 @@ func (a *App) flyFadeClear(el ui.Element) {
 			if !f.out {
 				from = max(from, inCross)
 			}
-			return unit((f.q - from) / (1 - from))
+			return textmorph.Unit((f.q - from) / (1 - from))
 		}
 		return 1
 	}))
@@ -375,7 +387,7 @@ func (a *App) flyFadeClear(el ui.Element) {
 				if !f.out {
 					from = max(from, inCross)
 				}
-				return flightBlurRadius(unit((f.q - from) / (1 - from)))
+				return flightBlurRadius(textmorph.Unit((f.q - from) / (1 - from)))
 			}
 			return 0
 		})

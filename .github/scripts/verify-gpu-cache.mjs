@@ -367,9 +367,18 @@ export async function probeLocalGpuDriverEnv({ env = process.env } = {}) {
 
     const vkInfoBin = resolveExecutableInPath('vulkaninfo', env);
     if (vkInfoBin) {
+      // `extractStableVulkanSummary` ignores Presentable Surfaces, so probe
+      // `vulkaninfo --summary` without display-server variables. A stale
+      // DISPLAY or WAYLAND_DISPLAY (common in Wayland/SSH subshells) makes
+      // vulkaninfo fail trying to query window-system surfaces even when
+      // headless Vulkan rendering succeeds.
+      const vkEnv = { ...env };
+      delete vkEnv.DISPLAY;
+      delete vkEnv.WAYLAND_DISPLAY;
+      delete vkEnv.WAYLAND_SOCKET;
       try {
         const { stdout } = await execFileAsync(vkInfoBin.resolvedPath, ['--summary'], {
-          env,
+          env: vkEnv,
           timeout: 5000,
           maxBuffer: 4 * 1024 * 1024,
         });
@@ -595,7 +604,7 @@ export async function listVerifyGpuGoDeps({ cwd = process.cwd(), goBin = 'go', g
       ),
       execFileAsync(
         goBin,
-        ['list', ...goBuildFlags, '-json', '-deps', '-test', './apps/desktop', './apps/desktop/internal/app', './apps/desktop/internal/ui'],
+        ['list', ...goBuildFlags, '-json', '-deps', '-test', './apps/desktop', './apps/desktop/internal/app', './apps/desktop/internal/ui/...'],
         { cwd, env, timeout: 30000, maxBuffer: 64 * 1024 * 1024 },
       ),
     ]);

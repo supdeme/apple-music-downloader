@@ -15,6 +15,7 @@ import (
 
 	"amdl/apps/desktop/internal/store"
 	"amdl/apps/desktop/internal/testkit"
+	"amdl/apps/desktop/internal/ui/uikit"
 	"amdl/apps/desktop/locales"
 	"amdl/internal/client"
 	"amdl/internal/domain"
@@ -220,7 +221,7 @@ func TestWaitingStatesShowOnlyOnceTheRequestIsSlow(t *testing.T) {
 			a, run := liveApp(t, remoteSettings())
 			a.GoSettings("account")
 			a.Store.Server.Read, a.Store.Server.Wrapper = time.Now(), serving
-			a.set.login.user, a.set.login.pass = "someone@example.com", "not-a-real-password"
+			a.set.Login.User, a.set.Login.Pass = "someone@example.com", "not-a-real-password"
 			return liveTester(a), run, func() bool { return !a.Store.Login.Busy }
 		}},
 		{"download", "Download 1 album", "Starting…", func(t *testing.T) (*ui.Tester, func(func() bool), func() bool) {
@@ -374,9 +375,13 @@ func TestSettingsMultiControlKeysDoNotFlashWhileSaving(t *testing.T) {
 	ui.TakeTurn(t)
 
 	t.Run("embedded tags", func(t *testing.T) {
+		// The demo derives the server start time from each system read.
+		// Keep its displayed minute stable across the save and refresh.
+		now := time.Now()
+		backend, c := testkit.Demo(t, func() time.Time { return now })
+		a, until := threadApp(t, remoteSettings(), c, backend.Transport())
 		// Disable async sidebar cover decoding so a background thumbnail
 		// fade-in cannot race with full-frame pixel comparison during noFlash.
-		a, until := demoApp(t)
 		a.Art = nil
 		a.GoSettings("files")
 		tt := stillTester(a.View, 1280, 1750)
@@ -395,7 +400,7 @@ func TestSettingsMultiControlKeysDoNotFlashWhileSaving(t *testing.T) {
 			noFlash(t, tt, "ALBUMARTISTSORT", func() {
 				until(func() bool { return !a.Store.Config.Saving[key] })
 			})
-			if got := valueText(a.Store.Config.Value(key)); got != want {
+			if got := uikit.ValueText(a.Store.Config.Value(key)); got != want {
 				t.Fatalf("after toggling ALBUMARTISTSORT: got %s, want %s", got, want)
 			}
 		}
@@ -434,7 +439,7 @@ func TestSettingsMultiControlKeysDoNotFlashWhileSaving(t *testing.T) {
 			})
 			until(func() bool { return !a.Store.Config.Saving[key] })
 			tt.Frame()
-			if got := valueText(a.Store.Config.Value(key)); got != want {
+			if got := uikit.ValueText(a.Store.Config.Value(key)); got != want {
 				t.Fatalf("after toggling TTML file: got %s, want %s", got, want)
 			}
 		}
@@ -453,7 +458,7 @@ func TestSettingsMultiControlKeysDoNotFlashWhileSaving(t *testing.T) {
 		}
 		tt.Frame()
 		until(func() bool { return !a.Store.Config.Saving[key] })
-		if got := valueText(a.Store.Config.Value(key)); got != "[lrc ttml]" {
+		if got := uikit.ValueText(a.Store.Config.Value(key)); got != "[lrc ttml]" {
 			t.Fatalf("after rapid TTML+LRC toggle: got %s, want [lrc ttml]", got)
 		}
 	})
@@ -525,16 +530,16 @@ func TestFirstEntryToSettingsDoesNotFlash(t *testing.T) {
 		// Open Settings without draining the store queue so WatchServer stays in flight.
 		a.Go(ScreenSettings)
 		tt.Frame()
-		if a.Screen != ScreenHome || !a.set.warming {
-			t.Fatalf("expected warm gate to hold Home before cap: screen=%v warming=%v", a.Screen, a.set.warming)
+		if a.Screen != ScreenHome || !a.set.Warming {
+			t.Fatalf("expected warm gate to hold Home before cap: screen=%v warming=%v", a.Screen, a.set.Warming)
 		}
 		tt.Advance(settingsWarmCap - 2*16*time.Millisecond - time.Millisecond)
 		if a.Screen != ScreenHome {
 			t.Fatalf("warm gate released early before settingsWarmCap: screen=%v", a.Screen)
 		}
 		tt.Advance(2 * time.Millisecond)
-		if a.Screen != ScreenSettings || a.set.warming {
-			t.Fatalf("warm gate did not fall through after settingsWarmCap: screen=%v warming=%v", a.Screen, a.set.warming)
+		if a.Screen != ScreenSettings || a.set.Warming {
+			t.Fatalf("warm gate did not fall through after settingsWarmCap: screen=%v warming=%v", a.Screen, a.set.Warming)
 		}
 		// The board can have one, two, or four columns. Empty and full
 		// cards must reserve the same space at every breakpoint.
@@ -543,7 +548,7 @@ func TestFirstEntryToSettingsDoesNotFlash(t *testing.T) {
 			for _, width := range []int{860, 1080, 1280, 1460} {
 				tt.Resize(float32(width), 860)
 				tt.Frame()
-				out[width] = a.set.secEls[""].Bounds().H
+				out[width] = a.set.SecEls[""].Bounds().H
 			}
 			return out
 		}
@@ -565,13 +570,13 @@ func TestFirstEntryToSettingsDoesNotFlash(t *testing.T) {
 		a, tt, run := setupHome(t, 1280, 800)
 		a.Go(ScreenSettings)
 		tt.Frame()
-		if !a.set.warming {
+		if !a.set.Warming {
 			t.Fatal("expected warming to be active")
 		}
 		a.Go(ScreenQueue)
 		tt.Frame()
-		if a.set.warming || a.Screen != ScreenQueue {
-			t.Fatalf("expected Queue to cancel warming: warming=%v screen=%v", a.set.warming, a.Screen)
+		if a.set.Warming || a.Screen != ScreenQueue {
+			t.Fatalf("expected Queue to cancel warming: warming=%v screen=%v", a.set.Warming, a.Screen)
 		}
 		run(func() bool { return !a.Store.Server.Read.IsZero() })
 		tt.Advance(settingsWarmCap + 50*time.Millisecond)

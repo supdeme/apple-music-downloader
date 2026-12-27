@@ -2,34 +2,20 @@ package ui
 
 import (
 	"runtime"
-	"sync"
 	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"amdl/apps/desktop/internal/store"
+	"amdl/apps/desktop/internal/ui/uikit"
 	"amdl/apps/desktop/internal/widgets"
 	"amdl/apps/desktop/locales"
 	"amdl/internal/client"
 )
 
 // shortcutLabel names the field's shortcut as the platform writes it.
-var shortcutLabel = map[bool]string{true: "⌘L", false: "Ctrl L"}[runtime.GOOS == "darwin"]
-
-// The main window's columns, in DIPs.
-const (
-	// sidebarWidth is the sidebar's width.
-	sidebarWidth = 232
-	// compactContent is the page width below which the pages use their
-	// compact layout (the 820×560 board with the sidebar open).
-	compactContent = 768
-	// sidebarFits is the narrowest window the sidebar stays open in by
-	// itself; a narrower one closes it until the user opens it there.
-	sidebarFits = sidebarWidth + compactContent
-	// sidebarSlide is how long the sidebar takes to open or close.
-	sidebarSlide = 200 * time.Millisecond
-)
+var shortcutLabel = uikit.FieldShortcutLabel(uikit.MacKeys())
 
 // WatchChrome runs fn whenever theme, sidebar visibility, setup containment, or
 // UI locale changes so the host window can sync native appearance and menus.
@@ -46,26 +32,6 @@ func (a *App) WatchChrome(fn func()) {
 	})
 }
 
-var appsByContext sync.Map // map[*ui.Context]*App
-
-func bindWindowApp(c *ui.Context, a *App) {
-	if c == nil || a == nil {
-		return
-	}
-	appsByContext.Store(c, a)
-	ui.OnCleanup(func() {
-		appsByContext.Delete(c)
-	})
-}
-
-// windowApp resolves the main window for shared controls. Standalone
-// widgets and secondary panels need not have an App.
-func windowApp(c *ui.Context) *App {
-	v, _ := appsByContext.Load(c)
-	a, _ := v.(*App)
-	return a
-}
-
 // View builds the main window.
 func (a *App) View() {
 	a.ensureSignals()
@@ -74,7 +40,7 @@ func (a *App) View() {
 	}
 	c := ui.Current()
 	a.attachCtx(c)
-	bindWindowApp(c, a)
+	uikit.BindWindowApp(c, a)
 	widgets.BindMotionScaler(c, a.tune.slowed)
 	a.syncTextsLocale()
 	winSize := c.Size()
@@ -93,8 +59,8 @@ func (a *App) View() {
 
 	ui.Effect(func() {
 		_ = a.sig.revLogin.Get()
-		a.set.login.settle(a.Store.Login)
-		a.su.login.settle(a.Store.Login)
+		a.set.Login.Settle(a.Store.Login)
+		a.su.Login.Settle(a.Store.Login)
 	})
 
 	// Follow window width for sidebar auto-collapse and compact layout.
@@ -129,7 +95,7 @@ func (a *App) View() {
 		_ = a.sig.revConfig.Get()
 		_ = a.sig.revConn.Get()
 		_ = a.sig.appRuntime.Get()
-		return a.set.warming && !a.settingsNeedsWarm()
+		return a.set.Warming && !a.settingsNeedsWarm()
 	}, func(ready, _ bool) {
 		if ready {
 			a.finishSettingsWarm()
@@ -253,9 +219,14 @@ func (a *App) View() {
 	type sideState struct {
 		open     bool
 		measured bool
+		inSetup  bool
 	}
 	readSide := func() sideState {
-		return sideState{open: shown(), measured: winSize.Get().Width > 0}
+		return sideState{
+			open:     shown(),
+			measured: winSize.Get().Width > 0,
+			inSetup:  a.sig.screen.Get() == ScreenSetup,
+		}
 	}
 	initSideState := ui.Untrack(readSide)
 	initSide := float32(0)
@@ -268,9 +239,11 @@ func (a *App) View() {
 		if next.open {
 			target = sidebarWidth
 		}
-		if (!prev.measured && next.measured) || !a.isDesktop() {
+		if (!prev.measured && next.measured) || !a.isDesktop() || next.inSetup || prev.inSetup {
 			// Initial viewport measurement (e.g. WASM before first ResizeObserver /
-			// drawFrame) or entering narrow tiers settles the push sidebar at once.
+			// drawFrame), entering narrow tiers, or transitioning into/out of
+			// full-screen Setup settles the push sidebar immediately so frame 0
+			// never displays a split sidebar alongside Setup.
 			side.Jump(target)
 			return
 		}
@@ -303,15 +276,26 @@ func (a *App) View() {
 		}
 		return sw
 	}
+	a.sideWidthFn = sideWidth
+	ui.OnCleanup(func() {
+		a.sideWidthFn = nil
+	})
 	pageWidth := func() float32 {
 		return max(0, winSize.Get().Width-sideWidth())
 	}
 	titleClear := &titleClearance{
-		leftW:  ui.NewSignal(float32(0)),
-		rightW: ui.NewSignal(float32(0)),
+		LeftW:  ui.NewSignal(float32(0)),
+		RightW: ui.NewSignal(float32(0)),
 	}
 
 	root := ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill))
+	a.rootEl = root
+	ui.OnCleanup(func() {
+		if a.rootEl == root {
+			a.rootEl = ui.Element{}
+		}
+	})
+	root.ObserveInput(a.observeUserInput)
 	a.linkTarget(root)
 	a.fileTarget(root)
 	a.bindOrderRoot(root)
@@ -342,7 +326,7 @@ func (a *App) View() {
 					s.Background(func() s.Color {
 						_ = a.sig.revThemes.Get()
 						_ = a.sig.revThemeDraft.Get()
-						if ThemeHasWallpaper(a.activeThemeDef()) {
+						if a.hasWallpaper(c) {
 							return s.Transparent
 						}
 						return adaptiveInk.Ground
@@ -378,15 +362,15 @@ func (a *App) View() {
 								a.setupScreen()
 							})
 						}, func() {
+							a.titleBar(sideWidth, func() bool {
+								_ = a.sig.fly.Get()
+								return !a.fly.grow
+							}, titleClear)
 							ui.Box().Style(
 								s.Position(s.Absolute),
 								s.Top(0),
 								s.Left(0), s.Right(0), s.Bottom(0),
 							).Children(func() { a.screens(pageWidth) })
-							a.titleBar(sideWidth, func() bool {
-								_ = a.sig.fly.Get()
-								return !a.fly.grow
-							}, titleClear)
 						})
 					})
 					ui.Show(func() bool {
@@ -407,6 +391,7 @@ func (a *App) View() {
 			})
 			a.mobileTabBar()
 			a.sidebarDrawer(vib, drawer)
+			a.wallpaperTopEdgeFeather(sideWidth)
 			ui.Show(func() bool { return a.sig.screen.Get() != ScreenSetup }, func() {
 				a.sidebarToggle()
 				a.playerTitleSlot(func() bool { return !a.titlePlayerAllowed() }, titleClear)
@@ -489,34 +474,13 @@ func (a *App) shortcuts() {
 				a.exitMotionPlayback()
 				return
 			}
+			a.backKeyedReturn = true
 			a.Back()
 		})
 	})
 	ui.Show(func() bool { return a.sig.screen.Get() == ScreenHome && !a.playerExpanded() }, func() {
 		a.homeKeys()
 	})
-}
-
-// captionGap is the room kept between the title bar's buttons and the window
-// buttons at its right. Windows' caption buttons are 46 wide and take
-// the hover over their whole box, so a button 8 from them is a slip away
-// from Close; the other systems' controls are small and round.
-var captionGap = captionGapFor(runtime.GOOS)
-
-func captionGapFor(goos string) float32 {
-	if goos == "windows" {
-		return 16
-	}
-	return 8
-}
-
-// titleClearance tracks the active album title bar's leading (Back) and
-// trailing (actions) widths so the centered title-bar mini player can stay
-// fixed at window center whenever space permits and yield cleanly only when
-// narrow windows would otherwise collide with the buttons.
-type titleClearance struct {
-	leftOwner, rightOwner ui.Element
-	leftW, rightW         *ui.Signal[float32]
 }
 
 // titleBar is the content's top strip, which drags the window, clear of
@@ -534,7 +498,7 @@ func (a *App) titleBar(sideWidth func() float32, page func() bool, tc *titleClea
 	// 52 DIP desktop drag strip so content starts cleanly near the top.
 	ui.Show(func() bool { return !a.isPhone() || album() }, func() {
 		ui.Row().Style(
-			s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0),
+			s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0), s.ZIndex(2),
 			s.Height(func() s.Length {
 				if a.isPhone() {
 					return s.Px(mobileTopBarHeight)
@@ -549,14 +513,14 @@ func (a *App) titleBar(sideWidth func() float32, page func() bool, tc *titleClea
 				if a.isStandaloneVideoScreen() {
 					minPad = a.videoDetailPadX()
 				}
-				return max(minPad, toggleRight(bar.Get())+10-sideWidth())
+				return max(minPad, uikit.ToggleRight(bar.Get())+10-sideWidth())
 			}),
 			s.PaddingEnd(func() float32 {
 				if a.isPhone() {
 					return 12
 				}
 				if r := bar.Get().Right; r > 0 {
-					return r + captionGap
+					return r + uikit.CaptionGap
 				}
 				if a.isStandaloneVideoScreen() {
 					return a.videoDetailPadX()
@@ -570,17 +534,17 @@ func (a *App) titleBar(sideWidth func() float32, page func() bool, tc *titleClea
 			ui.Show(album, func() {
 				backWrap := ui.Row().Style(s.Align(s.Center), s.MinWidth(0), s.Shrink(1))
 				if tc != nil {
-					tc.leftOwner = backWrap
+					tc.LeftOwner = backWrap
 					backSize := backWrap.Size()
 					ui.Watch(backSize.Get, func(sz, _ ui.Size) {
-						if tc.leftOwner == backWrap {
-							tc.leftW.Set(sz.Width)
+						if tc.LeftOwner == backWrap {
+							tc.LeftW.Set(sz.Width)
 						}
 					})
 					ui.OnCleanup(func() {
-						if tc.leftOwner == backWrap {
-							tc.leftOwner = ui.Element{}
-							tc.leftW.Set(0)
+						if tc.LeftOwner == backWrap {
+							tc.LeftOwner = ui.Element{}
+							tc.LeftW.Set(0)
 						}
 					})
 				}
@@ -616,9 +580,32 @@ func (a *App) titleBar(sideWidth func() float32, page func() bool, tc *titleClea
 						a.flyFade(b)
 						b.OnClick(func() {
 							if a.Screen == ScreenAlbum {
+								a.backKeyedReturn = b.FocusVisible()
 								a.Back()
 							}
 						})
+						if bk.in {
+							a.albumBackEl = b
+							ui.OnCleanup(func() {
+								if a.albumBackEl == b {
+									a.albumBackEl = ui.Element{}
+								}
+							})
+							ui.AfterFrame(func() {
+								if !a.focusAlbumBack || a.Screen != ScreenAlbum || !b.Valid() {
+									return
+								}
+								if a.PageMotion && !a.fly.ready {
+									return
+								}
+								a.focusAlbumBack = false
+								if a.inputSeq != a.albumFocusSeq || c.FocusInOverlay() {
+									return
+								}
+								keyed := a.albumOpenedByKeys
+								b.Focus(ui.FocusOptions{PreventScroll: true, FocusVisible: keyed, NoRing: !keyed})
+							})
+						}
 					})
 				})
 			})
@@ -626,17 +613,17 @@ func (a *App) titleBar(sideWidth func() float32, page func() bool, tc *titleClea
 			ui.Show(album, func() {
 				acts := ui.Row().Style(s.Gap(8), s.Align(s.Center), s.NoShrink(true))
 				if tc != nil {
-					tc.rightOwner = acts
+					tc.RightOwner = acts
 					actsSize := acts.Size()
 					ui.Watch(actsSize.Get, func(sz, _ ui.Size) {
-						if tc.rightOwner == acts {
-							tc.rightW.Set(sz.Width)
+						if tc.RightOwner == acts {
+							tc.RightW.Set(sz.Width)
 						}
 					})
 					ui.OnCleanup(func() {
-						if tc.rightOwner == acts {
-							tc.rightOwner = ui.Element{}
-							tc.rightW.Set(0)
+						if tc.RightOwner == acts {
+							tc.RightOwner = ui.Element{}
+							tc.RightW.Set(0)
 						}
 					})
 				}
@@ -687,7 +674,45 @@ func (a *App) toast() {
 			cancel = c.After(nextWait, func() { tick.Set(tick.Peek() + 1) })
 		}
 	})
+	currentLocale := func() string {
+		if loc := c.Locale(); loc != "" {
+			return loc
+		}
+		return locales.Current()
+	}
+	// Permanently clear any pre-formatted (non-Format) toast when the UI
+	// language changes so switching A -> B -> A within 4s never resurrects it,
+	// while Format-backed toasts continue re-translating live.
+	ui.Effect(func() {
+		loc := currentLocale()
+		_ = a.sig.revNotice.Get()
+		if a.Store == nil {
+			a.lastToastLocale = loc
+			return
+		}
+		n := a.Store.Notice
+		localeChanged := a.lastToastLocale != "" && a.lastToastLocale != loc
+		noticeMismatch := n.Locale != "" && n.Locale != loc
+		if (localeChanged || noticeMismatch) && n.Format == nil && n.Text != "" {
+			a.Store.ClearStaticNotice()
+		}
+		a.lastToastLocale = loc
+	})
+	noticeText := func(n store.Notice) string {
+		if n.Format != nil {
+			return n.Format()
+		}
+		if n.Text == "" {
+			return ""
+		}
+		loc := currentLocale()
+		if (n.Locale != "" && n.Locale != loc) || (a.lastToastLocale != "" && a.lastToastLocale != loc) {
+			return ""
+		}
+		return n.Text
+	}
 	ui.Show(func() bool {
+		_ = c.Locale()
 		_ = a.sig.revNotice.Get()
 		_ = a.sig.dropping.Get()
 		_ = a.sig.dropSinceNano.Get()
@@ -696,7 +721,7 @@ func (a *App) toast() {
 			return true
 		}
 		n := a.Store.Notice
-		return n.Text != "" && c.Now().Sub(n.At) < 4*time.Second
+		return noticeText(n) != "" && c.Now().Sub(n.At) < 4*time.Second
 	}, func() {
 		ui.Overlay(func() {
 			type toastKey struct {
@@ -707,6 +732,7 @@ func (a *App) toast() {
 				dock     bool
 			}
 			ui.DynamicOn(func() toastKey {
+				_ = c.Locale()
 				_ = a.sig.revNotice.Get()
 				_ = a.sig.dropping.Get()
 				_ = a.sig.dropSinceNano.Get()
@@ -716,14 +742,15 @@ func (a *App) toast() {
 				_ = tick.Get()
 				dropping := a.waited(a.dropping != "", a.dropSince)
 				n := a.Store.Notice
-				activeNotice := n.Text != "" && c.Now().Sub(n.At) < 4*time.Second
+				txt := noticeText(n)
+				activeNotice := txt != "" && c.Now().Sub(n.At) < 4*time.Second
 				kind := n.Kind
 				if n.Error {
 					kind = store.NoticeError
 				}
 				showErr := activeNotice && kind == store.NoticeError
 				showDropping := dropping && !showErr
-				text := n.Text
+				text := txt
 				if showDropping {
 					text = locales.ToastLookingUpLink()
 				}
@@ -733,6 +760,9 @@ func (a *App) toast() {
 				}
 				return toastKey{text: text, kind: kind, errKind: errKind, dropping: showDropping, dock: a.dockShown()}
 			}, func(tk toastKey) {
+				if tk.text == "" {
+					return
+				}
 				ic, col := icCheck, adaptiveInk.ToastOK
 				switch tk.kind {
 				case store.NoticeError:

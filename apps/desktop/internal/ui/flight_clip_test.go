@@ -37,7 +37,7 @@ func TestFlightClipClipsTilesScrolledPastHalfway(t *testing.T) {
 
 	// At q=0 growBox must start at view.Y (below the search bar), not at Y=20.
 	f.q = 0
-	f.src[partCover] = flightSrc{ok: true, box: topClipped, size: 12}
+	f.src[partCover] = flightSrc{Ok: true, Box: topClipped, Size: 12}
 	r, _ := f.growBox(main)
 	if r.Y != view.Y || r.H != 60 {
 		t.Fatalf("growBox at q=0 for top-clipped cover = (Y=%.1f, H=%.1f), want (Y=%.1f, H=60)", r.Y, r.H, view.Y)
@@ -133,7 +133,7 @@ func TestMarkLookCopyDoneCheckSkipsUnderlyingGlyph(t *testing.T) {
 func TestClippedCoverSettlesBeforeHandoff(t *testing.T) {
 	t.Parallel()
 	f := flight{grow: true, moving: true, views: []ui.Rect{{X: 232, Y: 427, W: 1048, H: 373}}}
-	src := flightSrc{ok: true, box: ui.Rect{X: 260, Y: 409, W: 44, H: 44}, size: 4}
+	src := flightSrc{Ok: true, Box: ui.Rect{X: 260, Y: 409, W: 44, H: 44}, Size: 4}
 	dst := ui.Rect{X: 264, Y: 78, W: 248, H: 248}
 	var last float32
 	for n := range 1001 {
@@ -165,4 +165,49 @@ func TestCoverClipReleasesShadowWhileMoving(t *testing.T) {
 			t.Fatal("shadow still clipped within the last percent of travel")
 		}
 	}
+}
+
+// Rows can paint behind the toolbar glass. A departing cover is drawn above
+// the toolbar, so its first frame must still clip to the visible list.
+func TestLibraryFlightClipsAtToolbar(t *testing.T) {
+	t.Parallel()
+	ui.TakeTurn(t)
+	a, tt, _ := bulkApp(t, 80, 1280)
+	first := a.appleFrom("albums", a.Store.Library.Apple.Items[0])
+	for _, src := range a.fly.sources {
+		if src.part != partCover || src.from != first {
+			continue
+		}
+		tt.Scroll(ui.Point{X: 700, Y: 450}, 0, tileGap+30)
+		a.fly.snapshotViews(ScreenLibrary)
+		if top, _ := a.fly.flightClip(src.el.Bounds()); abs32(top-30) > 0.5 {
+			t.Fatalf("first cover should start its flight with 30 DIP behind the toolbar, got %g", top)
+		}
+		return
+	}
+	t.Fatal("missing first library cover")
+}
+
+func TestQueueFlightClipsAtToolbar(t *testing.T) {
+	t.Parallel()
+	ui.TakeTurn(t)
+	a, tt, _, _ := queueMotionFixture(t)
+	area := a.qf.listArea.Bounds()
+	for _, src := range a.fly.sources {
+		if src.part != partCover || !src.el.Valid() {
+			continue
+		}
+		r := src.el.Bounds()
+		if r.Y < area.Y || r.Y-area.Y+12 > a.qf.listScroll.MaxY() {
+			continue
+		}
+		a.qf.listScroll.ScrollTo(0, r.Y-area.Y+12)
+		tt.Frame()
+		a.fly.snapshotViews(ScreenQueue)
+		if top, _ := a.fly.flightClip(src.el.Bounds()); abs32(top-12) > 0.5 {
+			t.Fatalf("queue cover should start its flight with 12 DIP behind the toolbar, got %g", top)
+		}
+		return
+	}
+	t.Fatal("missing scrollable queue cover")
 }

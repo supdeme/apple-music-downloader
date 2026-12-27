@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"amdl/internal/config"
 	"amdl/internal/domain"
 )
 
@@ -68,17 +69,22 @@ func (q RecordQuery) values() url.Values {
 
 // RecordReset is the body of POST /api/v1/library/{kind}/{id}/reset.
 type RecordReset struct {
-	What   string              `json:"what"`
-	Slot   string              `json:"slot,omitempty"`
-	Songs  []string            `json:"songs,omitempty"`
-	Codecs []string            `json:"codecs,omitempty"`
-	States []domain.AudioState `json:"states,omitempty"`
+	What         string              `json:"what"`
+	Slot         string              `json:"slot,omitempty"`
+	Songs        []string            `json:"songs,omitempty"`
+	Codecs       []string            `json:"codecs,omitempty"`
+	States       []domain.AudioState `json:"states,omitempty"`
+	ReplaceSlots *[]string           `json:"replace_slots,omitempty"`
 }
 
 // ResetRecord re-arms slots of a record (kind album or playlist) and returns
 // the run it queued, nil when none. A record with an active run answers
 // run_active.
 func (c *Client) ResetRecord(ctx context.Context, kind domain.ResourceKind, id string, r RecordReset) (*domain.Job, error) {
+	// A supplied nil slice authorizes no replacements. Only a nil pointer omits the field.
+	if r.ReplaceSlots != nil && *r.ReplaceSlots == nil {
+		r.ReplaceSlots = &[]string{}
+	}
 	var out struct {
 		Job *domain.Job `json:"job"`
 	}
@@ -294,9 +300,45 @@ func (c *Client) ResetLibrary(ctx context.Context, what string, states, flags []
 type RecordFiles struct {
 	Size          int64
 	Storefront    string
+	Overrides     *config.DownloadOverrides
 	SongStates    map[string]domain.AudioState
+	MainFiles     []RecordMainFile
+	Files         []RecordFileSlot
 	ALACDamage    map[string]RecordFileDamage
 	CodecFallback map[string]*domain.CodecFallback
+}
+
+// RecordMainFile describes one track's main-slot file on disk returned by
+// GET /api/v1/library/{kind}s/{id}.
+type RecordMainFile struct {
+	SongID          string
+	AudioState      domain.AudioState
+	QualityPriority []string
+	Path            string
+	Codec           string
+	QualityLabel    string
+	BitDepth        int
+	SampleRate      int
+	Bitrate         int
+	FileSize        int64
+	CompletedAt     *time.Time
+}
+
+// RecordFileSlot describes one track file slot (main or secondary quality)
+// returned by GET /api/v1/library/{kind}s/{id}.
+type RecordFileSlot struct {
+	SongID          string
+	Slot            string
+	AudioState      domain.AudioState
+	QualityPriority []string
+	Path            string
+	Codec           string
+	QualityLabel    string
+	BitDepth        int
+	SampleRate      int
+	Bitrate         int
+	FileSize        int64
+	CompletedAt     *time.Time
 }
 
 // RecordFileDamage pairs a persisted ALACDamage with its slot sample rate for
@@ -309,31 +351,70 @@ type RecordFileDamage struct {
 // RecordFiles reads the record's files.
 func (c *Client) RecordFiles(ctx context.Context, ref domain.ResourceRef) (RecordFiles, error) {
 	var d struct {
-		PinnedStorefront string `json:"pinned_storefront"`
-		StorefrontRead   string `json:"storefront_read"`
+		PinnedStorefront string                    `json:"pinned_storefront"`
+		StorefrontRead   string                    `json:"storefront_read"`
+		Overrides        *config.DownloadOverrides `json:"overrides"`
 		Tracks           []struct {
 			SongID string `json:"song_id"`
 			Files  []struct {
-				Slot          string                `json:"slot"`
-				AudioState    domain.AudioState     `json:"audio_state"`
-				FileSize      int64                 `json:"file_size"`
-				SampleRate    int                   `json:"sample_rate"`
-				ALACDamage    *domain.ALACDamage    `json:"alac_damage"`
-				CodecFallback *domain.CodecFallback `json:"codec_fallback"`
+				Slot            string                `json:"slot"`
+				AudioState      domain.AudioState     `json:"audio_state"`
+				QualityPriority []string              `json:"quality_priority"`
+				Path            string                `json:"path"`
+				Codec           string                `json:"codec"`
+				QualityLabel    string                `json:"quality_label"`
+				BitDepth        int                   `json:"bit_depth"`
+				FileSize        int64                 `json:"file_size"`
+				SampleRate      int                   `json:"sample_rate"`
+				Bitrate         int                   `json:"bitrate"`
+				CompletedAt     *time.Time            `json:"completed_at"`
+				ALACDamage      *domain.ALACDamage    `json:"alac_damage"`
+				CodecFallback   *domain.CodecFallback `json:"codec_fallback"`
 			} `json:"files"`
 		} `json:"tracks"`
 	}
 	if err := c.do(ctx, http.MethodGet, recordPath(ref.Kind, ref.ID), nil, nil, &d); err != nil {
 		return RecordFiles{}, err
 	}
-	out := RecordFiles{Storefront: d.PinnedStorefront}
+	out := RecordFiles{Storefront: d.PinnedStorefront, Overrides: d.Overrides}
 	if out.Storefront == "" {
 		out.Storefront = d.StorefrontRead
 	}
 	for _, t := range d.Tracks {
 		for _, f := range t.Files {
-			if f.Slot == "main" {
+			slot := f.Slot
+			if slot == "" {
+				slot = domain.SlotMain
+			}
+			out.Files = append(out.Files, RecordFileSlot{
+				SongID:          t.SongID,
+				Slot:            slot,
+				AudioState:      f.AudioState,
+				QualityPriority: f.QualityPriority,
+				Path:            f.Path,
+				Codec:           f.Codec,
+				QualityLabel:    f.QualityLabel,
+				BitDepth:        f.BitDepth,
+				SampleRate:      f.SampleRate,
+				Bitrate:         f.Bitrate,
+				FileSize:        f.FileSize,
+				CompletedAt:     f.CompletedAt,
+			})
+			if slot == domain.SlotMain {
 				out.Size += f.FileSize
+				out.MainFiles = append(out.MainFiles, RecordMainFile{
+					SongID:          t.SongID,
+					AudioState:      f.AudioState,
+					QualityPriority: f.QualityPriority,
+					Path:            f.Path,
+					Codec:           f.Codec,
+					QualityLabel:    f.QualityLabel,
+					BitDepth:        f.BitDepth,
+					SampleRate:      f.SampleRate,
+					Bitrate:         f.Bitrate,
+					FileSize:        f.FileSize,
+					CompletedAt:     f.CompletedAt,
+				})
 				if t.SongID != "" && f.AudioState != "" {
 					if out.SongStates == nil {
 						out.SongStates = make(map[string]domain.AudioState)

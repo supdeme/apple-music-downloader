@@ -48,6 +48,7 @@ func (a *App) screens(page func() float32) {
 	}
 
 	ui.Show(func() bool { return underScreen() != ScreenAlbum }, func() {
+		c := ui.Current()
 		ui.DynamicOn(underScreen, func(u Screen) {
 			l := layer(u, barTop)
 			l.Hidden(func() bool { return !showUnder() })
@@ -56,7 +57,7 @@ func (a *App) screens(page func() float32) {
 				if f.moving && !f.growing() {
 					_ = a.sig.revThemes.Get()
 					_ = a.sig.revThemeDraft.Get()
-					return f.underLayerOpacity(ThemeHasWallpaper(a.activeThemeDef()))
+					return f.underLayerOpacity(a.hasWallpaper(c))
 				}
 				return 1
 			}))
@@ -66,7 +67,7 @@ func (a *App) screens(page func() float32) {
 					if f.moving && !f.growing() && !f.out && !f.still && !f.grow {
 						_ = a.sig.revThemes.Get()
 						_ = a.sig.revThemeDraft.Get()
-						op := f.underLayerOpacity(ThemeHasWallpaper(a.activeThemeDef()))
+						op := f.underLayerOpacity(a.hasWallpaper(c))
 						if op > 0 && op < 1 {
 							return flightBlurRadius(op)
 						}
@@ -76,6 +77,32 @@ func (a *App) screens(page func() float32) {
 			}
 			l.Children(func() {
 				a.inScreen(u, func() { a.screen(u, page) })
+			})
+			ui.AfterFrame(func() {
+				if a.Screen != u || a.fly.moving || a.pendingDetailReturn == nil || a.pendingDetailReturnTo != u {
+					return
+				}
+				ret := *a.pendingDetailReturn
+				a.pendingDetailReturn = nil
+				if a.inputSeq != ret.seq || c.FocusInOverlay() {
+					return
+				}
+				if u == ScreenHome && ret.hitKey != "" && ret.keyed {
+					a.searchSel = ret.hitKey
+					a.searchKeyed = true
+					a.requestGridFocus()
+					return
+				}
+				opts := ui.FocusOptions{PreventScroll: true, FocusVisible: ret.keyed, NoRing: !ret.keyed}
+				if ret.el.Valid() {
+					ret.el.Focus(opts)
+					if ret.el.Focused() {
+						return
+					}
+				}
+				if nav, ok := a.sidebarNavEl[u]; ok && nav.Valid() {
+					nav.Focus(opts)
+				}
 			})
 		})
 	})
@@ -121,25 +148,25 @@ func (a *App) flightGuard() {
 	guard.Children(func() {
 		ui.Show(func() bool {
 			_ = a.sig.fly.Get()
-			return a.sig.screen.Get() != ScreenAlbum && f.lostAt == 0 && f.src[partCover].ok
+			return a.sig.screen.Get() != ScreenAlbum && f.lostAt == 0 && f.src[partCover].Ok
 		}, func() {
 			again := ui.ButtonBase().Key("reopen").Label(locales.ActionOpenAgain()).Style(
 				style.Position(style.Absolute),
 				style.Left(func() style.Length {
 					_ = a.sig.fly.Get()
-					return style.Offset(f.src[partCover].box.X - guard.LayoutBounds().X)
+					return style.Offset(f.src[partCover].Box.X - guard.LayoutBounds().X)
 				}),
 				style.Top(func() style.Length {
 					_ = a.sig.fly.Get()
-					return style.Offset(f.src[partCover].box.Y - guard.LayoutBounds().Y)
+					return style.Offset(f.src[partCover].Box.Y - guard.LayoutBounds().Y)
 				}),
 				style.Width(func() style.Length {
 					_ = a.sig.fly.Get()
-					return style.Px(f.src[partCover].box.W)
+					return style.Px(f.src[partCover].Box.W)
 				}),
 				style.Height(func() style.Length {
 					_ = a.sig.fly.Get()
-					return style.Px(f.src[partCover].box.H)
+					return style.Px(f.src[partCover].Box.H)
 				}),
 				style.Cursor(style.CursorPointer),
 			)

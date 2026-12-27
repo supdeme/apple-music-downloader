@@ -174,8 +174,8 @@ func TestSetupUpgradeWizardSteppedFlow(t *testing.T) {
 		t.Fatalf("step 3 -> 2 Back: %v", err)
 	}
 	tt.Frame()
-	if a.su.upgradeStep != 1 || !tt.HasText("Before you start") {
-		t.Fatalf("expected step 2 after Back, step=%d texts=%q", a.su.upgradeStep, tt.Texts())
+	if a.su.UpgradeStep != 1 || !tt.HasText("Before you start") {
+		t.Fatalf("expected step 2 after Back, step=%d texts=%q", a.su.UpgradeStep, tt.Texts())
 	}
 
 	// Running stage: background handoff + cancel.
@@ -216,11 +216,11 @@ func TestSetupUpgradeWizardSteppedFlow(t *testing.T) {
 	a.Store.Upgrades.Tools[0].LastError = "insufficient free disk space"
 	a.OpenUpgradeGuide(false)
 	tt.Frame()
-	if a.su.upgradeStep != 2 || !tt.HasText("Retry remaining 312 files") || !tt.HasText("insufficient free disk space") {
-		t.Fatalf("failed reopen mismatch: step=%d texts=%q", a.su.upgradeStep, tt.Texts())
+	if a.su.UpgradeStep != 2 || !tt.HasText("Retry remaining 312 files") || !tt.HasText("insufficient free disk space") {
+		t.Fatalf("failed reopen mismatch: step=%d texts=%q", a.su.UpgradeStep, tt.Texts())
 	}
 
-	// Done state.
+	// Done state (opened manually from Settings -> Done instead of Open AMDL).
 	a.Store.Upgrades.Tools[0].State = client.UpgradeStateDone
 	a.Store.Upgrades.Tools[0].LastError = ""
 	a.Store.Upgrades.Tools[0].Probe.Actionable = 0
@@ -231,7 +231,7 @@ func TestSetupUpgradeWizardSteppedFlow(t *testing.T) {
 	}
 	a.OpenUpgradeGuide(false)
 	tt.Frame()
-	if !tt.HasText("Migration Complete") || !tt.HasText("312 upgraded") || !tt.HasText("Open AMDL") {
+	if !tt.HasText("Migration Complete") || !tt.HasText("312 upgraded") || !tt.HasText("Done") {
 		t.Fatalf("done state mismatch: %q", tt.Texts())
 	}
 }
@@ -280,8 +280,8 @@ func TestSetupUpgradeMultiVersionPipeline(t *testing.T) {
 		t.Fatalf("skip stage 1: %v", err)
 	}
 	tt.Frame()
-	if a.su.upgradeStageIdx != 1 || !tt.HasText("Stage 2 of 2 · Faststart M4A") || !tt.HasText("Faststart M4A migration") {
-		t.Fatalf("expected pipeline stage 2, idx=%d texts=%q", a.su.upgradeStageIdx, tt.Texts())
+	if a.su.UpgradeStageIdx != 1 || !tt.HasText("Stage 2 of 2 · Faststart M4A") || !tt.HasText("Faststart M4A migration") {
+		t.Fatalf("expected pipeline stage 2, idx=%d texts=%q", a.su.UpgradeStageIdx, tt.Texts())
 	}
 }
 
@@ -382,13 +382,13 @@ func TestSetupUpgradeALACToFLACSteppedFlow(t *testing.T) {
 
 	// Switching scope while Probe.Scope is still "db" must show Rescan instead
 	// of advancing with stale DB probe results.
-	a.su.upgradeScope = client.UpgradeScopeDir
+	a.su.UpgradeScope = client.UpgradeScopeDir
 	a.Sync()
 	tt.Frame()
 	if !tt.HasText("Scan again") || tt.HasText("Continue") {
 		t.Fatalf("expected Scan again when scope != Probe.Scope, texts=%q", tt.Texts())
 	}
-	a.su.upgradeScope = client.UpgradeScopeDB
+	a.su.UpgradeScope = client.UpgradeScopeDB
 	a.Sync()
 	tt.Frame()
 
@@ -484,28 +484,6 @@ func TestSetupUpgradeALACToFLACSteppedFlow(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("Sync 4 DB paths") {
 		t.Fatalf("expected Sync 4 DB paths CTA in %q", tt.Texts())
-	}
-}
-
-func TestUpgradeDisplayVersion(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		in   string
-		want string
-	}{
-		{"v2.5.0", "2.5"},
-		{"2.5.1", "2.5"},
-		{"v2.5.0-rc.1", "2.5"},
-		{"v3.0.0", "3.0"},
-		{"v2.4.1-25-gbee19190-dirty", ""},
-		{"v2.4.1-25-gbee19190", ""},
-		{"dev", ""},
-		{"", ""},
-	}
-	for _, tc := range cases {
-		if got := upgradeDisplayVersion(tc.in); got != tc.want {
-			t.Errorf("upgradeDisplayVersion(%q) = %q, want %q", tc.in, got, tc.want)
-		}
 	}
 }
 
@@ -611,7 +589,7 @@ func TestSetupUpgradeReleaseWelcomeFlow(t *testing.T) {
 			"Quick setup & upgrade notes",
 			"Remote lossless ALAC repair (optional)",
 			"Open Quality settings",
-			"Database upgraded to v21 & remote rate limit",
+			"Database upgraded to v22 & remote rate limit",
 			"Back",
 			"Open AMDL",
 		} {
@@ -872,8 +850,8 @@ func TestWelcome28QuickSetupShareExtAndQualitySettings(t *testing.T) {
 		t.Fatalf("click Open Quality settings: %v", err)
 	}
 	tt.Frame()
-	if a.Screen != ScreenSettings || a.set.page != "quality" {
-		t.Fatalf("expected ScreenSettings(quality), got screen=%v page=%q", a.Screen, a.set.page)
+	if a.Screen != ScreenSettings || a.set.Page != "quality" {
+		t.Fatalf("expected ScreenSettings(quality), got screen=%v page=%q", a.Screen, a.set.Page)
 	}
 	if act.applied == nil || act.applied.LastSeenVersion != "2.8" {
 		t.Fatalf("expected LastSeenVersion=2.8 after opening Quality settings, got %+v", act.applied)
@@ -1076,8 +1054,8 @@ func TestUpdateNotesAutoCloseAndSetupBoundaryFixes(t *testing.T) {
 			tt.Frame()
 			back()
 			tt.Frame()
-			if a.su.upgradeStep != 0 || a.su.upgradeErr != "" || tt.HasText("permission denied") {
-				t.Fatalf("stale error left after step back: step=%d err=%q", a.su.upgradeStep, a.su.upgradeErr)
+			if a.su.UpgradeStep != 0 || a.su.UpgradeErr != "" || tt.HasText("permission denied") {
+				t.Fatalf("stale error left after step back: step=%d err=%q", a.su.UpgradeStep, a.su.UpgradeErr)
 			}
 		}
 	})
@@ -1119,9 +1097,9 @@ func TestUpdateNotesAutoCloseAndSetupBoundaryFixes(t *testing.T) {
 				a.OpenFirstSetup()
 				tt := stillTester(a.View, 1280, 800)
 				t.Cleanup(tt.Close)
-				a.su.login.user, a.su.login.pass = "user@icloud.com", "secret"
-				a.su.login.userSig.Set("user@icloud.com")
-				a.su.login.passSig.Set("secret")
+				a.su.Login.User, a.su.Login.Pass = "user@icloud.com", "secret"
+				a.su.Login.UserSig.Set("user@icloud.com")
+				a.su.Login.PassSig.Set("secret")
 				a.Sync()
 				tt.Frame()
 				if err := tt.Click(locales.ActionLogIn()); err != nil {
@@ -1182,8 +1160,8 @@ func TestUpgradeRetryLoadGuardsScreenSessionAndStage(t *testing.T) {
 		{
 			name: "advance_to_different_stage",
 			inter: func(t *testing.T, a *App, tt *ui.Tester) {
-				a.su.upgradeStages = []upgradePipelineStage{upgradeStageALACToFLAC, upgradeStageWelcome}
-				a.su.upgradeStageIdx = 0
+				a.su.UpgradeStages = []upgradePipelineStage{upgradeStageALACToFLAC, upgradeStageWelcome}
+				a.su.UpgradeStageIdx = 0
 				a.advanceUpgradeStage()
 				tt.Frame()
 			},
@@ -1288,7 +1266,7 @@ func TestSetupUpgradeALACRepairWizardFlow(t *testing.T) {
 	defer tt.Close()
 	tt.Frame()
 
-	for _, want := range []string{"ALAC lossless repair", "3 / 12", "moov + AlacBroken", "v2 verified", "Continue"} {
+	for _, want := range []string{"ALAC lossless repair", "3 / 12", locales.UpgradeALACRepairSegBroken(), locales.UpgradeALACRepairSegVerified(), "Continue"} {
 		if !tt.HasText(want) {
 			t.Fatalf("step 1 missing %q in %q", want, tt.Texts())
 		}
@@ -1316,7 +1294,7 @@ func TestSetupUpgradeALACRepairWizardFlow(t *testing.T) {
 	if !tt.HasText("Scan") {
 		t.Fatalf("folder scope missing Scan trigger: %q", tt.Texts())
 	}
-	a.su.upgradeDir = "/music/custom"
+	a.su.UpgradeDir = "/music/custom"
 	opts := a.currentUpgradeOptionsFor(client.UpgradeToolALACRepair)
 	if opts.Scope != client.UpgradeScopeDir || opts.Dir != "/music/custom" {
 		t.Fatalf("currentUpgradeOptionsFor = %+v, want scope=dir dir=/music/custom", opts)

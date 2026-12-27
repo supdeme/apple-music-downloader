@@ -10,10 +10,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SyngUp/amcore-hiro-go/ampapi"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"amdl/apps/desktop/internal/store"
+	playerui "amdl/apps/desktop/internal/ui/player"
+	"amdl/apps/desktop/internal/ui/uikit"
 	"amdl/apps/desktop/internal/widgets"
 	"amdl/apps/desktop/locales"
 	"amdl/internal/domain"
@@ -226,7 +229,7 @@ func albumProgressFn(readJob func() *store.Job, key string, h float32, ink, trac
 				})
 				ui.Spacer()
 				ui.Show(showPct.Get, func() {
-					monoFn(func() string {
+					uikit.MonoFn(func() string {
 						return fmt.Sprintf("%d%%", pctVal.Get())
 					}, size).Style(s.TextColor(text), s.NoShrink(true))
 				})
@@ -305,14 +308,12 @@ func waitNoticeTooltip(n *domain.WaitNotice, now time.Time) string {
 
 // outcomeCountsBar builds a counter-only AlbumBar preserving completed,
 // skipped, failed and cancelled colors in outcome order. A job that failed
-// before listing any tracks renders a full failed bar.
+// before listing any tracks keeps an empty progress track (no misleading 100%
+// full red bar when 0 tracks were processed).
 func outcomeCountsBar(completed, skipped, failed, cancelled, total int, failedJob bool, al progress.Album) progress.Album {
 	if total <= 0 {
 		if failedJob {
-			return progress.Album{
-				Total: 1, Lit: 1, Failed: 1, Done: 1, Live: 1,
-				Runs: []progress.Run{{Status: domain.ItemFailed, Share: 1}},
-			}
+			return progress.Album{Failed: 1}
 		}
 		return al
 	}
@@ -420,32 +421,26 @@ func savedDir(j *store.Job) string {
 	return ""
 }
 
-// The track list's columns and rows, in DIPs.
-const (
-	// trackStateWidth is the state column's width, which its longest label
-	// ("Preparing", "Cancelled") fits.
-	trackStateWidth = 104
-	// trackInset is the room between a row's hairline and its highlight,
-	// so two highlighted rows stand apart; the highlight's own padding
-	// keeps the row as tall as an idle one.
-	trackInset = 3
-	trackPadY  = 11 - trackInset
-)
-
 // pageWidth is the width of the page beside the sidebar when pushed open.
+// During desktop sidebar open/close animations it tracks the animated sidebar
+// width synchronously so centered screens (like Settings) never jump by
+// ±sidebarWidth before the sidebar finishes sliding.
 func (a *App) pageWidth() float32 {
 	c := a.uiCtx()
 	w := c.Size().Get().Width
 	if a.sig.ready {
+		if a.sideWidthFn != nil {
+			return max(0, w-a.sideWidthFn())
+		}
 		if a.sidebarPushOpen() {
 			w -= sidebarWidth
 		}
-		return w
+		return max(0, w)
 	}
 	if a.SidebarShown() && w >= tabletOverlayBreakpoint {
 		w -= sidebarWidth
 	}
-	return w
+	return max(0, w)
 }
 
 // stageWidth is the width of the stage bars on a page width wide: all of
@@ -489,12 +484,111 @@ func (a *App) trackList(accent func() s.Color, bar *ui.Animated) {
 		return domain.JobItem{ID: id}
 	}
 	ui.Box().Key("album-area").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
-		list := ui.List(itemIDs, func(id string) string { return id }, func(id string, r ui.ListRow) {
+		rowEls := map[string]ui.Element{}
+		keptIdx := -1
+		listCtx := ui.Current()
+		pendingID := ""
+		var pendingSeq uint64
+		var list *ui.ListElement[string, string]
+		keepFn := func() []int {
+			if keptIdx >= 0 && keptIdx < len(ui.Untrack(itemIDs.Get)) {
+				return []int{keptIdx}
+			}
+			return nil
+		}
+		focusRow := func(targetIdx int) {
+			cur := ui.Untrack(itemIDs.Get)
+			if targetIdx < 0 || targetIdx >= len(cur) {
+				return
+			}
+			keptIdx = targetIdx
+			if list != nil {
+				list.Keep(keepFn)
+				list.ScrollTo(targetIdx, 0)
+			}
+			tid := cur[targetIdx]
+			if el, ok := rowEls[tid]; ok && el.Valid() {
+				pendingID = ""
+				el.Focus(ui.FocusOptions{PreventScroll: true, FocusVisible: true})
+				return
+			}
+			pendingID = tid
+			pendingSeq = a.inputSeq
+		}
+		list = ui.List(itemIDs, func(id string) string { return id }, func(id string, r ui.ListRow) {
+			rowEl := r.Element()
+			rowEl.Focusable()
+			rowEls[id] = rowEl
+			ui.OnCleanup(func() {
+				if cur, ok := rowEls[id]; ok && cur == rowEl {
+					delete(rowEls, id)
+				}
+			})
+			if pendingID == id {
+				wantSeq := pendingSeq
+				pendingID = ""
+				if a.Screen == ScreenAlbum && !a.focusMovedAway(listCtx, wantSeq, list.Element) {
+					uikit.AfterNextFrame(func() {
+						if a.Screen == ScreenAlbum && rowEl.Valid() && !a.focusMovedAway(listCtx, wantSeq, list.Element) {
+							rowEl.Focus(ui.FocusOptions{PreventScroll: true, FocusVisible: true})
+						}
+					})
+				}
+			}
+			rowEl.OnKey(func(k ui.KeyEvent) bool {
+				if k.Mods != 0 {
+					return false
+				}
+				switch k.Key {
+				case ui.KeyDown:
+					focusRow(r.Index() + 1)
+					return true
+				case ui.KeyUp:
+					focusRow(r.Index() - 1)
+					return true
+				case ui.KeyHome:
+					focusRow(0)
+					return true
+				case ui.KeyEnd:
+					focusRow(len(ui.Untrack(itemIDs.Get)) - 1)
+					return true
+				case ui.KeyEnter:
+					if !rowEl.Focused() {
+						return false
+					}
+					if a.Player != nil {
+						it := lookupItem(id)
+						restricted := playerui.JobItemRightsRestricted(&it)
+						if it.Kind == "music-video" {
+							if a.Player.CanPlayVideo() && !restricted && ampapi.IsCatalogID(it.AdamID) {
+								a.playJob(id)
+							}
+						} else if a.Player.Enabled() && !restricted && playerui.IsPlayableSongID(it.AdamID) {
+							if a.Player.MatchesTrack(it.AdamID, id, true) {
+								a.Player.Toggle()
+							} else {
+								a.playJob(id)
+							}
+						}
+					}
+					return true
+				case ui.KeySpace:
+					if !rowEl.Focused() {
+						return false
+					}
+					if !k.Repeat && a.Player != nil && a.Player.Active() {
+						a.Player.Toggle()
+					}
+					return true
+				}
+				return false
+			})
 			initial := ui.Untrack(func() domain.JobItem { return lookupItem(id) })
 			ui.Column().Style(s.Width(s.Fill), s.Padding(0, scrollGutter, 0, 0)).Children(func() {
 				a.trackRow(initial, r, accent, bar)
 			})
 		}).EstimatedRowHeight(trackRowHeight)
+		list.Keep(keepFn)
 		listEl := list.Style(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0), s.Bottom(0)).Key("album").TrackScroll(st)
 		if a.PageMotion {
 			list.Overscan(0)
@@ -502,7 +596,7 @@ func (a *App) trackList(accent func() s.Color, bar *ui.Animated) {
 		}
 		a.bindScrollbar(listEl)
 		a.watchScroll("album", st)
-		a.fadeEdgesSolid("album", listEl, st, detailGround, a.detailEdgeFadeOpacity)
+		a.fadeEdgesPanel(listEl, st)
 	})
 }
 
@@ -615,7 +709,7 @@ func (a *App) trackRow(initial domain.JobItem, r ui.ListRow, accent func() s.Col
 			index:      it.Index,
 			title:      it.Title,
 			duration:   a.songLength(it.DurationMS),
-			restricted: jobItemRightsRestricted(&it),
+			restricted: playerui.JobItemRightsRestricted(&it),
 			subCol:     subCol,
 			state:      trackStateDisplay(&it),
 		}
@@ -659,7 +753,7 @@ func (a *App) trackRow(initial domain.JobItem, r ui.ListRow, accent func() s.Col
 		s.BorderWidth(0, 0, 1, 0),
 	).Children(func() {
 		row := ui.Row().Style(
-			stTrackRow,
+			uikit.StTrackRow,
 			s.Background(func() s.Color {
 				switch bgMemo.Get() {
 				case 2:
@@ -672,7 +766,7 @@ func (a *App) trackRow(initial domain.JobItem, r ui.ListRow, accent func() s.Col
 			}),
 		).Tooltip(tipMemo.Get).Group()
 		row.Children(func() {
-			n := monoFn(func() string {
+			n := uikit.MonoFn(func() string {
 				return fmt.Sprint(idxMemo.Get())
 			}, 12).Style(s.TextColor(adaptiveInk.Faint), s.Width(trackNumber), s.TextAlign(s.Center))
 			if initial.Kind != "music-video" {
@@ -835,7 +929,7 @@ func stageCellFn(itemFn func() *domain.JobItem, accent func() s.Color, bar *ui.A
 }
 
 func trackSub(it *domain.JobItem) string {
-	q := strings.ToLower(format.Quality(it.Codec, it.BitDepth, it.SampleRate, it.Bitrate))
+	q := format.Quality(it.Codec, it.BitDepth, it.SampleRate, it.Bitrate)
 	// A queued track's wait is said by its state column (stateLabel).
 	switch {
 	case it.Attempt > 1 && it.MaxAttempts > 0 && it.Status != domain.ItemCompleted:
@@ -1000,12 +1094,41 @@ func (a *App) activity(jobID string, width func() float32) {
 		s.Width(func() s.Length { return s.Px(width()) }),
 		s.Padding(16, 20), s.Gap(4), s.BorderColor(adaptiveInk.Line), s.BorderWidth(0, 0, 0, 1),
 	).Children(func() {
-		label(locales.DetailActivity()).Style(s.Margin(0, 0, 6, 0))
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8), s.Margin(0, 0, 6, 0)).Children(func() {
+			uikit.Label(locales.DetailActivity()).Style(s.Grow(1))
+			ui.DynamicOn(func() string {
+				_ = a.sig.revJobStatus.Get()
+				_ = a.sig.revAlbum.Get()
+				p := &a.Store.Search.Album
+				if !a.openedByJob || p.ID == "" {
+					return ""
+				}
+				if p.Kind() == domain.ResourcePlaylist {
+					return locales.ActionOpenPlaylist()
+				}
+				return locales.ActionOpenAlbum()
+			}, func(openLbl string) {
+				if openLbl == "" {
+					return
+				}
+				b := ui.ButtonBase().Key("open-collection").Label(openLbl).Tooltip(openLbl).Style(
+					s.Height(22), s.Gap(3), s.Align(s.Center),
+					s.Cursor(s.CursorPointer), s.NoShrink(true),
+					s.Hover(s.Opacity(0.72)), s.Pressed(s.Scale(0.96)),
+				).OnClick(func() {
+					a.OpenAlbumCatalog(a.albumPageHit(&a.Store.Search.Album))
+				})
+				b.Children(func() {
+					ui.Text(openLbl).Style(s.FontSize(11.5), s.FontWeight(600), s.TextColor(adaptiveInk.Muted), s.SingleLine(true))
+					ui.Icon(icForward).Style(s.FontSize(11), s.TextColor(adaptiveInk.Muted))
+				})
+			})
+		})
 		ui.Box().Key("activity-area").Style(s.Grow(1), s.MinHeight(0)).Children(func() {
 			list := ui.List(items, func(e activityEntry) int64 { return e.key }, func(e activityEntry, _ ui.ListRow) {
 				ev := e.ev
 				ui.Row().Key(e.key).Style(s.Width(s.Fill), s.Padding(6, scrollGutter, 6, 0), s.Gap(10), s.Align(s.Start)).Children(func() {
-					mono(format.Seconds(ev.At), 11).Style(s.TextColor(adaptiveInk.Faint), s.Width(62), s.NoShrink(true))
+					uikit.Mono(format.Seconds(ev.At), 11).Style(s.TextColor(adaptiveInk.Faint), s.Width(62), s.NoShrink(true))
 					col := adaptiveInk.Fg
 					switch ev.Kind {
 					case store.ActivityWarn:
@@ -1025,7 +1148,7 @@ func (a *App) activity(jobID string, width func() float32) {
 			}
 			a.bindScrollbar(listEl)
 			a.watchScroll("activity", st)
-			a.fadeEdgesSolid("activity", listEl, st, detailGround, a.detailEdgeFadeOpacity)
+			a.fadeEdgesPanel(listEl, st)
 		})
 		ui.Show(func() bool {
 			_ = a.jobRev(jobID)
@@ -1033,7 +1156,7 @@ func (a *App) activity(jobID string, width func() float32) {
 			return a.BrowserFiles == nil && j != nil && !j.IsMusicVideo() && savedDir(j) != ""
 		}, func() {
 			ui.Column().Style(s.Gap(4), s.Padding(10, 0, 0, 0), s.BorderColor(adaptiveInk.Line), s.BorderWidth(1, 0, 0, 0)).Children(func() {
-				label(locales.DetailSavedTo())
+				uikit.Label(locales.DetailSavedTo())
 				ui.Text(func() string {
 					_ = a.jobRev(jobID)
 					j := curJob()
@@ -1122,7 +1245,7 @@ func (a *App) trackRowMobile(jobID string, initial domain.JobItem, accent func()
 			index:      it.Index,
 			title:      it.Title,
 			duration:   a.songLength(it.DurationMS),
-			restricted: jobItemRightsRestricted(&it),
+			restricted: playerui.JobItemRightsRestricted(&it),
 			running:    itemRunning(&it),
 			subCol:     subCol,
 			state:      trackStateDisplay(&it),
@@ -1146,7 +1269,7 @@ func (a *App) trackRowMobile(jobID string, initial domain.JobItem, accent func()
 	stateColMemo := ui.NewMemo(func() s.Color { return stateMemo.Get().col })
 
 	canPlay := func() bool {
-		return a.Player != nil && a.Player.Enabled() && isPlayableSongID(initial.AdamID) && !restrictedMemo.Get()
+		return a.Player != nil && a.Player.Enabled() && playerui.IsPlayableSongID(initial.AdamID) && !restrictedMemo.Get()
 	}
 	isCurrent := func() bool {
 		if a.Player == nil {
@@ -1196,13 +1319,13 @@ func (a *App) trackRowMobile(jobID string, initial domain.JobItem, accent func()
 					return
 				}
 				if isCurrent() {
-					a.Player.toggle()
+					a.Player.Toggle()
 				} else {
 					a.playJob(itemID)
 				}
 			})
 			rowBtn.Children(func() {
-				monoFn(func() string {
+				uikit.MonoFn(func() string {
 					return fmt.Sprint(idxMemo.Get())
 				}, 12).Style(
 					s.TextColor(func() s.Color {
@@ -1255,7 +1378,7 @@ func (a *App) trackRowMobile(jobID string, initial domain.JobItem, accent func()
 					})
 				})
 				ui.Show(func() bool { return durMemo.Get() != "" }, func() {
-					monoFn(durMemo.Get, 11.5).Style(s.TextColor(adaptiveInk.Muted), s.NoShrink(true))
+					uikit.MonoFn(durMemo.Get, 11.5).Style(s.TextColor(adaptiveInk.Muted), s.NoShrink(true))
 				})
 			})
 			ui.Box().Style(s.Width(24), s.Height(38), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center)).
@@ -1309,7 +1432,7 @@ func (a *App) activityMobile(jobID string) {
 				s.Width(s.Fill), s.Padding(8, 0), s.Gap(10), s.Align(s.Start),
 				s.BorderColor(adaptiveInk.Line), s.BorderWidth(0, 0, 1, 0),
 			).Children(func() {
-				mono(format.Seconds(ev.At), 11).Style(s.TextColor(adaptiveInk.Faint), s.Width(58), s.NoShrink(true))
+				uikit.Mono(format.Seconds(ev.At), 11).Style(s.TextColor(adaptiveInk.Faint), s.Width(58), s.NoShrink(true))
 				col := adaptiveInk.Fg
 				switch ev.Kind {
 				case store.ActivityWarn:
@@ -1326,7 +1449,7 @@ func (a *App) activityMobile(jobID string) {
 			return a.BrowserFiles == nil && j != nil && savedDir(j) != ""
 		}, func() {
 			ui.Column().Style(s.Gap(4), s.Padding(12, 0, 0, 0)).Children(func() {
-				label(locales.DetailSavedTo())
+				uikit.Label(locales.DetailSavedTo())
 				ui.Text(func() string {
 					_ = a.jobRev(jobID)
 					j := curJob()
@@ -1350,9 +1473,5 @@ func revealLabel() string {
 	}
 	return locales.ActionShowFolder()
 }
-
-// detailInk is how much of the ink the album screen's lower half mixes into
-// the ground, and detailGround the color that makes.
-const detailInk = 0.72
 
 func detailGround() s.Color { return adaptiveInk.DetailGround }

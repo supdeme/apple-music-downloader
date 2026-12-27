@@ -77,6 +77,7 @@ func (m *Manager) deleteRecordUnpublishedWithOptions(ctx context.Context, kind d
 		m.coordMu.Unlock()
 		return nil, err
 	}
+	m.forgetFrontLocked(recordKey{kind, id})
 	m.pendingTrack.onRecordDeleted(recordKey{kind, id})
 	m.stateMu.Lock()
 	delete(m.backoff, recordKey{kind, id})
@@ -139,17 +140,17 @@ func (m *Manager) DownloadRecord(ctx context.Context, r RecordDownload) (RecordD
 		}
 	}
 	m.coordMu.Lock()
-	if err := m.store.SetPaused(ctx, r.Kind, r.ID, false, now); err != nil {
-		m.coordMu.Unlock()
-		return RecordDownloadResult{}, err
-	}
 	if r.Codec == "" {
 		if err := m.rearmLocked(ctx, r.Kind, r.ID, r.SongIDs, now); err != nil {
 			m.coordMu.Unlock()
 			return RecordDownloadResult{}, err
 		}
 	}
-	outcome, job, err := m.afterAddLocked(ctx, r.Kind, r.ID, domain.TriggerManual, now)
+	if err := m.store.SetPaused(ctx, r.Kind, r.ID, false, now); err != nil {
+		m.coordMu.Unlock()
+		return RecordDownloadResult{}, err
+	}
+	outcome, job, err := m.afterAddWithFrontLocked(ctx, r.Kind, r.ID, domain.TriggerManual, now, r.Now)
 	m.coordMu.Unlock()
 	if err != nil {
 		return RecordDownloadResult{}, err
@@ -158,13 +159,6 @@ func (m *Manager) DownloadRecord(ctx context.Context, r RecordDownload) (RecordD
 	case AddAlreadyDone:
 		return RecordDownloadResult{AlreadyDownloaded: true}, nil
 	case AddQueued, AddActive:
-		if r.Now && job.Status == domain.JobQueued {
-			if moved, err := m.DownloadNow(ctx, job.ID); err == nil {
-				job = moved
-			} else if !errors.Is(err, db.ErrJobNotQueued) {
-				return RecordDownloadResult{}, err
-			}
-		}
 		return RecordDownloadResult{Job: &job}, nil
 	}
 	return RecordDownloadResult{}, nil

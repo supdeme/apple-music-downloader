@@ -9,11 +9,12 @@ const { ShortcutSheet, CommandPalette } = await import('../static/js/views/palet
 const { QualityControls, CustomSheet } = await import('../static/js/views/download-preset.js');
 const { QualitySheet, PROBES } = await import('../static/js/views/download-quality.js');
 const { AppleLibrary } = await import('../static/js/views/library-apple.js');
+const { RecordDrawer } = await import('../static/js/views/record-drawer.js');
 const { AccountPanel } = await import('../static/js/views/settings-account.js');
 const { HookSheet } = await import('../static/js/views/settings-hook-sheet.js');
 const { RulesPanel } = await import('../static/js/views/settings-rules.js');
 const { SectionBody } = await import('../static/js/views/settings-section.js');
-const { CloudTransferDialog, CloudTracksDialog } = await import('../static/js/views/cloud-library-dialog.js');
+const { CloudTransferDialog, CloudTracksDialog, CloudUploadDialog } = await import('../static/js/views/cloud-library-dialog.js');
 const { AskDialog } = await import('../static/js/views/download-ask.js');
 const { MigrationsPanel } = await import('../static/js/views/settings-migrations.js');
 const { WasmConsoleCompatDialog } = await import('../static/js/ui/wasm-console.js');
@@ -21,7 +22,7 @@ const { useResults, ResultsCard } = await import('../static/js/views/download-re
 const { useFeed } = await import('../static/js/ui/feed.js');
 const { getSystem } = await import('../static/js/api.js');
 const { resultRows } = await import('../static/js/lib/submit.js');
-const { primeStatus } = await import('../static/js/ui/system-status.js');
+const { primeStatus, invalidateDomains } = await import('../static/js/ui/system-status.js');
 const { optionDefaults } = await import('../static/js/lib/overrides.js');
 const { FIELDS, FIELD_KEYS } = await import('../static/js/lib/settings.js');
 const { SETTINGS_SECTIONS } = await import('../static/js/lib/settings-sections.js');
@@ -623,6 +624,88 @@ test('A rejected bulk submit resumes preview for the new filter after reconnecti
     m.unmount();
   }
 });
+
+test('an upload opened with a file keeps its account when the library target resolves late', async (t) => {
+  const [a, b] = sessionAccounts;
+  const file = new File(['synthetic'], 'draft.flac');
+  const checks = [], uploads = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path.endsWith('/uploads/check')) checks.push(JSON.parse(init.body).account_id);
+    if (path.endsWith('/uploads/file')) uploads.push([init.body.get('account_id'), init.body.get('file').name]);
+    return jsonRes({ total: 1, duplicates: [] });
+  });
+  const draft = (initialId) => html`<${CloudUploadDialog} accounts=${sessionAccounts} initialFile=${file}
+    initialId=${initialId} onClose=${() => {}} />`;
+  const m = mount(draft(''));
+  t.after(() => m.unmount());
+  await waitFor(() => checks.length);
+  m.draw(draft(b.id));
+  await flush();
+  const submit = await waitFor(() => m.host.querySelector('[data-dialog="cloud-upload"] .btn-primary:not([disabled])'));
+  submit.click();
+  await waitFor(() => uploads.length);
+  assert.deepEqual(uploads, [[a.id, file.name]]);
+  assert.deepEqual(checks, [a.id]);
+});
+
+for (const { scenario, pickB, removeA, expected } of [
+  { scenario: 'keeps the original target after reorder', expected: 'acc-a' },
+  { scenario: 'closes when the target disappears', removeA: true },
+  { scenario: 'honors a manual switch before the old target disappears', pickB: true, removeA: true, expected: 'acc-b' },
+]) {
+  test(`RecordDrawer cloud upload ${scenario}`, async (t) => {
+    const [a, b] = sessionAccounts.map((account) => ({ ...account, region: 'jp' }));
+    let accounts = [a, b];
+    const record = { kind: 'albums', id: '42' };
+    const checks = [];
+    const uploads = [];
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+      const path = new URL(url).pathname;
+      if (path.endsWith('/accounts')) return jsonRes({ accounts });
+      if (path.endsWith('/library/albums/42')) return jsonRes({ id: record.id, name: 'Album', tracks_done: 1 });
+      if (path.endsWith('/cloud-library/uploads/check')) {
+        checks.push(JSON.parse(init.body).account_id);
+        return jsonRes({ total: 1, duplicates: [] });
+      }
+      if (path.endsWith('/cloud-library/uploads')) uploads.push(JSON.parse(init.body));
+      return jsonRes({ downloads: [] });
+    });
+    primeStatus('accounts', { accounts });
+    const m = mount(html`<${RecordDrawer} record=${record} onClose=${() => {}} />`);
+    t.after(() => m.unmount());
+    const dialog = () => m.host.querySelector('[data-dialog="cloud-upload"]');
+    const open = await waitFor(() => m.host.querySelectorAll('.drawer-actions button').find((btn) => btn.textContent.includes('Upload')));
+    open.click();
+    await waitFor(() => checks.length);
+    assert.deepEqual(checks, [a.id]);
+    if (pickB) {
+      const select = dialog().querySelector('select');
+      select.value = b.id;
+      select.fire('change');
+      await waitFor(() => checks.includes(b.id));
+    }
+
+    accounts = removeA ? [b] : [b, a];
+    invalidateDomains(['accounts']);
+    await waitFor(() => removeA ? !dialog()?.querySelector('select') : dialog()?.querySelector('option')?.value === b.id);
+    await flush();
+    if (!expected) {
+      assert.ok(!dialog());
+      primeStatus('accounts', { accounts: [a, b] });
+      await flush();
+      assert.deepEqual(checks, [a.id]);
+      assert.ok(!dialog());
+      assert.deepEqual(uploads, []);
+      return;
+    }
+    const submit = await waitFor(() => dialog()?.querySelector('.btn-primary:not([disabled])'));
+    submit.click();
+    await waitFor(() => uploads.length);
+    assert.deepEqual(uploads.map(({ account_id, library }) => [account_id, library]), [[expected, record]]);
+    assert.deepEqual(checks, pickB ? [a.id, b.id] : [a.id]);
+  });
+}
 
 test('CloudTransferDialog warns instead of green-lighting when pure catalog transfer lacks a source account', async (t) => {
   let sourceAccountId = '';
@@ -1557,5 +1640,385 @@ test('Round-3 (#5): useFeed fences stale Health probe failures so they cannot fl
   } finally {
     staleHealth.resolve(jsonRes({ status: 'ok' }));
     m.unmount();
+  }
+});
+
+test('useResults consumes authoritative pending_id status across reload and falls back gracefully on old backends', async (t) => {
+  const ARTIST_REMOVED = 'https://music.apple.com/us/artist/removed/1001';
+  const ARTIST_FAILED = 'https://music.apple.com/us/artist/failed/1002';
+  const LEGACY_SONG = 'https://music.apple.com/us/song/legacy/1003';
+  const submittedMs = Date.parse('2026-12-26T10:00:00Z');
+  const store = new Map();
+  const prevStorage = globalThis.window.sessionStorage;
+  globalThis.window.sessionStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+  t.after(() => { globalThis.window.sessionStorage = prevStorage; });
+
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const u = new URL(url, 'http://local');
+    if (u.pathname === '/api/v1/library/pending/501') {
+      return jsonRes({ pending_id: 501, kind: 'artist', catalog_id: '1001', status: 'removed', updated_at: '2026-12-26T10:00:01Z' });
+    }
+    if (u.pathname === '/api/v1/library/pending/502') {
+      return jsonRes({ pending_id: 502, kind: 'artist', catalog_id: '1002', status: 'failed', error: 'artist paused', updated_at: '2026-12-26T10:00:01Z' });
+    }
+    if (u.pathname === '/api/v1/library/pending/503') {
+      // Simulate old backend that only registered DELETE/POST on /library/pending/{id} -> 405 on GET.
+      return jsonRes({ error: { code: 'method_not_allowed', message: 'method not allowed' } }, 405);
+    }
+    if (u.pathname === '/api/v1/library/pending') return jsonRes({ items: [] });
+    if (u.pathname === '/api/v1/downloads') return jsonRes({ downloads: [] });
+    return jsonRes({ error: { code: 'not_found', message: 'missing' } }, 404);
+  });
+
+  let setRes = null;
+  let latest = [];
+  function Harness() {
+    const [results, setResults] = useResults();
+    setRes = setResults;
+    latest = results.rows;
+    return html`<${ResultsCard} rows=${results.rows} params=${{}} busy=${new Set()} onRetry=${() => {}} onClear=${() => {}} />`;
+  }
+
+  // Seed pending rows, unmount, and remount (simulating page reload!).
+  const m1 = mount(html`<${Harness} />`);
+  setRes({
+    rows: [
+      ...resultRows([{ url: ARTIST_REMOVED, result: { url: ARTIST_REMOVED, status: 'pending', pending_id: 501 } }], () => null, 'all', submittedMs),
+      ...resultRows([{ url: ARTIST_FAILED, result: { url: ARTIST_FAILED, status: 'pending', pending_id: 502 } }], () => null, 'all', submittedMs),
+      ...resultRows([{ url: LEGACY_SONG, result: { url: LEGACY_SONG, status: 'pending', pending_id: 503 } }], () => null, '', submittedMs),
+    ],
+    overrides: {},
+  });
+  await flush();
+  m1.unmount();
+
+  const m2 = mount(html`<${Harness} />`);
+  try {
+    await waitFor(
+      () => latest.length === 3 && latest.every((r) => r.view.status !== 'pending'),
+      { label: 'all three pending rows settled on mount without being dropped' },
+    );
+    const rRemoved = latest.find((r) => r.url === ARTIST_REMOVED);
+    const rFailed = latest.find((r) => r.url === ARTIST_FAILED);
+    const rLegacy = latest.find((r) => r.url === LEGACY_SONG);
+    assert.equal(rRemoved.view.status, 'removed');
+    assert.equal(rRemoved.view.label, 'Removed');
+    assert.equal(rFailed.view.status, 'error');
+    assert.equal(rFailed.view.label, 'Failed to add');
+    assert.notEqual(rLegacy.view.status, 'accepted', 'old backend 405 disappearance must never infer accepted/Added');
+    assert.notEqual(rLegacy.view.label, 'Added');
+    assert.doesNotMatch(m2.host.textContent, /Started \d+ download/i);
+  } finally {
+    setRes?.({ rows: [], overrides: {} });
+    m2.unmount();
+  }
+});
+
+test('useResults coalesces 5 feed bursts across 30 pending songs without fan-out, keeps trailing refresh, and aborts on cancel', async (t) => {
+  const submittedMs = Date.parse('2026-12-26T10:00:00Z');
+  const songs = Array.from({ length: 30 }, (_, i) => ({
+    url: `https://music.apple.com/us/album/rec-${i + 1}/${10000 + i}?i=${20000 + i}`,
+    albumId: String(10000 + i),
+    songId: String(20000 + i),
+  }));
+
+  let feedCb = null;
+  let detailStarted = 0;
+  let detailActive = 0;
+  let detailPeak = 0;
+  let abortedCount = 0;
+  let pass2Ready = false;
+  const pendingDetailGate = [];
+
+  t.mock.method(globalThis, 'fetch', (url, init = {}) => {
+    const u = new URL(url, 'http://local');
+    if (u.pathname === '/api/v1/library/pending') return Promise.resolve(jsonRes({ items: [] }));
+    if (u.pathname === '/api/v1/downloads') return Promise.resolve(jsonRes({ downloads: [] }));
+    if (u.pathname.startsWith('/api/v1/library/albums/')) {
+      const albumId = u.pathname.split('/').pop();
+      const idx = Number(albumId) - 10000;
+      detailStarted++;
+      detailActive++;
+      if (detailActive > detailPeak) detailPeak = detailActive;
+      const done = () => { detailActive--; };
+      if (init.signal) {
+        init.signal.addEventListener('abort', () => { abortedCount++; }, { once: true });
+      }
+      if (!pass2Ready) {
+        const d = Promise.withResolvers();
+        pendingDetailGate.push({
+          resolve: () => {
+            done();
+            d.resolve(jsonRes({
+              kind: 'album',
+              id: albumId,
+              state: 'partial',
+              wanted_all: false,
+              tracks: [{ song_id: String(20000 + idx), wanted: true, availability: 'available', files: [{ slot: 'main', audio_state: 'pending' }] }],
+            }));
+          },
+          abort: () => {
+            done();
+            d.reject(new DOMException('aborted', 'AbortError'));
+          },
+          signal: init.signal,
+        });
+        init.signal?.addEventListener('abort', () => {
+          const item = pendingDetailGate.find((x) => x.signal === init.signal);
+          item?.abort();
+        }, { once: true });
+        return d.promise;
+      }
+      done();
+      return Promise.resolve(jsonRes({
+        kind: 'album',
+        id: albumId,
+        state: 'partial',
+        wanted_all: false,
+        tracks: [{ song_id: String(20000 + idx), wanted: true, availability: 'available', files: [{ slot: 'main', audio_state: 'done' }] }],
+      }));
+    }
+    return Promise.resolve(jsonRes({ error: { code: 'not_found', message: 'missing' } }, 404));
+  });
+
+  let setRes = null;
+  let latest = [];
+  function Harness() {
+    const [results, setResults] = useResults();
+    setRes = setResults;
+    latest = results.rows;
+    return html`<${ResultsCard} rows=${results.rows} params=${{}} busy=${new Set()} onRetry=${() => {}} onClear=${() => {}} />`;
+  }
+
+  const m = mount(html`<${Harness} />`, {
+    subscribeFeed: (cb) => {
+      feedCb = cb;
+      return () => { feedCb = null; };
+    },
+  });
+  try {
+    setRes({
+      rows: songs.flatMap((s) => resultRows([{ url: s.url, result: { url: s.url, status: 'pending' } }], () => null, '', submittedMs)),
+      overrides: {},
+    });
+    await flush();
+
+    // Feed burst 1 kicks off Pass 1; detail reads block on pendingDetailGate.
+    feedCb([{ type: 'resource_updated', resource_kind: 'album', resource_id: songs[0].albumId }]);
+    await waitFor(() => detailStarted > 0, { label: 'pass 1 detail reads started' });
+
+    // Deliver 4 more feed bursts while Pass 1 detail reads are still delayed!
+    for (let k = 1; k < 5; k++) {
+      feedCb([{ type: 'resource_updated', resource_kind: 'album', resource_id: songs[k].albumId }]);
+      await flush(2);
+    }
+
+    // Must NOT fan out to 150 concurrent reads; peak concurrency bounded and no duplicate overlapping pass!
+    assert.ok(detailPeak <= 8, `peak concurrent detail reads = ${detailPeak}, want <= 8 (not 150)`);
+    assert.ok(detailStarted <= 30, `detail reads during pass 1 = ${detailStarted}, want <= 30`);
+
+    // Now mark server ready for the trailing pass and release Pass 1's blocked detail reads.
+    pass2Ready = true;
+    while (pendingDetailGate.length > 0) {
+      const batch = pendingDetailGate.splice(0, pendingDetailGate.length);
+      for (const item of batch) item.resolve();
+      await flush(2);
+    }
+
+    // Trailing pass must run automatically after Pass 1 finishes and settle all 30 songs!
+    await waitFor(() => latest.every((r) => r.view.status === 'already_downloaded'), {
+      label: 'trailing refresh settled all 30 songs without missing final feed updates',
+    });
+    // Pass 1 (<=30) + 1 trailing pass (30) = <=60 total, far below 5*30=150!
+    assert.ok(detailStarted <= 60, `total detail reads = ${detailStarted}, want <= 60 (1 pass + 1 trailing pass)`);
+  } finally {
+    setRes?.({ rows: [], overrides: {} });
+    m.unmount();
+  }
+
+  // Cancellation test: unmount/Clear while detail reads are delayed must abort in-flight requests and stop remaining queue.
+  detailStarted = 0;
+  abortedCount = 0;
+  pass2Ready = false;
+  pendingDetailGate.length = 0;
+  const mCancel = mount(html`<${Harness} />`, {
+    subscribeFeed: (cb) => {
+      feedCb = cb;
+      return () => { feedCb = null; };
+    },
+  });
+  setRes({
+    rows: songs.flatMap((s) => resultRows([{ url: s.url, result: { url: s.url, status: 'pending' } }], () => null, '', submittedMs)),
+    overrides: {},
+  });
+  await flush();
+  feedCb([{ type: 'resource_updated', resource_kind: 'album', resource_id: songs[0].albumId }]);
+  await waitFor(() => detailStarted > 0, { label: 'cancellation test detail reads started' });
+  const startedBeforeCancel = detailStarted;
+  setRes({ rows: [], overrides: {} });
+  mCancel.unmount();
+  await flush(4);
+  assert.ok(abortedCount >= 1, `expected in-flight detail reads to be aborted on cancel, got ${abortedCount}`);
+  assert.equal(detailStarted, startedBeforeCancel, 'no queued detail reads may launch after cancel');
+});
+
+test('useResults replays terminal SSE job updates that arrive while sibling pending job details are still loading', async (t) => {
+  const ARTIST_A = 'https://music.apple.com/us/artist/a/601';
+  const ARTIST_B = 'https://music.apple.com/us/artist/b/602';
+  const submittedMs = Date.parse('2026-12-26T10:00:00Z');
+  let feedCb = null;
+  let jobADone = false;
+  let jobBStarted = false;
+  const jobBGate = Promise.withResolvers();
+
+  t.mock.method(globalThis, 'fetch', (url) => {
+    const u = new URL(url, 'http://local');
+    if (u.pathname === '/api/v1/library/pending/601') {
+      return Promise.resolve(jsonRes({ pending_id: 601, kind: 'artist', catalog_id: '601', status: 'job_created', job_ids: ['job_a'], updated_at: '2026-12-26T10:00:01Z' }));
+    }
+    if (u.pathname === '/api/v1/library/pending/602') {
+      return Promise.resolve(jsonRes({ pending_id: 602, kind: 'artist', catalog_id: '602', status: 'job_created', job_ids: ['job_b'], updated_at: '2026-12-26T10:00:01Z' }));
+    }
+    if (u.pathname === '/api/v1/downloads/job_a') {
+      jobADone = true;
+      return Promise.resolve(jsonRes({
+        job: { id: 'job_a', type: 'album', status: 'running', title: 'Album A', created_at: '2026-12-26T10:00:01Z', updated_at: '2026-12-26T10:00:01Z' },
+        items: [],
+      }));
+    }
+    if (u.pathname === '/api/v1/downloads/job_b') {
+      jobBStarted = true;
+      return jobBGate.promise;
+    }
+    return Promise.resolve(jsonRes({ error: { code: 'not_found', message: 'missing' } }, 404));
+  });
+
+  let setRes = null;
+  let latest = [];
+  function Harness() {
+    const [results, setResults] = useResults();
+    setRes = setResults;
+    latest = results.rows;
+    return html`<${ResultsCard} rows=${results.rows} params=${{}} busy=${new Set()} onRetry=${() => {}} onClear=${() => {}} />`;
+  }
+
+  const m = mount(html`<${Harness} />`, {
+    subscribeFeed: (cb) => {
+      feedCb = cb;
+      return () => { feedCb = null; };
+    },
+  });
+  try {
+    setRes({
+      rows: [
+        ...resultRows([{ url: ARTIST_A, result: { url: ARTIST_A, status: 'pending', pending_id: 601 } }], () => null, 'all', submittedMs),
+        ...resultRows([{ url: ARTIST_B, result: { url: ARTIST_B, status: 'pending', pending_id: 602 } }], () => null, 'all', submittedMs),
+      ],
+      overrides: {},
+    });
+    await flush();
+    // Kick off immediate reconcile via epoch resync.
+    m.draw(html`<${Harness} />`, { epoch: 1 });
+    await waitFor(() => jobADone && jobBStarted, { label: 'job_a fetched and job_b blocked' });
+
+    // While job_b is still blocked, SSE delivers job_a's newer terminal failed state!
+    feedCb([{
+      type: 'download_upserted',
+      job: { id: 'job_a', type: 'album', status: 'failed', title: 'Album A', created_at: '2026-12-26T10:00:01Z', updated_at: '2026-12-26T10:00:05Z' },
+    }]);
+    await flush(2);
+
+    // Release job_b -> both rows promote, and job_a MUST reflect failed (not stale running).
+    jobBGate.resolve(jsonRes({
+      job: { id: 'job_b', type: 'album', status: 'queued', title: 'Album B', created_at: '2026-12-26T10:00:01Z', updated_at: '2026-12-26T10:00:02Z' },
+      items: [],
+    }));
+    await waitFor(() => latest.every((r) => Boolean(r.job)), { label: 'both artist rows promoted to jobs' });
+
+    const rowA = latest.find((r) => r.url === ARTIST_A);
+    const rowB = latest.find((r) => r.url === ARTIST_B);
+    assert.equal(rowA.job.status, 'failed', 'job_a must reflect terminal failed event pushed while job_b was blocked');
+    assert.equal(rowB.job.id, 'job_b');
+  } finally {
+    jobBGate.resolve(jsonRes({ job: { id: 'job_b', status: 'queued' }, items: [] }));
+    setRes?.({ rows: [], overrides: {} });
+    m.unmount();
+  }
+});
+
+test('useResults aborts and discards stale pre-epoch pending responses on epoch resync', async (t) => {
+  const ARTIST_URL = 'https://music.apple.com/us/artist/resync/701';
+  const submittedMs = Date.parse('2026-12-26T10:00:00Z');
+  const oldEpochGate = Promise.withResolvers();
+  let calls = 0;
+  let oldSignalAborted = false;
+
+  t.mock.method(globalThis, 'fetch', (url, init = {}) => {
+    const u = new URL(url, 'http://local');
+    if (u.pathname === '/api/v1/library/pending/701') {
+      calls++;
+      if (calls === 1) {
+        init.signal?.addEventListener('abort', () => { oldSignalAborted = true; }, { once: true });
+        return oldEpochGate.promise;
+      }
+      return Promise.resolve(jsonRes({
+        pending_id: 701,
+        kind: 'artist',
+        catalog_id: '701',
+        status: 'removed',
+        updated_at: '2026-12-26T10:00:05Z',
+      }));
+    }
+    return Promise.resolve(jsonRes({ error: { code: 'not_found', message: 'missing' } }, 404));
+  });
+
+  let setRes = null;
+  let latest = [];
+  function Harness() {
+    const [results, setResults] = useResults();
+    setRes = setResults;
+    latest = results.rows;
+    return html`<${ResultsCard} rows=${results.rows} params=${{}} busy=${new Set()} onRetry=${() => {}} onClear=${() => {}} />`;
+  }
+
+  // Seed pending row, unmount, and remount so mount triggers epoch-0 reconcile immediately.
+  const m1 = mount(html`<${Harness} />`);
+  setRes({
+    rows: resultRows([{ url: ARTIST_URL, result: { url: ARTIST_URL, status: 'pending', pending_id: 701 } }], () => null, 'all', submittedMs),
+    overrides: {},
+  });
+  await flush();
+  m1.unmount();
+
+  const m2 = mount(html`<${Harness} />`, { epoch: 0 });
+  try {
+    await waitFor(() => calls === 1, { label: 'old epoch pending check started' });
+
+    // Resync epoch while old epoch request is still blocked.
+    m2.draw(html`<${Harness} />`, { epoch: 1 });
+    await waitFor(() => calls === 2, { label: 'new epoch pending check started' });
+
+    // Release old epoch's stale completed+already_downloaded response (even ignoring AbortSignal).
+    oldEpochGate.resolve(jsonRes({
+      pending_id: 701,
+      kind: 'artist',
+      catalog_id: '701',
+      status: 'completed',
+      already_downloaded: true,
+      updated_at: '2026-12-26T10:00:01Z',
+    }));
+
+    await waitFor(() => latest.length === 1 && latest[0].view.status !== 'pending', { label: 'row settled from new epoch' });
+    assert.equal(oldSignalAborted, true, 'epoch resync must abort in-flight pre-epoch pending request');
+    assert.equal(latest[0].view.status, 'removed', 'new epoch removed status must win over stale completed+already_downloaded');
+    assert.equal(latest[0].view.label, 'Removed');
+  } finally {
+    oldEpochGate.resolve(jsonRes({ pending_id: 701, status: 'removed' }));
+    setRes?.({ rows: [], overrides: {} });
+    m2.unmount();
   }
 });

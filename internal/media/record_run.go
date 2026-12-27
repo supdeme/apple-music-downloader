@@ -14,6 +14,7 @@ import (
 	"amdl/internal/config"
 	"amdl/internal/db"
 	"amdl/internal/domain"
+	"amdl/internal/format"
 	"amdl/internal/jobs"
 	"amdl/internal/logging"
 	"amdl/internal/pathformat"
@@ -705,50 +706,11 @@ func (r *trackRun) slotCodecs() ([]string, error) {
 	if r.slot == nil {
 		return configuredCodecs(cfg)
 	}
-	if r.slot.Slot != domain.SlotMain {
-		codec, err := configuredCodec(r.slot.Slot)
-		if err != nil {
-			return nil, err
-		}
-		return []string{codec}, nil
-	}
-	if len(r.slot.QualityPriority) > 0 {
-		cfg.QualityPriority = r.slot.QualityPriority
-	}
-	codecs, err := configuredCodecs(cfg)
-	if err != nil || len(r.slot.ExcludedCodecs) == 0 {
-		return codecs, err
-	}
-	filtered := make([]string, 0, len(codecs))
-	for _, c := range codecs {
-		if slotCodecConflictsAny(c, r.slot.ExcludedCodecs) {
-			continue
-		}
-		filtered = append(filtered, c)
-	}
-	if len(filtered) == 0 {
+	codecs, err := format.PlanSlotCodecs(r.slot.Slot, r.slot.QualityPriority, cfg.QualityPriority, cfg.CodecAlternative, r.slot.ExcludedCodecs)
+	if errors.Is(err, format.ErrSlotQualityConflict) {
 		return nil, nonRetryableError{err: fmt.Errorf("%w: all candidate codecs already exist in secondary quality slots", db.ErrQualityPresent)}
 	}
-	return filtered, nil
-}
-
-func slotCodecConflictsAny(candidate string, excluded []string) bool {
-	if candNorm, err := configuredCodec(candidate); err == nil {
-		candidate = candNorm
-	}
-	for _, ex := range excluded {
-		norm := ex
-		if exNorm, err := configuredCodec(ex); err == nil {
-			norm = exNorm
-		}
-		if candidate == norm {
-			return true
-		}
-		if (candidate == "alac" && norm == "flac") || (candidate == "flac" && norm == "alac") {
-			return true
-		}
-	}
-	return false
+	return codecs, err
 }
 
 // slotUnavailableError is a slot that cannot be fulfilled without counting as
@@ -921,11 +883,17 @@ func (r *trackRun) writeLyrics(ctx context.Context, path string) error {
 		}
 	}
 	if cfg.EmbedLyrics {
-		if err := r.media.rewriteLyrics(ctx, path, r.lyrics.embedded); err != nil {
+		changed, err := r.media.rewriteLyrics(ctx, path, r.lyrics.embedded)
+		if err != nil {
 			return err
 		}
+		// A matching tag publishes nothing. Keep the first sidecar
+		// cancellable until a real write has committed.
+		if changed {
+			ctx = context.WithoutCancel(ctx)
+		}
 	}
-	return sidecars.install()
+	return sidecars.install(ctx)
 }
 
 // writeSlot writes a slot outcome, retrying once detached from ctx as

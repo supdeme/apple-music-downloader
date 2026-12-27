@@ -167,7 +167,11 @@ func (a *App) jobSubtitle(j *store.Job) string {
 		r := a.Store.Queue.Find(domain.ResourceRef{Kind: domain.ResourceMusicVideo, ID: j.ResourceID})
 		return videoFacts(j.ArtistName, "MV", a.videoDuration(r, j))
 	}
-	k := rowSubKey{by: j.By(), typ: j.Type, title: j.Title}
+	by := j.ArtistName
+	if by == "" {
+		by = j.CuratorName
+	}
+	k := rowSubKey{by: by, typ: j.Type, title: j.Title}
 	if j.Status == domain.JobCompleted && j.FinishedAt != nil {
 		k.finished = *j.FinishedAt
 	}
@@ -206,11 +210,6 @@ func (a *App) jobCount(j *store.Job) string {
 	})
 }
 
-type qualityKey struct {
-	codec                string
-	depth, rate, bitrate int
-}
-
 // jobQualityText is jobQuality, made once for what it says.
 func (a *App) jobQualityText(j *store.Job) string {
 	for i := range j.Items {
@@ -222,8 +221,8 @@ func (a *App) jobQualityText(j *store.Job) string {
 }
 
 func (a *App) qualityText(codec string, depth, rate, bitrate int) string {
-	return a.texts.quality.of(qualityKey{codec: codec, depth: depth, rate: rate, bitrate: bitrate}, func(k qualityKey) string {
-		return format.Quality(k.codec, k.depth, k.rate, k.bitrate)
+	return a.texts.quality.of(qualityKey{Codec: codec, Depth: depth, Rate: rate, Bitrate: bitrate}, func(k qualityKey) string {
+		return format.Quality(k.Codec, k.Depth, k.Rate, k.Bitrate)
 	})
 }
 

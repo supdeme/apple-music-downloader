@@ -13,6 +13,34 @@ import (
 // ErrPendingNotFound is returned when no pending add has the id.
 var ErrPendingNotFound = errors.New("pending add not found")
 
+// ErrPendingStorefrontConflict is returned when an artist pending add is
+// submitted for a different storefront than an existing pending add for the
+// same artist.
+var ErrPendingStorefrontConflict = errors.New("pending artist storefront conflict")
+
+// PendingStorefrontConflictError describes an incompatible storefront merge on
+// an existing artist pending_adds row.
+type PendingStorefrontConflictError struct {
+	CatalogID           string
+	ExistingStorefront  string
+	RequestedStorefront string
+}
+
+func (e *PendingStorefrontConflictError) Error() string {
+	existing := e.ExistingStorefront
+	if existing == "" {
+		existing = "default"
+	}
+	requested := e.RequestedStorefront
+	if requested == "" {
+		requested = "default"
+	}
+	return fmt.Sprintf("artist %s already has a pending download for storefront %s; wait for it to finish or remove it before adding storefront %s",
+		e.CatalogID, existing, requested)
+}
+
+func (e *PendingStorefrontConflictError) Unwrap() error { return ErrPendingStorefrontConflict }
+
 const pendingColumns = `id, kind, catalog_id, album_hint, source, priority, paused, include, overrides, added_at, attempts, last_error, state, storefront`
 
 func scanPending(row jobScanner) (domain.PendingAdd, error) {
@@ -40,23 +68,56 @@ const upsertPendingSQL = `INSERT INTO pending_adds(kind, catalog_id, album_hint,
 		priority = MIN(priority, excluded.priority),
 		paused = paused AND excluded.paused,
 		include = CASE
+			WHEN kind = 'artist' THEN excluded.include
 			WHEN include = '' THEN excluded.include
-			WHEN excluded.include = '' OR include = excluded.include THEN include
-			WHEN include = 'raw' OR excluded.include = 'raw' THEN 'raw'
-			WHEN include = 'appears_on' OR excluded.include = 'appears_on' THEN 'raw'
-			ELSE 'all'
+			ELSE include
 		END,
 		overrides = CASE WHEN excluded.overrides <> '' THEN excluded.overrides ELSE overrides END,
 		storefront = CASE WHEN storefront = '' THEN excluded.storefront ELSE storefront END,
 		attempts = 0, last_error = '', state = 'pending'`
 
+func mergedPendingArtistTx(ctx context.Context, tx *sql.Tx, p domain.PendingAdd) (string, error) {
+	if p.Kind != domain.PendingArtist {
+		return p.Include, nil
+	}
+	incomingSF := strings.ToLower(strings.TrimSpace(p.Storefront))
+	var existingInclude, existingSF string
+	err := tx.QueryRowContext(ctx, `SELECT include, storefront FROM pending_adds WHERE kind = ? AND catalog_id = ?`, string(p.Kind), p.CatalogID).
+		Scan(&existingInclude, &existingSF)
+	if errors.Is(err, sql.ErrNoRows) {
+		if p.Include == "" {
+			return "", nil
+		}
+		if norm, ok := domain.ParseArtistInclude(p.Include); ok {
+			return norm, nil
+		}
+		return domain.ArtistIncludeAll, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	existingSF = strings.ToLower(strings.TrimSpace(existingSF))
+	if existingSF != incomingSF {
+		return "", &PendingStorefrontConflictError{
+			CatalogID:           p.CatalogID,
+			ExistingStorefront:  existingSF,
+			RequestedStorefront: incomingSF,
+		}
+	}
+	return domain.UnionArtistInclude(existingInclude, p.Include), nil
+}
+
 // AddPending stores an add that needs a catalog read, one row per (kind,
 // catalog id). Adding an existing one re-arms it (pending, no attempts),
 // keeps the higher priority class, unpauses it unless the new add is paused,
-// takes the new add's overrides and album hint when it has them, and unions
-// conflicting artist includes (albums + singles becomes all). The storefront
-// the add is read in is the first one given: a later add keeps it unless the
-// row had none. It returns the stored row.
+// takes the new add's overrides and album hint when it has them, and takes
+// the exact shelf-set union for artist includes (e.g. albums,music_videos +
+// live -> albums,live,music_videos) when the storefront matches. Merging an
+// artist pending add across incompatible storefronts is refused with
+// ErrPendingStorefrontConflict so selections for one storefront are never
+// silently executed against another. For other kinds, the storefront the add
+// is read in is the first one given: a later add keeps it unless the row had
+// none. It returns the stored row.
 func (s *Store) AddPending(ctx context.Context, p domain.PendingAdd) (domain.PendingAdd, error) {
 	if p.Kind == "" || p.CatalogID == "" || p.Source == "" {
 		return domain.PendingAdd{}, fmt.Errorf("add pending: kind, catalog id and source are required")
@@ -70,8 +131,15 @@ func (s *Store) AddPending(ctx context.Context, p domain.PendingAdd) (domain.Pen
 		return domain.PendingAdd{}, err
 	}
 	return withTx(ctx, s.db, func(tx *sql.Tx) (domain.PendingAdd, error) {
+		mergedInclude, err := mergedPendingArtistTx(ctx, tx, p)
+		if err != nil {
+			if errors.Is(err, ErrPendingStorefrontConflict) {
+				return domain.PendingAdd{}, err
+			}
+			return domain.PendingAdd{}, fmt.Errorf("merge pending include %s %s: %w", p.Kind, p.CatalogID, err)
+		}
 		if _, err := tx.ExecContext(ctx, upsertPendingSQL,
-			string(p.Kind), p.CatalogID, p.AlbumHint, string(p.Source), p.Priority, p.Paused, p.Include, overrides, formatTime(p.AddedAt), p.Storefront); err != nil {
+			string(p.Kind), p.CatalogID, p.AlbumHint, string(p.Source), p.Priority, p.Paused, mergedInclude, overrides, formatTime(p.AddedAt), p.Storefront); err != nil {
 			return domain.PendingAdd{}, fmt.Errorf("add pending %s %s: %w", p.Kind, p.CatalogID, err)
 		}
 		return scanPending(tx.QueryRowContext(ctx, `SELECT `+pendingColumns+` FROM pending_adds WHERE kind = ? AND catalog_id = ?`, string(p.Kind), p.CatalogID))
@@ -104,8 +172,16 @@ func (s *Store) AddPendingBatch(ctx context.Context, adds []domain.PendingAdd) e
 				p.Priority = domain.PriorityManual
 			}
 			sf := strings.ToLower(strings.TrimSpace(p.Storefront))
+			p.Storefront = sf
+			mergedInclude, err := mergedPendingArtistTx(ctx, tx, p)
+			if err != nil {
+				if errors.Is(err, ErrPendingStorefrontConflict) {
+					return struct{}{}, err
+				}
+				return struct{}{}, fmt.Errorf("merge pending include %s %s: %w", p.Kind, p.CatalogID, err)
+			}
 			if _, err := stmt.ExecContext(ctx,
-				string(p.Kind), p.CatalogID, p.AlbumHint, string(p.Source), p.Priority, p.Paused, p.Include, encoded[i], formatTime(p.AddedAt), sf); err != nil {
+				string(p.Kind), p.CatalogID, p.AlbumHint, string(p.Source), p.Priority, p.Paused, mergedInclude, encoded[i], formatTime(p.AddedAt), sf); err != nil {
 				return struct{}{}, fmt.Errorf("add pending %s %s: %w", p.Kind, p.CatalogID, err)
 			}
 		}
@@ -162,34 +238,38 @@ func (s *Store) CompletePending(ctx context.Context, resolved domain.PendingAdd)
 	}
 	return withTx(ctx, s.db, func(tx *sql.Tx) (bool, error) {
 		var (
-			curInclude, curOverrides string
-			curPaused                bool
+			curInclude, curOverrides, curStorefront string
+			curPaused                               bool
 		)
-		if err := tx.QueryRowContext(ctx, `SELECT include, overrides, paused FROM pending_adds WHERE id = ?`, resolved.ID).
-			Scan(&curInclude, &curOverrides, &curPaused); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT include, overrides, paused, storefront FROM pending_adds WHERE id = ?`, resolved.ID).
+			Scan(&curInclude, &curOverrides, &curPaused, &curStorefront); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return false, nil
 			}
 			return false, err
 		}
-		sameMeta := curOverrides == resOverrides && curPaused == resolved.Paused
+		sameMeta := curOverrides == resOverrides &&
+			curPaused == resolved.Paused &&
+			strings.EqualFold(strings.TrimSpace(curStorefront), strings.TrimSpace(resolved.Storefront))
 		if resolved.Kind == domain.PendingArtist {
 			norm := func(v string) string {
-				if v == "" {
-					return domain.ArtistIncludeAll
+				if parsed, ok := domain.ParseArtistInclude(v); ok {
+					return parsed
 				}
-				return v
+				return domain.ArtistIncludeAll
 			}
 			curInc, resInc := norm(curInclude), norm(resolved.Include)
 			if curInc != resInc {
 				nextInc := curInc
-				if sameMeta && curInc == domain.ArtistIncludeAll {
-					switch resInc {
-					case domain.ArtistIncludeAlbums:
-						nextInc = domain.ArtistIncludeSingles
-					case domain.ArtistIncludeSingles:
-						nextInc = domain.ArtistIncludeAlbums
+				if sameMeta {
+					rem, hasRem := domain.SubtractArtistInclude(curInc, resInc)
+					if !hasRem {
+						if err := deletePendingTx(ctx, tx, resolved.ID); err != nil && !errors.Is(err, ErrPendingNotFound) {
+							return false, err
+						}
+						return false, nil
 					}
+					nextInc = rem
 				}
 				if _, err := tx.ExecContext(ctx, `UPDATE pending_adds SET include = ?, attempts = 0, last_error = '', state = 'pending' WHERE id = ?`,
 					nextInc, resolved.ID); err != nil {

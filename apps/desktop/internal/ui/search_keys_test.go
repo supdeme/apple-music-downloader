@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"amdl/apps/desktop/internal/store"
+	"amdl/apps/desktop/internal/ui/uikit"
 	"amdl/internal/client"
 )
 
@@ -73,7 +74,13 @@ func TestTabLeavesOneFocusRing(t *testing.T) {
 	// Only the bottom edge can witness the ring disappearing without
 	// including the blinking caret or the newly selected card.
 	fieldRect := image.Rect(int(edge.X), int(edge.Y), int(edge.X+edge.W), int(edge.Y+edge.H)+4)
-	results := image.Rect(0, int(edge.Y+edge.H)+8, 1280, 800)
+	seeAllSongs, ok := tt.Find("See all songs")
+	if !ok {
+		t.Fatalf("no See all songs heading: %q", tt.Texts())
+	}
+	// Capture the result cards band strictly below the "See all songs" heading
+	// so Shift+Tab onto that heading verifies the card's ring clears cleanly.
+	results := image.Rect(0, int(seeAllSongs.Y+seeAllSongs.H)+6, 1280, 800)
 	fieldRinged := captureForPixelCheck(t, tt, fieldRect)
 	unringed := captureForPixelCheck(t, tt, results)
 
@@ -84,28 +91,31 @@ func TestTabLeavesOneFocusRing(t *testing.T) {
 		}
 		tt.Key(0, ui.KeyDown)
 		tt.Advance(300 * time.Millisecond)
-		if tt.Focused(fieldLabel) || !a.gridFocus.Focused() || !a.searchKeyed || a.searchSel == "" {
-			t.Fatalf("Down did not focus a result: grid=%t keyed=%t selection=%q", a.gridFocus.Focused(), a.searchKeyed, a.searchSel)
+		if tt.Focused(fieldLabel) || !a.resultsGridFocused() || !a.searchKeyed || a.searchSel == "" {
+			t.Fatalf("Down did not focus a result card: grid=%t keyed=%t selection=%q", a.resultsGridFocused(), a.searchKeyed, a.searchSel)
 		}
 	}
 	enterResults()
 	fieldAfterDown := captureForPixelCheck(t, tt, fieldRect)
 	resultsAfterDown := captureForPixelCheck(t, tt, results)
+	// With real card focus and roving tabindex, Shift+Tab leaves the grid to
+	// the immediately preceding stop above the first results group.
 	tt.Key(ui.Shift, ui.KeyTab)
 	tt.Advance(300 * time.Millisecond)
-	if !tt.Focused("Clear the field") || a.searchKeyed || a.gridFocus.Focused() {
-		t.Fatal("Shift+Tab did not transfer focus from results to Clear the field")
+	if !tt.Focused("See all songs") || a.searchKeyed || a.resultsGridFocused() {
+		t.Fatalf("Shift+Tab did not transfer focus from results card to See all songs: keyed=%v grid=%v sel=%q", a.searchKeyed, a.resultsGridFocused(), a.searchSel)
 	}
 	resultsAfterShiftTab := captureForPixelCheck(t, tt, results)
 
-	// From Clear, Down alone would leave focus on the button.
-	tt.Key(ui.Shift, ui.KeyTab)
+	// Return to search field, re-enter results with Down, then Tab leaves the
+	// entire results grid as a single Tab stop and clears the card's ring.
+	a.FocusField()
 	tt.Advance(300 * time.Millisecond)
 	enterResults()
 	tt.Key(0, ui.KeyTab)
 	tt.Advance(300 * time.Millisecond)
-	if !tt.Focused("Overview") || a.searchKeyed || a.gridFocus.Focused() {
-		t.Fatal("Tab did not transfer focus from results to Overview")
+	if a.searchKeyed || a.resultsGridFocused() {
+		t.Fatal("Tab did not leave the results grid roving tab stop")
 	}
 	t.Run("pixels", func(t *testing.T) {
 		skipHeadlessPixelProbe(t)
@@ -159,7 +169,7 @@ func TestSearchGridHorizontalAndVerticalNavigation(t *testing.T) {
 	// At 1280x800 with sidebar open, results width is 960 DIPs:
 	// 5 tile columns, 3 song columns (6 songs = 2 rows of 3 in Overview).
 	a, tt := gridSearchApp(5, 6, 5, 5)
-	if got := tileColumns(a.searchWidth); got != 5 {
+	if got := uikit.TileColumns(a.searchWidth); got != 5 {
 		t.Fatalf("tileColumns(%.0f) = %d, want 5", a.searchWidth, got)
 	}
 	if got := songColumns(a.searchWidth); got != 3 {
@@ -581,7 +591,7 @@ func TestSearchSevenCompleteAlbumsKeepConsistentColumnsAt960(t *testing.T) {
 	for _, gap := range []float32{tileGap, songGap} {
 		for w := float32(280); w <= 1200; w += 7 {
 			for cols := 1; cols <= 12; cols++ {
-				cell := gridCellWidth(w, gap, cols)
+				cell := uikit.GridCellWidth(w, gap, cols)
 				if cell <= 0 {
 					continue
 				}
@@ -646,8 +656,8 @@ func TestSearchSevenCompleteAlbumsKeepConsistentColumnsAt960(t *testing.T) {
 	}
 	a.focusGroup("albums")
 	tt.Frame()
-	if a.searchWidth != 960 || tileColumns(a.searchWidth) != 5 {
-		t.Fatalf("unexpected layout: width=%.1f cols=%d", a.searchWidth, tileColumns(a.searchWidth))
+	if a.searchWidth != 960 || uikit.TileColumns(a.searchWidth) != 5 {
+		t.Fatalf("unexpected layout: width=%.1f cols=%d", a.searchWidth, uikit.TileColumns(a.searchWidth))
 	}
 	albumLabels := make([]string, 7)
 	for i := range albumLabels {

@@ -14,6 +14,7 @@ import (
 	"amdl/apps/desktop/locales"
 	"amdl/internal/client"
 	"amdl/internal/domain"
+	"amdl/internal/themes"
 )
 
 func TestBrowserDemoSidebarKeepsAppSettings(t *testing.T) {
@@ -24,7 +25,7 @@ func TestBrowserDemoSidebarKeepsAppSettings(t *testing.T) {
 	a, _ := newTestApp(s)
 	a.BrowserDemo = &BrowserDemo{
 		Label: "main ca6351cc · Wisp", Current: "build",
-		Versions: []BrowserDemoVersion{{"build", "main ca6351cc"}},
+		Versions: []BrowserDemoVersion{{ID: "build", Label: "main ca6351cc"}},
 		Welcome:  func() {}, Clear: func() {},
 	}
 	tt := stillTester(a.View, 1280, 800)
@@ -42,8 +43,8 @@ func TestBrowserDemoSidebarKeepsAppSettings(t *testing.T) {
 	if err := tt.Click(locales.SidebarDemoMode()); err != nil {
 		t.Fatal(err)
 	}
-	if a.Screen != ScreenSettings || a.set.page != "connection" {
-		t.Fatalf("demo click: screen=%v page=%s", a.Screen, a.set.page)
+	if a.Screen != ScreenSettings || a.set.Page != "connection" {
+		t.Fatalf("demo click: screen=%v page=%s", a.Screen, a.set.Page)
 	}
 }
 
@@ -57,7 +58,7 @@ func TestBrowserDemoSidebarUpdatePromptOpensSettingsAndInstalls(t *testing.T) {
 	installed := false
 	a.BrowserDemo = &BrowserDemo{
 		Label: "正式版 · v2.6.5", Current: "channel:stable",
-		Versions:        []BrowserDemoVersion{{"channel:stable", "正式版 · v2.6.5"}},
+		Versions:        []BrowserDemoVersion{{ID: "channel:stable", Label: "正式版 · v2.6.5"}},
 		AvailableUpdate: func() *BrowserDemoUpdate { return avail },
 		InstallUpdate:   func() bool { installed = true; return true },
 		Welcome:         func() {}, Clear: func() {},
@@ -77,8 +78,8 @@ func TestBrowserDemoSidebarUpdatePromptOpensSettingsAndInstalls(t *testing.T) {
 	if err := tt.Click(locales.SidebarUpdateAvailable()); err != nil {
 		t.Fatal(err)
 	}
-	if a.Screen != ScreenSettings || a.set.page != "connection" {
-		t.Fatalf("update prompt click: screen=%v page=%s", a.Screen, a.set.page)
+	if a.Screen != ScreenSettings || a.set.Page != "connection" {
+		t.Fatalf("update prompt click: screen=%v page=%s", a.Screen, a.set.Page)
 	}
 	tt.Frame()
 	if err := tt.Click(locales.UpdatesInstall()); err != nil {
@@ -102,7 +103,7 @@ func TestBrowserSelfHostedBrandingAndFirstRunSetup(t *testing.T) {
 		SelfHosted: true,
 		Label:      "Stable · v2.6.5",
 		Current:    "channel:stable",
-		Versions:   []BrowserDemoVersion{{"channel:stable", "Stable · v2.6.5"}},
+		Versions:   []BrowserDemoVersion{{ID: "channel:stable", Label: "Stable · v2.6.5"}},
 		Welcome:    func() {},
 		Clear:      func() {},
 		Apply:      func(string, string) bool { return true },
@@ -172,7 +173,7 @@ func TestBrowserPresetWrapperFirstSetupAvoidsLoginFlashAndOffersSignIn(t *testin
 		HasWrapperURL: true,
 		Label:         "Stable · v2.6.5",
 		Current:       "channel:stable",
-		Versions:      []BrowserDemoVersion{{"channel:stable", "Stable · v2.6.5"}},
+		Versions:      []BrowserDemoVersion{{ID: "channel:stable", Label: "Stable · v2.6.5"}},
 		Welcome:       func() {},
 		Clear:         func() {},
 	}
@@ -232,13 +233,13 @@ func TestBrowserDemoSettingsDatabaseSelectorAppliesChoice(t *testing.T) {
 		Current:  "channel:main",
 		Database: "amdl-demo-shared",
 		Versions: []BrowserDemoVersion{
-			{"channel:stable", "Stable · v2.6.7"},
-			{"channel:main", "main · 4d07101c"},
+			{ID: "channel:stable", Label: "Stable · v2.6.7"},
+			{ID: "channel:main", Label: "main · 4d07101c"},
 		},
 		Databases: []BrowserDemoVersion{
-			{"amdl-demo-shared", "Default database · v17"},
-			{"amdl-demo-v15", "Schema v15"},
-			{"__new__", "New blank database"},
+			{ID: "amdl-demo-shared", Label: "Default database · v17"},
+			{ID: "amdl-demo-v15", Label: "Schema v15"},
+			{ID: "__new__", Label: "New blank database"},
 		},
 		ApplyDatabase: func(id, wisp, db string) bool {
 			appliedID, appliedWisp, appliedDB = id, wisp, db
@@ -254,7 +255,7 @@ func TestBrowserDemoSettingsDatabaseSelectorAppliesChoice(t *testing.T) {
 	if !tt.HasText(locales.DemoDatabase()) || !tt.HasText("Default database · v17") {
 		t.Fatalf("expected local database row in demo settings: %q", tt.Texts())
 	}
-	a.set.demoDatabase.Set("__new__")
+	a.set.DemoDatabase.Set("__new__")
 	tt.Frame()
 	if err := tt.Click(locales.DemoApply()); err != nil {
 		t.Fatal(err)
@@ -536,4 +537,58 @@ func TestTheLibraryItemFollowsTheAccountsWithoutVisitingSettings(t *testing.T) {
 	})
 	a.SyncStore()
 	until(func() bool { return a.Screen != ScreenLibrary && !tt.HasText("Library") })
+}
+
+// Regression test: under Album Glass wallpaper, ticking an active downloading
+// StageBar/AlbumBar in the sidebar must not allocate or redraw a full-sidebar
+// offscreen FBO (Layers == 0).
+func TestAlbumGlassSidebarStageBarAvoidsFullSidebarFBO(t *testing.T) {
+	t.Parallel()
+	ui.TakeTurn(t)
+	prefs := mode.DefaultSettings()
+	prefs.Mode = mode.Standalone
+	a, act := newTestApp(prefs)
+	a.Act = applyingActions{fakeActions: act, app: a}
+	a.Theme = "dark"
+	a.NoMotion = false
+	a.PageMotion = true
+	a.Store.Conn.Phase = client.Live
+	a.Store.SetActiveTheme(themes.Selection{ThemeID: "album-glass"})
+	a.Store.ApplySnapshot(client.DownloadList{
+		StatusCounts: domain.JobStatusCounts{Running: 1, Total: 1},
+		Downloads: []domain.Job{{
+			ID: "j-resolve", Type: "album", Status: domain.JobRunning,
+			Title: "Meisekiha", ArtistName: "MyGO!!!!!",
+			TotalItems: 0, CompletedItems: 0, CreatedAt: time.Date(2026, 11, 7, 18, 28, 0, 0, time.UTC),
+		}},
+	})
+	a.Store.Loaded = true
+	a.SyncStore()
+
+	tt := ui.NewTester(a.View, 1280, 800)
+	defer tt.Close()
+	tt.SetScale(1)
+	tt.SetDark(true)
+	a.Go(ScreenHome)
+	for range 8 {
+		tt.Advance(20 * time.Millisecond)
+	}
+	// Unfocus the Home omnibox so only the sidebar resolving StageBar ticks.
+	tt.ClickAt(ui.Point{X: 300, Y: 100})
+	for range 20 {
+		tt.Advance(20 * time.Millisecond)
+	}
+
+	before := tt.Stats()
+	for range 10 {
+		tt.Advance(35 * time.Millisecond)
+	}
+	after := tt.Stats()
+	if painted := after.Painted - before.Painted; painted == 0 {
+		t.Fatal("expected live sidebar StageBar to tick and repaint during 350ms")
+	}
+	if layers := after.Layers - before.Layers; layers != 0 {
+		t.Fatalf("expected 0 offscreen FBO layers when sidebar StageBar ticks under Album Glass, got Layers=%d (Painted=%d)",
+			layers, after.Painted-before.Painted)
+	}
 }

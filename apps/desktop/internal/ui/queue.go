@@ -12,6 +12,9 @@ import (
 
 	"amdl/apps/desktop/internal/mode"
 	"amdl/apps/desktop/internal/store"
+	"amdl/apps/desktop/internal/ui/textmorph"
+	uitheme "amdl/apps/desktop/internal/ui/theme"
+	"amdl/apps/desktop/internal/ui/uikit"
 	"amdl/apps/desktop/internal/widgets"
 	"amdl/apps/desktop/locales"
 	"amdl/internal/client"
@@ -19,17 +22,12 @@ import (
 	"amdl/internal/format"
 )
 
-// monoFn is mono for reactive text closures.
-func monoFn(fn func() string, size float32) ui.Element {
-	return ui.Text(fn).Style(monoStyle(size))
-}
-
 // metaTextFn is metaText for reactive text closures.
 func metaTextFn(fn func() string, size float32) ui.Element {
 	if isCJK() {
-		return ui.Text(fn).Style(metaCJKStyle(size))
+		return ui.Text(fn).Style(uikit.MetaCJKStyle(size))
 	}
-	return monoFn(fn, size)
+	return uikit.MonoFn(fn, size)
 }
 
 // displayFn is display for reactive text closures.
@@ -197,7 +195,7 @@ func (a *App) backdrop() {
 					// instead of double-painting it behind the album page.
 					plain := paletteBackdrop(rk, Palette{}, false)
 					b = plain
-					b.From, b.Mix = &from, smoothstep(0.08, 0.65, unit(f.q))
+					b.From, b.Mix = &from, textmorph.Smoothstep(0.08, 0.65, textmorph.Unit(f.q))
 				} else {
 					// The page brings its own light (growSurface); the screen under
 					// it keeps its own, as a mix, so that the light it keeps at rest
@@ -292,12 +290,12 @@ func (a *App) heroCoverBackdropShadows(host ui.Rect, forGrow bool) [2]widgets.Ba
 			}
 			box := ui.Rect{X: sb.X + p.X, Y: sb.Y + p.Y, W: sb.W * p.Scale, H: sb.H * p.Scale}
 			elev := float32(1)
-			if f.src[partCover].ok {
-				elev = lerp(f.src[partCover].shadow, 1, unit(f.lead()))
+			if f.src[partCover].Ok {
+				elev = textmorph.Lerp(f.src[partCover].Shadow, 1, textmorph.Unit(f.lead()))
 			}
 			op := float32(1)
 			if f.lostAt > 0 && !f.grow {
-				op = unit(f.q / f.lostAt)
+				op = textmorph.Unit(f.q / f.lostAt)
 			}
 			return makeHeroBackdropShadow(host, box, p.Radius, elev, op)
 		}
@@ -305,12 +303,12 @@ func (a *App) heroCoverBackdropShadows(host ui.Rect, forGrow bool) [2]widgets.Ba
 		// place at full resting elevation so it stays locked to the cover.
 		var op float32
 		if f.lostAt > 0 && !f.grow {
-			op = unit(f.q / f.lostAt)
+			op = textmorph.Unit(f.q / f.lostAt)
 		} else if f.growing() {
 			op = a.lateShown()
 		} else {
 			from := f.partsFrom()
-			op = unit((f.q - from) / (1 - from))
+			op = textmorph.Unit((f.q - from) / (1 - from))
 		}
 		return makeHeroBackdropShadow(host, sb, radiusCover, 1, op)
 	}
@@ -339,7 +337,7 @@ func (a *App) heroCoverBackdropShadows(host ui.Rect, forGrow bool) [2]widgets.Ba
 	}
 	if f.moving {
 		if f.under == ScreenQueue && !f.queueHeroCoverHidden() {
-			wallpaper := ui.Untrack(func() bool { return ThemeHasWallpaper(a.activeThemeDef()) })
+			wallpaper := a.hasWallpaperNow()
 			out[0] = fromQueueCover(f.underLayerOpacity(wallpaper))
 		}
 		out[1] = fromAlbumCover()
@@ -378,7 +376,7 @@ func (a *App) screenPalette(s Screen) Palette {
 	case ScreenRecognize:
 		r := &a.Store.Recognize
 		if r.Result != nil && r.Result.Matched && r.Result.Song != nil && r.Err == "" {
-			return hitPalette(*r.Result.Song)
+			return uikit.HitPalette(*r.Result.Song)
 		}
 	case ScreenQueue:
 		if j := a.heroJob(); j != nil {
@@ -397,14 +395,14 @@ const backdropReach = 560
 // light fades out above the results instead of ending in a line; the
 // album page's ends under its opaque list.
 func paletteBackdrop(k *Tokens, pal Palette, home bool) widgets.Backdrop {
-	strength, height := float32(0.55), float32(420)
+	strength, height := float32(0.55), float32(backdropReach)
 	switch {
 	case home && k.Dark:
 		strength, height = 0.45, backdropReach
 	case home:
 		strength, height = 0.22, backdropReach
 	case !k.Dark:
-		strength = 0.28
+		strength = 0.26
 	}
 	ground := k.Ground
 	if k.HasWallpaper {
@@ -431,11 +429,19 @@ func paletteBackdrop(k *Tokens, pal Palette, home bool) widgets.Backdrop {
 		b.Strength = strength
 	}
 	if pal.OK {
-		deepBase := style.Hex("#05081f")
-		if k.NonDefaultCanvas {
-			deepBase = k.Ink
+		if k.Dark {
+			deepBase := style.Hex("#05081f")
+			if k.NonDefaultCanvas {
+				deepBase = k.Ink
+			}
+			b.Light, b.Deep = backdropColors(k.Ground, pal.Bg, strength, deepBase, 0.65, min(strength*1.45, 1), true, true)
+		} else {
+			// Light themes blend the secondary top-right disc toward the bright
+			// canvas instead of deep navy #05081f so bright pages never get a
+			// muddy grey-brown cloud behind top-right controls.
+			lightBase := k.Ground.Mix(k.Ink, 0.20)
+			b.Light, b.Deep = backdropColors(k.Ground, pal.Bg, strength, lightBase, 0.72, min(strength*0.85, 0.35), false, true)
 		}
-		b.Light, b.Deep = backdropColors(k.Ground, pal.Bg, strength, deepBase, 0.65, min(strength*1.45, 1), k.Dark, true)
 	}
 	return b
 }
@@ -545,17 +551,6 @@ func jobQuality(j *store.Job) string {
 		}
 	}
 	return ""
-}
-
-// isHiRes gives a quality the gold tag: the design gilds every 24-bit lossless,
-// 24/48 included.
-func isHiRes(q string) bool {
-	return strings.HasPrefix(q, "ALAC 24/") || strings.HasPrefix(q, "FLAC 24/")
-}
-
-// Share both the full label and the queue's gold treatment with Now Playing.
-func qualitySpec(codec string, depth, rate, bitrate int) (string, bool) {
-	return format.LongQuality(codec, depth, rate, bitrate), isHiRes(format.Quality(codec, depth, rate, bitrate))
 }
 
 // The window heights, in DIPs, below which the queue's top gives up room
@@ -771,7 +766,9 @@ func (a *App) buildQueueListItems(tab store.Tab) []queueListItem {
 	if len(snap.adds) > 0 {
 		items = append(items, queueListItem{part: partAdds, key: "adds"})
 	}
-	if upNext && len(snap.rows) > 0 {
+	if tab == store.TabActive && len(snap.rows) > 0 {
+		items = append(items, queueListItem{part: partPausedHeader, key: "paused"})
+	} else if upNext && len(snap.rows) > 0 {
 		items = append(items, queueListItem{part: partEarlier, key: "earlier"})
 	}
 	for _, r := range snap.rows {
@@ -916,7 +913,7 @@ func (a *App) beginQueueGlide(c *ui.Context, prevTab, nextTab store.Tab) {
 			}
 			qf.ghostSig.Set(gen)
 			hasDeparting = true
-			dur := a.tune.scaleDuration(searchSwitchOut.Duration) + 32*time.Millisecond
+			dur := a.tune.scaleDuration(uikit.SearchSwitchOut.Duration) + 32*time.Millisecond
 			qf.ghostCancel = c.After(dur, func() {
 				if qf.ghost != nil && qf.ghost.gen == gen {
 					qf.ghostCancel = nil
@@ -951,7 +948,7 @@ func (a *App) beginQueueGlide(c *ui.Context, prevTab, nextTab store.Tab) {
 	})
 
 	if qf.listEl != nil && qf.listEl.Valid() {
-		qf.listEl.MoveAnimation(a.tune.slowed(switchGlide))
+		qf.listEl.MoveAnimation(a.tune.slowed(uikit.SwitchGlide))
 	}
 	restoreTargetScroll()
 }
@@ -975,6 +972,10 @@ func (a *App) queueTabSnapshot(tab store.Tab, hasLatest bool) queueSnap {
 	state := "list"
 	switch {
 	case upNext || len(rows) > 0 || len(adds) > 0:
+	case tab == store.TabActive && s.Queue.Open() && l.Status == store.SearchFailed:
+		state = "failed"
+	case tab == store.TabActive && s.Queue.Open() && l.Status == store.SearchLoading:
+		state = "reading"
 	case tab != store.TabActive && l.Status == store.SearchFailed:
 		state = "failed"
 	case tab != store.TabActive && l.Status != store.SearchReady:
@@ -1171,14 +1172,15 @@ func (a *App) queueScreen(_ bool) {
 			_ = a.sig.revJobStatus.Get()
 			_ = a.sig.revNowHandoff.Get()
 			_ = a.sig.revQueue.Get()
-			if a.effectiveNowJob() != nil || len(s.Jobs) > 0 || s.Counts.Total > 0 || len(s.Queue.Adds) > 0 {
+			_ = a.sig.revRecords.Get()
+			if a.effectiveNowJob() != nil || len(s.Jobs) > 0 || s.Counts.Total > 0 || len(s.Queue.Adds) > 0 || s.PausedCount() > 0 {
 				return true
 			}
 			counts := s.QueueClearCounts()
 			if counts.Queued > 0 || counts.Running > 0 || counts.Pending > 0 || counts.Done > 0 || counts.Failed > 0 || counts.History > 0 {
 				return true
 			}
-			for _, t := range []store.Tab{store.TabAll, store.TabDone, store.TabFailed} {
+			for _, t := range []store.Tab{store.TabAll, store.TabActive, store.TabDone, store.TabFailed} {
 				if rows, _ := s.QueueRows(t); len(rows) > 0 {
 					return true
 				}
@@ -1203,7 +1205,7 @@ func (a *App) queueScreen(_ bool) {
 		if ui.Untrack(hasShowcase) {
 			initMask = 1
 		}
-		groundMask := ui.NewAnimated(initMask, ui.Animation{Duration: revealOutDuration, Ease: revealEase})
+		groundMask := ui.NewAnimated(initMask, ui.Animation{Duration: revealOutDuration, Ease: uikit.RevealEase})
 		ui.Watch(hasShowcase, func(show, _ bool) {
 			target := float32(0)
 			dur := revealOutDuration
@@ -1215,32 +1217,11 @@ func (a *App) queueScreen(_ bool) {
 				groundMask.Jump(target)
 				return
 			}
-			groundMask.Animate(target, a.tune.slowed(ui.Animation{Duration: dur, Ease: revealEase}))
+			groundMask.Animate(target, a.tune.slowed(ui.Animation{Duration: dur, Ease: uikit.RevealEase}))
 		})
-		// Keep queue-header as a non-collapsing wrapper so header-ground-feather
-		// stays anchored to queue-stage's exact top edge on every frame —
-		// including mid-collapse on Clear All — while groundMask dissolves both
-		// header-ground-feather and queue-stage's Ground mask in lockstep with
-		// the showcase so an empty or hero-less Queue never slices an outgoing
-		// backdrop at the title bar bottom.
-		ui.Column().Key("queue-header").Children(func() {
-			ui.Show(func() bool {
-				_ = a.sig.revThemes.Get()
-				_ = a.sig.revThemeDraft.Get()
-				return !c.PreparingGPU() && !ThemeHasWallpaper(a.activeThemeDef()) && groundMask.Get() > 0.001
-			}, func() {
-				featherEl := ui.Box().Key("header-ground-feather").Style(
-					style.Position(style.Absolute),
-					style.Left(0), style.Right(0), style.Bottom(0),
-					style.Height(queueGroundFeatherH),
-					style.MaxHeight(style.Percent(100)),
-				).PassThrough(true).Draw(widgets.GroundFeatherAlpha(adaptiveInk.Ground, groundMask.Peek))
-				ui.Effect(func() {
-					_ = groundMask.Get()
-					featherEl.Repaint()
-				})
-			})
-
+		// The toolbar stays above any rows scrolling behind it.
+		header := ui.Column().Key("queue-header").Style(style.ZIndex(1))
+		header.Children(func() {
 			ui.Show(hasQueueContent, func() {
 				hadShowcase := ui.Untrack(hasShowcase)
 				ui.Column().Key("queue-header-body").Style(a.revealMotion()).Children(func() {
@@ -1304,6 +1285,8 @@ func (a *App) queueScreen(_ bool) {
 						func() string { return locales.QueueTabAll() },
 						func() string {
 							_ = a.sig.revJobStatus.Get()
+							_ = a.sig.revQueue.Get()
+							_ = a.sig.revRecords.Get()
 							return locales.QueueTabActive(fmt.Sprint(s.QueueCount(store.TabActive)))
 						},
 						func() string {
@@ -1319,6 +1302,8 @@ func (a *App) queueScreen(_ bool) {
 						nil,
 						func() string {
 							_ = a.sig.revJobStatus.Get()
+							_ = a.sig.revQueue.Get()
+							_ = a.sig.revRecords.Get()
 							return locales.QueueTabActive(queueTabRoom(s.QueueCount(store.TabActive)))
 						},
 						func() string {
@@ -1344,7 +1329,7 @@ func (a *App) queueScreen(_ bool) {
 							if phone {
 								ui.Column().Style(style.Width(style.Fill), style.Padding(16, 16, 10, 16), style.Gap(12)).Children(func() {
 									ui.Row().Style(style.Width(style.Fill), style.Gap(8), style.Align(style.Center)).Children(func() {
-										display(locales.NavQueue(), 22).Style(style.SingleLine(true))
+										uikit.Display(locales.NavQueue(), 22).Style(style.SingleLine(true))
 										ui.Spacer()
 										ui.Row().Style(style.Height(32), style.Gap(8), style.Align(style.Center), style.NoShrink(true)).Children(func() {
 											ui.Show(func() bool {
@@ -1355,15 +1340,15 @@ func (a *App) queueScreen(_ bool) {
 											a.clearMenuButton(isCompact)
 										})
 									})
-									scrollXStrip("queue-tabs-scroll", func() {
+									uikit.ScrollXStrip("queue-tabs-scroll", func() {
 										a.queuePhoneTabs("tabs", a.sig.tab, tabLabels, tabColors)
 									}).Style(style.Width(style.Fill))
 								})
 								return
 							}
 							ui.Row().Style(style.Padding(14, 18, 10, 18), style.Gap(12), style.Align(style.Center)).Children(func() {
-								display(locales.NavQueue(), 22).Style(style.SingleLine(true))
-								segmentedRoomFn("tabs", a.sig.tab, tabLabels, tabRooms, tabColors)
+								uikit.Display(locales.NavQueue(), 22).Style(style.SingleLine(true))
+								uikit.SegmentedRoomFn("tabs", a.sig.tab, tabLabels, tabRooms, tabColors)
 								ui.Spacer()
 								// As tall as a button whatever it holds, so Failed's Download missing
 								// moves nothing.
@@ -1396,16 +1381,36 @@ func (a *App) queueScreen(_ bool) {
 			})
 		})
 
+		// Anchor the ground feather at the same boundary as the stage,
+		// behind both the frosted strip and the controls.
+		ui.Box().Style(style.Height(0)).Children(func() {
+			ui.Show(func() bool {
+				_ = a.sig.revThemes.Get()
+				_ = a.sig.revThemeDraft.Get()
+				return !c.PreparingGPU() && !a.hasWallpaper(c) && groundMask.Get() > 0.001
+			}, func() {
+				featherEl := ui.Box().Key("header-ground-feather").Style(
+					style.Position(style.Absolute),
+					style.Left(0), style.Right(0), style.Bottom(0),
+					style.Height(queueGroundFeatherH),
+					style.MaxHeight(func() style.Length { return style.Px(header.Size().Get().Height) }),
+				).PassThrough(true).Draw(widgets.GroundFeatherAlpha(adaptiveInk.Ground, groundMask.Peek))
+				ui.Effect(func() {
+					_ = groundMask.Get()
+					featherEl.Repaint()
+				})
+			})
+		})
 		qf := &a.qf
 		// Paint Ground on queue-stage only while a hero showcase (or its
 		// collapsing transition) is active so empty and failed filter tabs under
 		// a hero backdrop never leak the 560-DIP glow below the Queue toolbar,
 		// while an empty or hero-less Queue stays transparent so outgoing Home
 		// or Album backdrops fade smoothly across the full column.
-		stage := ui.Box().Key("queue-stage").Style(style.Grow(1), style.MinHeight(0), style.Overflow(style.Clip), style.Background(func() style.Color {
+		stage := ui.Box().Key("queue-stage").Style(style.Grow(1), style.MinHeight(0), style.ClipInset(style.Inset{Top: -toolbarGlassHeight}), style.Background(func() style.Color {
 			_ = a.sig.revThemes.Get()
 			_ = a.sig.revThemeDraft.Get()
-			if ThemeHasWallpaper(a.activeThemeDef()) {
+			if a.hasWallpaper(c) {
 				return style.Transparent
 			}
 			m := groundMask.Get()
@@ -1477,7 +1482,7 @@ func (a *App) queueScreen(_ bool) {
 					a.stopQueueGlide()
 					qf.stageFadeIn = false
 					if a.PageMotion && !c.Preferences().ReduceMotion && nonReading {
-						qf.stageSlideDir = switchDir(int(prevTab), int(cur.tab))
+						qf.stageSlideDir = uikit.SwitchDir(int(prevTab), int(cur.tab))
 						a.beginMotionCapture(queueTabDebugName(prevTab)+" → "+queueTabDebugName(cur.tab), stageSwitchCaptureWindow)
 					} else {
 						qf.stageSlideDir = 0
@@ -1508,7 +1513,7 @@ func (a *App) queueScreen(_ bool) {
 				if a.PageMotion {
 					switch {
 					case qf.stageSlideDir != 0:
-						attrs = append(attrs, a.stageSwitchMotion(stageEnterForDir(qf.stageSlideDir, false), true))
+						attrs = append(attrs, a.stageSwitchMotion(uikit.StageEnterForDir(qf.stageSlideDir, false), true))
 					case qf.stageFadeIn:
 						attrs = append(attrs, a.stageSwitchMotion(stageEnterFade, true))
 					case !qf.fadeInAt.IsZero() && c.Now().Equal(qf.fadeInAt):
@@ -1518,11 +1523,11 @@ func (a *App) queueScreen(_ bool) {
 								Animation:    groupFade,
 								Opacity:      true,
 								Colors:       true,
-								ExitDuration: searchSwitchOut.Duration,
-								ExitEase:     searchSwitchOut.Ease,
+								ExitDuration: uikit.SearchSwitchOut.Duration,
+								ExitEase:     uikit.SearchSwitchOut.Ease,
 								ExitDelay:    -1,
 							})
-							return style.Of(style.Enter(style.Opacity(0)), style.Exit(searchExitBlur), ui.Animate(&tr))
+							return style.Of(style.Enter(style.Opacity(0)), style.Exit(uikit.SearchExitBlur), ui.Animate(&tr))
 						}))
 					default:
 						attrs = append(attrs, a.stageSwitchMotion(stageEnterNone, true))
@@ -1554,6 +1559,7 @@ type queuePart uint8
 const (
 	partUpNextHeader queuePart = iota
 	partUpNextJob
+	partPausedHeader
 	partAdds
 	partEarlier
 	partRow
@@ -1693,11 +1699,11 @@ func (a *App) queueList(stageGen int, mountTab store.Tab, compact func() bool) {
 		return out
 	}, slices.Equal)
 
-	// The list fades under the bar above it (fadeEdges), letting queue-stage's
-	// ground mask (or transparent pass-through when unlit) own the backdrop cut.
+	// This area stays at the original content origin for drag and glide geometry.
 	area := ui.Box().Key("queue-area-"+key).Style(style.Grow(1), style.MinHeight(0))
 	qf.listGen = stageGen
 	qf.listArea = area
+	a.inScreen(ScreenQueue, func() { a.noteView(area) })
 	a.qd.rows = area
 	qf.listScroll = st
 	qf.rowEls = localRows
@@ -1718,9 +1724,9 @@ func (a *App) queueList(stageGen int, mountTab store.Tab, compact func() bool) {
 				if gen == 0 || g == nil || g.gen != gen || g.listGen != stageGen || g.snap == nil || len(g.bands) == 0 {
 					return
 				}
-				tr := a.tune.slowedTransition(ui.Transition{Animation: searchSwitchOut, Opacity: true})
-				departBlur := searchSwitchBlur
-				if ui.Untrack(func() bool { return ThemeHasWallpaper(a.activeThemeDef()) }) {
+				tr := a.tune.slowedTransition(ui.Transition{Animation: uikit.SearchSwitchOut, Opacity: true})
+				departBlur := uikit.SearchSwitchBlur
+				if a.hasWallpaperNow() {
 					// Avoid blurring a rectangular slice of sharp wallpaper on desktop.
 					departBlur = 0
 				}
@@ -1761,7 +1767,7 @@ func (a *App) queueList(stageGen int, mountTab store.Tab, compact func() bool) {
 			switch {
 			case qf.glide.firstShared < 0:
 				if qf.glide.hasDeparting {
-					tr := a.tune.slowedTransition(ui.Transition{Animation: searchSwitchIn, Opacity: true})
+					tr := a.tune.slowedTransition(ui.Transition{Animation: uikit.SearchSwitchIn, Opacity: true})
 					lr.Element().Style(style.Enter(style.Opacity(0)), ui.Animate(&tr))
 				} else {
 					tr := a.tune.slowedTransition(ui.Transition{Animation: groupFade, Opacity: true})
@@ -1777,7 +1783,7 @@ func (a *App) queueList(stageGen int, mountTab store.Tab, compact func() bool) {
 				// Interleaved between gliding rows: de-blur from soft focus so
 				// crisp gliding rows never collide with crisp appearing rows (U-03).
 				tr := a.tune.slowedTransition(groupEnterBlurTransition)
-				lr.Element().Style(style.Enter(searchExitBlur), ui.Animate(&tr))
+				lr.Element().Style(style.Enter(uikit.SearchExitBlur), ui.Animate(&tr))
 			case !qf.glide.sharedMoved:
 				// Entering below stationary shared rows (e.g. Active -> All).
 				tr := a.tune.slowedTransition(ui.Transition{Animation: groupFade, Opacity: true})
@@ -1785,7 +1791,9 @@ func (a *App) queueList(stageGen int, mountTab store.Tab, compact func() bool) {
 			}
 		}
 
+		glass := toolbarGlass{inset: queueListTopInset}
 		list := ui.List(items, func(it queueListItem) string { return it.key }, func(it queueListItem, lr ui.ListRow) {
+			glass.track(lr)
 			rowEl := lr.Element()
 			localRows[it.key] = rowEl
 			ui.OnCleanup(func() {
@@ -1837,6 +1845,9 @@ func (a *App) queueList(stageGen int, mountTab store.Tab, compact func() bool) {
 			case partUpNextJob:
 				applyGlideRowEnter(lr)
 				a.upNextJobRow(it.jobID, compact, rowEl)
+			case partPausedHeader:
+				applyGlideRowEnter(lr)
+				a.pausedHeader()
 			case partAdds:
 				applyGlideRowEnter(lr)
 				a.failedAdds()
@@ -1907,7 +1918,7 @@ func (a *App) queueList(stageGen int, mountTab store.Tab, compact func() bool) {
 			ui.Effect(func() {
 				_ = a.sig.revTune.Get()
 				if qf.glide.active {
-					list.MoveAnimation(a.tune.slowed(switchGlide))
+					list.MoveAnimation(a.tune.slowed(uikit.SwitchGlide))
 				} else {
 					list.MoveAnimation(a.tune.slowed(queueRowMotion))
 				}
@@ -1943,8 +1954,7 @@ func (a *App) queueList(stageGen int, mountTab store.Tab, compact func() bool) {
 		listEl := list.Style(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0), style.Bottom(0)).Key(key).TrackScroll(st)
 		a.bindScrollbar(listEl)
 		a.watchScroll(key, st)
-		a.fadeEdgesSolid(key, listEl, st, func() style.Color { return adaptiveInk.Ground }, nil)
-		a.inScreen(ScreenQueue, func() { a.noteView(listEl) })
+		a.toolbarListEdges(listEl, st, uitheme.ScrollFadeRow, &glass)
 		a.bindQueueDrop(listEl)
 		// The next page is read as the end of the list comes near.
 		ui.Effect(func() {
@@ -1955,6 +1965,42 @@ func (a *App) queueList(stageGen int, mountTab store.Tab, compact func() bool) {
 			if more && l.More == store.PageIdle && st.MaxY() > 0 && st.MaxY()-st.Y() < loadAhead {
 				s.MoreQueue(tab)
 			}
+		})
+	})
+}
+
+// pausedHeader is the "Paused" section heading row with a count badge rendered
+// inside the Active tab's virtualized queueList below Up next.
+func (a *App) pausedHeader() {
+	s := a.Store
+	ui.Row().Key("paused-header").Style(
+		style.Dynamic(func() style.Attr {
+			_ = a.sig.revJobStatus.Get()
+			top := float32(14)
+			if len(s.RunningJobs())+len(s.Queued()) > 0 {
+				top = 18
+			}
+			padX := float32(18)
+			if a.isPhone() {
+				padX = 16
+			}
+			return style.Padding(top, padX, 6, padX)
+		}),
+		style.Gap(8), style.Align(style.Center),
+	).Children(func() {
+		ui.Text(locales.QueueSectionPaused()).Style(style.FontSize(12), style.FontWeight(650), style.TextColor(adaptiveInk.Muted))
+		countMemo := ui.NewMemo(func() int {
+			_ = a.sig.revJobStatus.Get()
+			_ = a.sig.revQueue.Get()
+			_ = a.sig.revRecords.Get()
+			rows, _ := s.QueueRows(store.TabActive)
+			return max(s.PausedCount(), len(rows))
+		})
+		badge, ink := uikit.TagBox(0, adaptiveInk.Muted)
+		badge.Key("paused-count-badge").Children(func() {
+			uikit.MonoFn(func() string {
+				return fmt.Sprint(countMemo.Get())
+			}, 11).Style(style.FontWeight(600), style.FontFeatures("tnum"), style.TextColor(ink))
 		})
 	})
 }
@@ -2008,14 +2054,14 @@ func (a *App) jobRow(jobID string, initial *store.Job, compact func() bool, plac
 			if a.isPhone() {
 				return style.Of(
 					style.Height(queueRowPhone),
-					style.Padding(10, 16),
+					style.Padding(uikit.QueueRowPadY, 16),
 					style.Gap(12),
 					style.Align(style.Center),
 					style.BorderColor(adaptiveInk.Line),
 					style.BorderWidth(0, 0, 1, 0),
 				)
 			}
-			return stQueueRow
+			return uikit.StQueueRow
 		}),
 		style.Shadow(func() []style.BoxShadow {
 			_ = a.sig.revJobStatus.Get()
@@ -2041,8 +2087,8 @@ func (a *App) jobRow(jobID string, initial *store.Job, compact func() bool, plac
 		place(row)
 	}
 	row.OnClick(func() {
-		a.openingFrom("row:" + jobID)
-		a.OpenJob(jobID)
+		a.rememberDetailReturn(row, row.FocusVisible())
+		a.showDetails(nil, curJob(), "row:"+jobID)
 	})
 	menu := func(m *ui.Menu) { a.jobMenu(m, curJob()) }
 	row.ContextMenu(menu)
@@ -2062,7 +2108,7 @@ func (a *App) jobRow(jobID string, initial *store.Job, compact func() bool, plac
 					ui.Text(func() string {
 						_ = a.sig.revJobStatus.Get()
 						return curJob().Name()
-					}).Style(stRowTitle)
+					}).Style(uikit.StRowTitle)
 					metaLine := func() string {
 						_ = a.jobRev(jobID)
 						_ = a.sig.revJobStatus.Get()
@@ -2094,7 +2140,7 @@ func (a *App) jobRow(jobID string, initial *store.Job, compact func() bool, plac
 								regionTag(reg)
 							}
 						})
-						ui.Text(metaLine).Style(stRowSub, style.TextColor(metaCol), style.Shrink(1))
+						ui.Text(metaLine).Style(uikit.StRowSub, style.TextColor(metaCol), style.Shrink(1))
 					})
 					ui.Show(func() bool {
 						_ = a.jobRev(jobID)
@@ -2124,14 +2170,14 @@ func (a *App) jobRow(jobID string, initial *store.Job, compact func() bool, plac
 						})
 					})
 				})
-				moreIconButton("more", menu).Style(style.Width(40), style.Height(40)).Label(a.moreActionsLabel())
+				uikit.MoreIconButton("more", menu).Style(style.Width(40), style.Height(40)).Label(a.moreActionsLabel())
 				return
 			}
 			ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(2)).Children(func() {
 				ui.Text(func() string {
 					_ = a.sig.revJobStatus.Get()
 					return curJob().Name()
-				}).Style(stRowTitle)
+				}).Style(uikit.StRowTitle)
 				a.rowSubFn(func() string {
 					_ = a.sig.revJobStatus.Get()
 					return a.liveJobSubtitle(curJob())
@@ -2177,7 +2223,7 @@ func (a *App) jobRow(jobID string, initial *store.Job, compact func() bool, plac
 					return notePair{text: note, col: col}
 				})
 				ui.Row().Children(func() {
-					monoFn(countText.Get, 11).Style(style.TextColor(adaptiveInk.Muted))
+					uikit.MonoFn(countText.Get, 11).Style(style.TextColor(adaptiveInk.Muted))
 					ui.Spacer()
 					metaTextFn(func() string {
 						return noteMemo.Get().text
@@ -2199,16 +2245,69 @@ func (a *App) jobRow(jobID string, initial *store.Job, compact func() bool, plac
 					})
 				})
 			})
+			ui.Show(func() bool {
+				_ = a.sig.revJobStatus.Get()
+				if len(s.RunningJobs()) <= 1 {
+					return false
+				}
+				st := curJob().Status
+				return st == domain.JobRunning || (!compact() && st == domain.JobQueued)
+			}, func() {
+				ui.Show(func() bool {
+					_ = a.sig.revJobStatus.Get()
+					return curJob().Status == domain.JobRunning
+				}, func() {
+					isHero := ui.NewMemo(func() bool {
+						_ = a.sig.revJobStatus.Get()
+						now := s.Now()
+						return now != nil && now.ID == jobID
+					})
+					focusLbl := func() string {
+						if isHero.Get() {
+							return locales.QueueFocusHeroActive()
+						}
+						return locales.QueueFocusHero()
+					}
+					b := ui.ButtonBase().Key("focus-hero-"+jobID).Label(focusLbl).Tooltip(focusLbl).Style(
+						style.Width(28), style.Height(28), style.NoShrink(true),
+						style.Radius(radiusControl), style.Align(style.Center), style.Justify(style.Center),
+						style.Cursor(style.CursorPointer),
+						style.Background(func() style.Color {
+							if isHero.Get() {
+								return adaptiveInk.AccentSoft
+							}
+							return style.Transparent
+						}),
+						style.Hover(style.Background(adaptiveInk.Track)),
+					).OnClick(func() {
+						s.FocusNow(jobID)
+						a.Sync()
+					})
+					b.Children(func() {
+						ui.Icon(icEye).Style(style.FontSize(14), style.TextColor(func() style.Color {
+							if isHero.Get() {
+								return adaptiveInk.Accent
+							}
+							return adaptiveInk.Muted
+						}))
+					})
+				}, func() {
+					ui.Box().Style(style.Width(28), style.Height(28), style.NoShrink(true))
+				})
+			})
 			// PopoverMenu would open only for the secondary button.
-			moreIconButton("more", menu).Label(a.moreActionsLabel())
+			uikit.MoreIconButton("more", menu).Label(a.moreActionsLabel())
 		})
 	})
 }
 
 func rowSubtitle(j *store.Job) string {
-	parts := []string{j.By()}
-	if j.By() != j.Type {
-		parts = append(parts, locales.MediaKind(j.Kind()))
+	var parts []string
+	if j.ArtistName != "" || j.CuratorName != "" {
+		parts = append(parts, j.By())
+	}
+	if kind := locales.MediaKind(j.Kind()); kind != "" {
+		parts = append(parts, kind)
 	}
 	if j.Status == domain.JobCompleted && j.FinishedAt != nil {
 		parts = append(parts, locales.QueueFinishedAt(format.Clock(*j.FinishedAt)))
@@ -2275,21 +2374,21 @@ func rowNote(j *store.Job, quality string, compact bool) (string, style.Color) {
 func statusPill(j *store.Job) {
 	switch j.Phase() {
 	case store.PhaseQueued:
-		pill(pillWait, icClock, locales.QueueStatusQueued())
+		uikit.Pill(pillWait, icClock, locales.QueueStatusQueued())
 	case store.PhaseResolving:
-		pill(pillRun, icSearch, locales.QueueStatusResolving())
+		uikit.Pill(pillRun, icSearch, locales.QueueStatusResolving())
 	case store.PhaseDownloading:
-		pill(pillRun, icDown, locales.QueueStatusDownloading())
+		uikit.Pill(pillRun, icDown, locales.QueueStatusDownloading())
 	case store.PhaseDecrypting:
-		pill(pillRun, icLock, locales.QueueStatusDecrypting())
+		uikit.Pill(pillRun, icLock, locales.QueueStatusDecrypting())
 	case store.PhaseFinishing:
-		pill(pillRun, icNote, locales.QueueStatusTagging())
+		uikit.Pill(pillRun, icNote, locales.QueueStatusTagging())
 	case store.PhaseDone:
-		pill(pillOK, icCheck, locales.QueueStatusDone())
+		uikit.Pill(pillOK, icCheck, locales.QueueStatusDone())
 	case store.PhaseFailed:
-		pill(pillBad, icCross, locales.QueueStatusFailed())
+		uikit.Pill(pillBad, icCross, locales.QueueStatusFailed())
 	case store.PhaseCancelled:
-		pill(pillWait, icCross, locales.QueueStatusCancelled())
+		uikit.Pill(pillWait, icCross, locales.QueueStatusCancelled())
 	}
 }
 
@@ -2339,9 +2438,11 @@ func (a *App) deleteDialog() {
 		if j == nil {
 			return
 		}
-		panel.Key("delete").Style(a.dialogWidth(440))
-		ui.Text(locales.QueueDeleteTitle(clip(j.Name(), 48))).Style(style.FontSize(15), style.FontWeight(650), style.MaxLines(2), style.Ellipsis("…"))
-		ui.Text(locales.QueueDeleteBody()).Style(style.FontSize(12.5), style.TextColor(adaptiveInk.Muted), style.LineHeight(1.5))
+		title := locales.QueueDeleteTitle(clip(j.Name(), 48))
+		panel.Key("delete").Role(ui.RoleAlertDialog).Label(title).Style(a.dialogWidth(440))
+		ui.Text(title).Style(style.FontSize(15), style.FontWeight(650), style.MaxLines(2), style.Ellipsis("…"))
+		bodyEl := ui.Text(locales.QueueDeleteBody()).Style(style.FontSize(12.5), style.TextColor(adaptiveInk.Muted), style.LineHeight(1.5))
+		panel.DescribedBy(bodyEl)
 		ui.Row().Style(style.Gap(8), style.Wrap(true), style.Justify(style.End), style.Padding(6, 0, 0, 0)).Children(func() {
 			button(buttonPlain, locales.ActionCancel(), nil).OnClick(func() {
 				a.deleteOpen = false
@@ -2395,7 +2496,7 @@ func (a *App) queuePhoneTabs(key string, selected *ui.Signal[int], labels []func
 		style.Radius(radiusFull), style.Background(adaptiveInk.Wash), style.Align(style.Center),
 	)
 	segs := make([]ui.Element, len(labels))
-	still := segmentSelection(track, selected, segs, labels, segmentSlide)
+	still := uikit.SegmentSelection(track, selected, segs, labels, uikit.SegmentSlide)
 	selIdx := ui.NewSelector(selected)
 	track.Children(func() {
 		for i, lFn := range labels {

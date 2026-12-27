@@ -135,21 +135,23 @@ type appSignals struct {
 
 	// Non-store domain revisions: Setup, Updater, and scoped per-feature UI
 	// form/drag revisions (each read only by its own feature subtree).
-	revSetup          *ui.Signal[uint64]
-	revUpdater        *ui.Signal[uint64]
-	revSettingsForm   *ui.Signal[uint64]
-	revOrderDrag      *ui.Signal[uint64]
-	revDRMDrag        *ui.Signal[uint64]
-	revQueueDrag      *ui.Signal[uint64]
-	revHookForm       *ui.Signal[uint64]
-	revRuleForm       *ui.Signal[uint64]
-	revTune           *ui.Signal[uint64]
-	revSearchUI       *ui.Signal[uint64]
-	revLibraryUI      *ui.Signal[uint64]
-	revThemeDraft     *ui.Signal[uint64]
-	revWallpaper      *ui.Signal[uint64]
-	revHeroShadow     *ui.Signal[uint64]
-	revWrapperConnect *ui.Signal[uint64]
+	revSetup              *ui.Signal[uint64]
+	revUpdater            *ui.Signal[uint64]
+	revSettingsForm       *ui.Signal[uint64]
+	revOrderDrag          *ui.Signal[uint64]
+	revDRMDrag            *ui.Signal[uint64]
+	revQueueDrag          *ui.Signal[uint64]
+	revHookForm           *ui.Signal[uint64]
+	revRuleForm           *ui.Signal[uint64]
+	revTune               *ui.Signal[uint64]
+	revSearchUI           *ui.Signal[uint64]
+	revLibraryUI          *ui.Signal[uint64]
+	revThemeDraft         *ui.Signal[uint64]
+	revWallpaper          *ui.Signal[uint64]
+	revWallpaperPresented *ui.Signal[uint64]
+	revHeroShadow         *ui.Signal[uint64]
+	revWrapperConnect     *ui.Signal[uint64]
+	revRoute              *ui.Signal[uint64]
 
 	// Per-key Config value signals created via ui.NewSignalFunc with
 	// slice/map-safe deep equality (never panicking on []any values).
@@ -205,14 +207,16 @@ type appSignals struct {
 	// during stalls without rebuilding the rest of the window.
 	etaTick *ui.Signal[uint64]
 
-	screen   *ui.Signal[Screen]
-	tab      *ui.Signal[int]
-	theme    *ui.Signal[string]
-	opaque   *ui.Signal[bool]
-	sidebar  *ui.Signal[bool]
-	mainSize *ui.Signal[ui.Size]
-	linkOver *ui.Signal[bool]
-	fileOver *ui.Signal[bool]
+	screen           *ui.Signal[Screen]
+	tab              *ui.Signal[int]
+	theme            *ui.Signal[string]
+	opaque           *ui.Signal[bool]
+	sidebar          *ui.Signal[bool]
+	sideWidth        *ui.Signal[float32]
+	mainSize         *ui.Signal[ui.Size]
+	suppressHoverTip *ui.Signal[bool]
+	linkOver         *ui.Signal[bool]
+	fileOver         *ui.Signal[bool]
 
 	webSafeArea           *ui.Signal[ui.Insets]
 	drawerOpen            *ui.Signal[bool]
@@ -231,9 +235,13 @@ type appSignals struct {
 	wrapperConnectOpen *ui.Signal[bool]
 
 	fieldTxt         *ui.Signal[string]
+	fieldComposing   *ui.Signal[string]
 	suggestions      *ui.Signal[*suggestionMenu]
+	suggestionsVis   *ui.Signal[bool]
 	searchSel        *ui.Signal[string]
 	searchSelIdx     *ui.Selector[string]
+	rovingHit        *ui.Signal[string]
+	rovingHitIdx     *ui.Selector[string]
 	searchKeyed      *ui.Signal[bool]
 	searchReveal     *ui.Signal[uint64]
 	artistActive     *ui.Signal[bool]
@@ -292,8 +300,10 @@ func (a *App) ensureSignals() {
 	a.sig.revLibraryUI = ui.NewSignal(uint64(1))
 	a.sig.revThemeDraft = ui.NewSignal(uint64(1))
 	a.sig.revWallpaper = ui.NewSignal(uint64(1))
+	a.sig.revWallpaperPresented = ui.NewSignal(uint64(1))
 	a.sig.revHeroShadow = ui.NewSignal(uint64(1))
 	a.sig.revWrapperConnect = ui.NewSignal(uint64(1))
+	a.sig.revRoute = ui.NewSignal(a.routeResolveSeq)
 	a.sig.configSigs = map[string]*ui.Signal[any]{}
 	a.sig.appRuntime = ui.NewSignal(a.snapshotAppRuntime())
 	a.sig.copiedURL = ui.NewSignal(a.copiedURL)
@@ -304,7 +314,7 @@ func (a *App) ensureSignals() {
 	}
 	a.sig.dropSinceNano = ui.NewSignal(dropNano)
 	a.sig.downloadAsk = ui.NewSignal(a.asking)
-	a.sig.syncGuide = ui.NewSignal(a.set.syncGuide)
+	a.sig.syncGuide = ui.NewSignal(a.set.SyncGuide)
 	a.sig.albumRepairingID = ui.NewSignal("")
 	a.sig.focusFieldReq = ui.NewSignal(uint64(0))
 	a.sig.jobRevs = map[string]*entityRev{}
@@ -326,7 +336,9 @@ func (a *App) ensureSignals() {
 	a.sig.theme = ui.NewSignal(a.effectiveTheme())
 	a.sig.opaque = ui.NewSignal(a.Opaque)
 	a.sig.sidebar = ui.NewSignal(a.SidebarShown())
+	a.sig.sideWidth = ui.NewSignal(float32(0))
 	a.sig.mainSize = ui.NewSignal(ui.Size{})
+	a.sig.suppressHoverTip = ui.NewSignal(false)
 	a.sig.linkOver = ui.NewSignal(a.linkOver)
 	a.sig.fileOver = ui.NewSignal(a.fileOver)
 	a.sig.webSafeArea = ui.NewSignal(ui.Insets{})
@@ -339,26 +351,30 @@ func (a *App) ensureSignals() {
 	a.sig.clearOpen = ui.NewSignal(a.clearOpen)
 	a.sig.artistConfirmOpen = ui.NewSignal(a.artistConfirmOpen)
 	a.sig.downloadOpen = ui.NewSignal(a.asking != nil && a.asking.open)
-	a.sig.hookOpen = ui.NewSignal(a.hookAsk != nil && a.hookAsk.open)
-	a.sig.ruleOpen = ui.NewSignal(a.ruleAsk != nil && a.ruleAsk.open)
+	a.sig.hookOpen = ui.NewSignal(a.HookAsk != nil && a.HookAsk.Open)
+	a.sig.ruleOpen = ui.NewSignal(a.RuleAsk != nil && a.RuleAsk.Open)
 	a.sig.tuneOpen = ui.NewSignal(a.tune.open)
 	a.sig.updateNotesOpen = ui.NewSignal(a.updateNotesOpen)
-	a.sig.wrapperConnectOpen = ui.NewSignal(a.wrapperConnect != nil && a.wrapperConnect.open)
+	a.sig.wrapperConnectOpen = ui.NewSignal(a.wrapperConnect != nil && a.wrapperConnect.Open)
 
 	txt := a.fieldTxt
 	if a.Store != nil && txt == "" {
 		txt = a.Store.Omni.Text
 	}
 	a.sig.fieldTxt = ui.NewSignal(txt)
+	a.sig.fieldComposing = ui.NewSignal("")
 	a.sig.suggestions = ui.NewSignal[*suggestionMenu](nil)
+	a.sig.suggestionsVis = ui.NewSignal(false)
 	a.sig.searchSel = ui.NewSignal(a.searchSel)
 	a.sig.searchSelIdx = ui.NewSelector(a.sig.searchSel)
+	a.sig.rovingHit = ui.NewSignal(a.computeRovingHitKey())
+	a.sig.rovingHitIdx = ui.NewSelector(a.sig.rovingHit)
 	a.sig.searchKeyed = ui.NewSignal(a.searchKeyed)
 	a.sig.searchReveal = ui.NewSignal(uint64(0))
 	a.sig.artistActive = ui.NewSignal(a.Store != nil && a.Store.Search.Artist.ID != "")
 	a.sig.gridFocusReq = ui.NewSignal(uint64(0))
 	a.sig.overviewGlide = ui.NewSignal(false)
-	a.set.order.ensureSignals()
+	a.set.Order.EnsureSignals()
 	a.qd.ensureSignals()
 }
 
@@ -498,14 +514,16 @@ func (a *App) syncSettingsConnGen() bool {
 		return false
 	}
 	gen := a.Store.ConnGen()
-	e := &a.set.edit
-	if e.connGen == 0 {
-		e.connGen = gen
+	e := &a.set.Edit
+	if e.ConnGen == 0 {
+		e.ConnGen = gen
 		return false
 	}
-	if e.connGen != gen {
-		e.connGen = gen
-		e.resetForConnection()
+	if e.ConnGen != gen {
+		e.ConnGen = gen
+		e.ResetForConnection()
+		a.savedHomeView = nil
+		a.pendingScrolls = nil
 		return true
 	}
 	return false
@@ -516,18 +534,18 @@ func (a *App) syncSheetConnGen() (hookChanged, ruleChanged bool) {
 		return false, false
 	}
 	gen := a.Store.ConnGen()
-	if d := a.hookAsk; d != nil && d.busy && d.saveConnGen != 0 && d.saveConnGen != gen {
-		d.busy = false
-		d.saveSeq++
-		d.saveConnGen = 0
-		d.err = locales.StoreNotConnected()
+	if d := a.HookAsk; d != nil && d.Busy && d.SaveConnGen != 0 && d.SaveConnGen != gen {
+		d.Busy = false
+		d.SaveSeq++
+		d.SaveConnGen = 0
+		d.Err = locales.StoreNotConnected()
 		hookChanged = true
 	}
-	if d := a.ruleAsk; d != nil && d.busy && d.saveConnGen != 0 && d.saveConnGen != gen {
-		d.busy = false
-		d.saveSeq++
-		d.saveConnGen = 0
-		d.err = locales.StoreNotConnected()
+	if d := a.RuleAsk; d != nil && d.Busy && d.SaveConnGen != 0 && d.SaveConnGen != gen {
+		d.Busy = false
+		d.SaveSeq++
+		d.SaveConnGen = 0
+		d.Err = locales.StoreNotConnected()
 		ruleChanged = true
 	}
 	return hookChanged, ruleChanged
@@ -601,6 +619,7 @@ func (a *App) SyncStore() {
 			a.clearDropState()
 		}
 	}
+	a.settleRouteJobEpoch()
 	if a.micStop != nil && (delta.Reset || delta.Domains&store.DirtyRecognize != 0) &&
 		(!a.Store.Recognize.Listening || a.Store.RecognizeSeq() != a.micSeq) {
 		fn := a.micStop
@@ -623,7 +642,9 @@ func (a *App) SyncStore() {
 // SyncSetup wakes views observing setup.Flow state.
 func (a *App) SyncSetup() {
 	a.ensureSignals()
+	a.settleRouteJobEpoch()
 	a.sig.setupBlocks.Set(a.SetupBlocksNavigation())
+	a.sig.revRoute.Set(a.routeResolveSeq)
 	bumpSignal(a.sig.revSetup)
 }
 
@@ -678,7 +699,9 @@ func (a *App) syncAppFields() {
 	a.sig.opaque.Set(a.Opaque)
 	a.sig.edgeFades.Set(a.EdgeFades)
 	a.sig.sidebar.Set(a.SidebarShown())
+	a.settleRouteJobEpoch()
 	a.sig.setupBlocks.Set(a.SetupBlocksNavigation())
+	a.sig.revRoute.Set(a.routeResolveSeq)
 	a.sig.librarySyncBusy.Set(a.computeLibrarySyncBusy())
 	a.sig.syncMasterUnloaded.Set(a.computeSyncMasterUnloaded())
 	a.sig.linkOver.Set(a.linkOver)
@@ -688,14 +711,14 @@ func (a *App) syncAppFields() {
 	a.sig.clearOpen.Set(a.clearOpen)
 	a.sig.artistConfirmOpen.Set(a.artistConfirmOpen)
 	a.sig.downloadOpen.Set(a.asking != nil && a.asking.open)
-	a.sig.hookOpen.Set(a.hookAsk != nil && a.hookAsk.open)
-	a.sig.ruleOpen.Set(a.ruleAsk != nil && a.ruleAsk.open)
+	a.sig.hookOpen.Set(a.HookAsk != nil && a.HookAsk.Open)
+	a.sig.ruleOpen.Set(a.RuleAsk != nil && a.RuleAsk.Open)
 	a.sig.tuneOpen.Set(a.tune.open)
 	if a.updateNotesOpen && (a.Updater == nil || a.Updater.Available == nil) {
 		a.updateNotesOpen = false
 	}
 	a.sig.updateNotesOpen.Set(a.updateNotesOpen)
-	a.sig.wrapperConnectOpen.Set(a.wrapperConnect != nil && a.wrapperConnect.open)
+	a.sig.wrapperConnectOpen.Set(a.wrapperConnect != nil && a.wrapperConnect.Open)
 	a.sig.appRuntime.Set(a.snapshotAppRuntime())
 	a.sig.copiedURL.Set(a.copiedURL)
 	a.sig.dropping.Set(a.dropping)
@@ -705,7 +728,7 @@ func (a *App) syncAppFields() {
 	}
 	a.sig.dropSinceNano.Set(dropNano)
 	a.sig.downloadAsk.Set(a.asking)
-	a.sig.syncGuide.Set(a.set.syncGuide)
+	a.sig.syncGuide.Set(a.set.SyncGuide)
 	if a.focusField {
 		bumpSignal(a.sig.focusFieldReq)
 	}
@@ -716,10 +739,6 @@ func (a *App) syncAppFields() {
 		a.sig.fieldTxt.Set(a.fieldTxt)
 	}
 	a.syncSearchSel()
-}
-
-func bumpSignal(sig *ui.Signal[uint64]) {
-	sig.Set(sig.Peek() + 1)
 }
 
 func (a *App) flushStoreDelta(delta store.DirtyDelta) {
@@ -748,10 +767,12 @@ func (a *App) flushStoreDelta(delta store.DirtyDelta) {
 		}
 		if mask&store.DirtySearch != 0 {
 			bumpSignal(a.sig.revSearch)
+			a.sig.rovingHit.Set(a.computeRovingHitKey())
 		}
 		if mask&store.DirtyArtist != 0 {
 			bumpSignal(a.sig.revArtist)
 			a.sig.artistActive.Set(a.Store != nil && a.Store.Search.Artist.ID != "")
+			a.sig.rovingHit.Set(a.computeRovingHitKey())
 		}
 		if mask&store.DirtyAlbum != 0 {
 			bumpSignal(a.sig.revAlbum)
@@ -880,10 +901,11 @@ func (a *App) flushStoreDelta(delta store.DirtyDelta) {
 }
 
 // syncSearchSel mirrors search selection and artist-layer state into targeted
-// signals + O(1) Selector without waking unrelated domain subscribers.
+// signals + O(1) Selectors without waking unrelated domain subscribers.
 func (a *App) syncSearchSel() {
 	a.ensureSignals()
 	a.sig.searchSel.Set(a.searchSel)
+	a.sig.rovingHit.Set(a.computeRovingHitKey())
 	a.sig.searchKeyed.Set(a.searchKeyed)
 	a.sig.artistActive.Set(a.Store != nil && a.Store.Search.Artist.ID != "")
 	if a.searchReveal {

@@ -3,6 +3,7 @@ package ui
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -358,7 +359,7 @@ func TestVideoDetailDossierFillsViewportAndActivityStacksVertically(t *testing.T
 	p := NewPlayback()
 	p.Available.Set(true)
 	a.Player = p
-	a.Player.current.Set(listening.Track{
+	a.Player.CurrentSignal.Set(listening.Track{
 		ID:      ref.ID,
 		Title:   "I Knew It, I Knew You",
 		Artist:  "Taylor Swift",
@@ -382,10 +383,10 @@ func TestVideoDetailDossierFillsViewportAndActivityStacksVertically(t *testing.T
 	}
 
 	// Sidebar mini-video renders the green poster artwork instead of a gray box.
-	if !a.Player.videoOrigin.Valid() {
+	if !a.Player.VideoOrigin.Valid() {
 		t.Fatal("player-mini-video origin not mounted")
 	}
-	mb := a.Player.videoOrigin.Bounds()
+	mb := a.Player.VideoOrigin.Bounds()
 	if mb.W <= 0 || mb.H <= 0 {
 		t.Fatalf("empty mini-video frame: %v", mb)
 	}
@@ -492,5 +493,55 @@ func TestSplitDisplayPathCrossPlatform(t *testing.T) {
 		if dir != tc.wantDir || base != tc.wantBase {
 			t.Errorf("splitDisplayPath(%q) = (%q, %q), want (%q, %q)", tc.in, dir, base, tc.wantDir, tc.wantBase)
 		}
+	}
+}
+
+func TestVideoFiguresStayPutWhenFileSizeArrives(t *testing.T) {
+	t.Parallel()
+	for _, layout := range figureLayouts {
+		t.Run(fmt.Sprintf("%s/%gx", layout.locale, layout.scale), func(t *testing.T) {
+			t.Parallel()
+			ui.TakeTurn(t)
+			a, _ := newTestApp(remoteSettings())
+			a.PageMotion = true
+			ref := domain.ResourceRef{Kind: domain.ResourceMusicVideo, ID: "mv"}
+			openFixture(a, &store.Job{
+				Job: domain.Job{ID: "run", Type: "music-video", ResourceKind: ref.Kind, ResourceID: ref.ID,
+					Title: "Video", Status: domain.JobCompleted, TotalItems: 1},
+				Items: []domain.JobItem{{ID: "item", Kind: "music-video", Status: domain.ItemCompleted,
+					Codec: "h264", OutputPath: "/videos/sample.mp4"}},
+			})
+			seed := func(size int64) {
+				a.Store.SeedQueue([]store.Record{{Ref: ref, VideoFile: &domain.VideoFileSpec{
+					LastJobID: "run", QualityLabel: "1080p", Codec: "h264", FileSize: size,
+				}}})
+				a.Sync()
+			}
+			seed(0)
+			tt := ui.NewTester(a.View, 1280, 800)
+			defer tt.Close()
+			tt.SetScale(layout.scale)
+			tt.SetLocale(layout.locale)
+			defer tt.SetLocale("")
+			tt.Advance(time.Second)
+			before := videoBounds(t, tt, "1080p")
+			codec := videoBounds(t, tt, "H.264")
+			if _, ok := tt.Find("MB"); ok {
+				t.Fatal("file size already visible before metadata arrived")
+			}
+			seed(163900000)
+			for range 20 {
+				tt.Frame()
+				if after := videoBounds(t, tt, "1080p"); after != before {
+					t.Fatalf("file size moved quality from %+v to %+v", before, after)
+				}
+				if after := videoBounds(t, tt, "H.264"); after != codec {
+					t.Fatalf("file size moved codec from %+v to %+v", codec, after)
+				}
+			}
+			if _, ok := tt.Find("MB"); !ok {
+				t.Fatal("file size did not appear", tt.Texts())
+			}
+		})
 	}
 }

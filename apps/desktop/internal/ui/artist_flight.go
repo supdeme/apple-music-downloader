@@ -8,6 +8,8 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"amdl/apps/desktop/internal/store"
+	"amdl/apps/desktop/internal/ui/textmorph"
+	"amdl/apps/desktop/internal/ui/uikit"
 	"amdl/apps/desktop/internal/widgets"
 	"amdl/apps/desktop/locales"
 	"amdl/internal/client"
@@ -127,9 +129,9 @@ func (f *artistFlight) resultsOpacity() float32 {
 		return 1 - f.q
 	}
 	if f.out {
-		return 1 - smoothstep(outLand, 0.55, f.q)
+		return 1 - textmorph.Smoothstep(outLand, 0.55, f.q)
 	}
-	return 1 - smoothstep(0, 0.45, f.q)
+	return 1 - textmorph.Smoothstep(0, 0.45, f.q)
 }
 
 func (f *artistFlight) artistOpacity() float32 {
@@ -140,9 +142,9 @@ func (f *artistFlight) artistOpacity() float32 {
 		return f.q
 	}
 	if f.out {
-		return smoothstep(0.5, 0.95, f.q)
+		return textmorph.Smoothstep(0.5, 0.95, f.q)
 	}
-	return smoothstep(0.47, 0.88, f.q)
+	return textmorph.Smoothstep(0.47, 0.88, f.q)
 }
 
 func (f *artistFlight) artistRise() float32 {
@@ -150,9 +152,9 @@ func (f *artistFlight) artistRise() float32 {
 		return 0
 	}
 	if f.out {
-		return flightRise * (1 - smoothstep(0.5, 1, f.q))
+		return flightRise * (1 - textmorph.Smoothstep(0.5, 1, f.q))
 	}
-	return flightRise * (1 - smoothstep(0.47, 1, f.q))
+	return flightRise * (1 - textmorph.Smoothstep(0.47, 1, f.q))
 }
 
 func (f *artistFlight) stageBounds(stage ui.Element) {
@@ -174,13 +176,20 @@ func (f *artistFlight) onStage(box ui.Rect) bool {
 }
 
 func (a *App) openArtist(h client.SearchHit, pick ui.Rect, srcPx int) {
+	a.cancelPendingRouteJob()
+	a.leaveRoute(false)
 	s := a.Store
+	a.navEpoch = s.DBEpoch()
 	q := &s.Search
 	a.searchSel, a.searchReveal, a.searchKeyed = "", false, false
 	a.backKeyed, a.focusArtistBack = false, false
+	a.clearPendingScroll("home-artist")
 	if st := a.scrolls["home-artist"]; st != nil {
 		st.ScrollTo(0, 0)
 	}
+	a.clearNavStack()
+	a.savedHomeView = nil
+	a.pushNavEntry(navEntry{kind: navEntryScreen, screen: ScreenHome})
 	f := &a.artistFly
 	if !a.PageMotion {
 		f.reset()
@@ -209,44 +218,40 @@ func (a *App) openArtist(h client.SearchHit, pick ui.Rect, srcPx int) {
 	} else {
 		f.ready = f.dstOK || f.dstOKW
 	}
-	a.artistReturn = ScreenHome
-	a.artistReturnTrail = nil
-	a.artistReturnDetailID = ""
 	s.OpenArtistHit(h)
 	a.Sync()
 }
 
 func (a *App) closeArtist(keyed bool) {
+	a.cancelPendingRouteJob()
+	a.leaveRoute(false)
 	s := a.Store
 	ar := s.Search.Artist
 	a.backKeyed, a.focusArtistBack = false, false
-	if ret := a.artistReturn; ret != ScreenHome {
-		trail := a.artistReturnTrail
-		detailID := a.artistReturnDetailID
-		a.artistReturn = ScreenHome
-		a.artistReturnTrail = nil
-		a.artistReturnDetailID = ""
-		a.searchSel, a.searchReveal, a.searchKeyed = "", false, false
-		a.artistFly.reset()
-		s.OpenArtist("")
-		if ret == ScreenAlbum && s.Search.Album.ID != "" {
-			a.trail = trail
-			if detailID != "" && s.Job(detailID) != nil {
-				s.OpenDetail(detailID)
-			}
-			a.setScreen(ScreenAlbum)
-			a.Sync()
+	if entry, ok := a.popNavEntry(); ok {
+		switch entry.kind {
+		case navEntryAlbum:
+			a.searchSel, a.searchReveal, a.searchKeyed = "", false, false
+			a.artistFly.reset()
+			s.OpenArtist("")
+			a.restoreAlbumEntry(entry)
 			return
+		case navEntryArtist:
+			a.restoreArtistEntry(entry)
+			return
+		case navEntryScreen:
+			if entry.screen != ScreenHome {
+				a.searchSel, a.searchReveal, a.searchKeyed = "", false, false
+				a.artistFly.reset()
+				s.OpenArtist("")
+				a.goScreen(entry.screen, false)
+				return
+			}
 		}
-		a.goScreen(ret, false)
-		return
 	}
 	if s.Search.Term != "" {
 		a.searchSel = store.HitKey(ar.Artist)
 		a.searchReveal, a.searchKeyed = true, keyed
-		if keyed {
-			a.requestGridFocus()
-		}
 	} else {
 		a.searchSel, a.searchReveal, a.searchKeyed = "", false, false
 	}
@@ -254,6 +259,9 @@ func (a *App) closeArtist(keyed bool) {
 	if !a.PageMotion || ar.ID == "" || s.Search.Term == "" {
 		f.reset()
 		s.OpenArtist("")
+		if keyed && s.Search.Term != "" {
+			a.requestGridFocus()
+		}
 		a.Sync()
 		return
 	}
@@ -272,6 +280,9 @@ func (a *App) closeArtist(keyed bool) {
 		f.ready = f.srcOK || f.srcOKW
 	}
 	s.OpenArtist("")
+	if keyed {
+		a.requestGridFocus()
+	}
 	a.Sync()
 }
 
@@ -789,18 +800,18 @@ func (a *App) artistFlyOverlay(_ ui.Element) {
 						HoldArt:     a.holdArt,
 						ArtKey:      artKey,
 						Image:       a.artistAvatarFallback(h),
-						Placeholder: hitPalette(h).Bg,
+						Placeholder: uikit.HitPalette(h).Bg,
 						Size:        f.dst.W,
 						Radius:      radiusFull,
 						Color:       1,
 						Place: func(ui.Element) widgets.Placement {
 							_ = a.sig.fly.Get()
-							t := unit(f.q)
+							t := textmorph.Unit(f.q)
 							cur := ui.Rect{
-								X: lerp(f.src.X, f.dst.X, t),
-								Y: lerp(f.src.Y, f.dst.Y, t),
-								W: lerp(f.src.W, f.dst.W, t),
-								H: lerp(f.src.H, f.dst.H, t),
+								X: textmorph.Lerp(f.src.X, f.dst.X, t),
+								Y: textmorph.Lerp(f.src.Y, f.dst.Y, t),
+								W: textmorph.Lerp(f.src.W, f.dst.W, t),
+								H: textmorph.Lerp(f.src.H, f.dst.H, t),
 							}
 							sc := float32(1)
 							if f.dst.W > 0 {

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -18,6 +19,7 @@ import (
 	"amdl/internal/config"
 	"amdl/internal/db"
 	"amdl/internal/domain"
+	"amdl/internal/format"
 	"amdl/internal/jobs"
 	"amdl/internal/logging"
 	"amdl/internal/media"
@@ -56,24 +58,25 @@ type musicVideoResource struct {
 // fileSlot is the FileSlot schema: one quality of one track copy. Path is
 // absolute.
 type fileSlot struct {
-	Slot          string                `json:"slot"`
-	AudioState    domain.AudioState     `json:"audio_state"`
-	LyricsState   domain.LyricsStatus   `json:"lyrics_state,omitempty"`
-	Codec         string                `json:"codec,omitempty"`
-	QualityLabel  string                `json:"quality_label,omitempty"`
-	BitDepth      int                   `json:"bit_depth,omitempty"`
-	SampleRate    int                   `json:"sample_rate,omitempty"`
-	Bitrate       int                   `json:"bitrate,omitempty"`
-	FileSize      int64                 `json:"file_size,omitempty"`
-	ALACDamage    *domain.ALACDamage    `json:"alac_damage,omitempty"`
-	CodecFallback *domain.CodecFallback `json:"codec_fallback,omitempty"`
-	Path          string                `json:"path,omitempty"`
-	Failures      int                   `json:"failures"`
-	NextAttemptAt *time.Time            `json:"next_attempt_at,omitempty"`
-	LastError     string                `json:"last_error,omitempty"`
-	LastJobID     string                `json:"last_job_id,omitempty"`
-	CompletedAt   *time.Time            `json:"completed_at,omitempty"`
-	CheckedAt     *time.Time            `json:"checked_at,omitempty"`
+	Slot            string                `json:"slot"`
+	AudioState      domain.AudioState     `json:"audio_state"`
+	LyricsState     domain.LyricsStatus   `json:"lyrics_state,omitempty"`
+	QualityPriority []string              `json:"quality_priority,omitempty"`
+	Codec           string                `json:"codec,omitempty"`
+	QualityLabel    string                `json:"quality_label,omitempty"`
+	BitDepth        int                   `json:"bit_depth,omitempty"`
+	SampleRate      int                   `json:"sample_rate,omitempty"`
+	Bitrate         int                   `json:"bitrate,omitempty"`
+	FileSize        int64                 `json:"file_size,omitempty"`
+	ALACDamage      *domain.ALACDamage    `json:"alac_damage,omitempty"`
+	CodecFallback   *domain.CodecFallback `json:"codec_fallback,omitempty"`
+	Path            string                `json:"path,omitempty"`
+	Failures        int                   `json:"failures"`
+	NextAttemptAt   *time.Time            `json:"next_attempt_at,omitempty"`
+	LastError       string                `json:"last_error,omitempty"`
+	LastJobID       string                `json:"last_job_id,omitempty"`
+	CompletedAt     *time.Time            `json:"completed_at,omitempty"`
+	CheckedAt       *time.Time            `json:"checked_at,omitempty"`
 }
 
 // recordTrack is the RecordTrack schema: a track of an album record or a
@@ -136,6 +139,8 @@ func writeRecordError(w http.ResponseWriter, kind domain.ResourceKind, id string
 			msg = err.Error()
 		}
 		writeError(w, http.StatusConflict, CodeQualityPresent, msg)
+	case errors.Is(err, db.ErrOverwriteChanged):
+		writeError(w, http.StatusConflict, CodeOverwriteChanged, err.Error())
 	case errors.Is(err, jobs.ErrQueueFull):
 		writeError(w, http.StatusServiceUnavailable, CodeQueueFull, err.Error())
 	default:
@@ -266,7 +271,7 @@ func (s *Server) recordBody(r *http.Request, kind domain.ResourceKind, id string
 	dir := s.store.DownloadsDir()
 	for _, f := range files {
 		slots[f.SongID] = append(slots[f.SongID], fileSlot{
-			Slot: f.Slot, AudioState: f.AudioState, LyricsState: f.LyricsState, Codec: f.Codec, QualityLabel: f.QualityLabel,
+			Slot: f.Slot, AudioState: f.AudioState, LyricsState: f.LyricsState, QualityPriority: f.QualityPriority, Codec: f.Codec, QualityLabel: f.QualityLabel,
 			BitDepth: f.BitDepth, SampleRate: f.SampleRate, Bitrate: f.Bitrate, FileSize: f.FileSize, ALACDamage: f.ALACDamage, CodecFallback: f.CodecFallback,
 			Path: domain.ResolveStoredPath(dir, f.Path), Failures: f.Failures, NextAttemptAt: f.NextAttemptAt,
 			LastError: f.LastError, LastJobID: f.LastRunID, CompletedAt: f.CompletedAt, CheckedAt: f.CheckedAt,
@@ -543,11 +548,33 @@ func (s *Server) downloadRecord(w http.ResponseWriter, r *http.Request) {
 
 // resetRequest is the RecordResetRequest schema.
 type resetRequest struct {
-	What   string              `json:"what"`
-	Slot   string              `json:"slot,omitempty"`
-	Songs  []string            `json:"songs,omitempty"`
-	Codecs []string            `json:"codecs,omitempty"`
-	States []domain.AudioState `json:"states,omitempty"`
+	What         string              `json:"what"`
+	Slot         string              `json:"slot,omitempty"`
+	Songs        []string            `json:"songs,omitempty"`
+	Codecs       []string            `json:"codecs,omitempty"`
+	States       []domain.AudioState `json:"states,omitempty"`
+	ReplaceSlots replacementScope    `json:"replace_slots,omitempty"`
+}
+
+// Only omission permits a legacy reset. A pointer field alone would also
+// decode an explicit null as nil, bypassing the overwrite check.
+type replacementScope struct {
+	keys *[]string
+}
+
+func (s *replacementScope) UnmarshalJSON(data []byte) error {
+	if err := json.Unmarshal(data, &s.keys); err != nil {
+		// The nested decoder only knows the path inside the array.
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			typeErr.Field = strings.TrimSuffix("replace_slots."+typeErr.Field, ".")
+		}
+		return err
+	}
+	if s.keys == nil {
+		return errors.New("replace_slots must be an array, got null")
+	}
+	return nil
 }
 
 // validate checks a reset's fields, answering 400 invalid_scope.
@@ -562,6 +589,19 @@ func (q resetRequest) validate(w http.ResponseWriter) (jobs.ResetWhat, bool) {
 	if what != jobs.ResetAudio && (q.Slot != "" || len(q.Codecs) > 0 || len(q.States) > 0) {
 		writeError(w, http.StatusBadRequest, CodeInvalidScope, "slot, codecs and states go with what: audio")
 		return "", false
+	}
+	if q.ReplaceSlots.keys != nil {
+		if what != jobs.ResetAudio && what != jobs.ResetAll {
+			writeError(w, http.StatusBadRequest, CodeInvalidScope, "replace_slots goes with what: audio or all")
+			return "", false
+		}
+		for _, entry := range *q.ReplaceSlots.keys {
+			_, slot, ok := format.ParseSlotKey(entry)
+			if !ok || (slot != domain.SlotMain && !slices.Contains(config.Codecs, slot)) {
+				writeError(w, http.StatusBadRequest, CodeInvalidScope, fmt.Sprintf("replace_slots entry %q must be <song_id>:<main|codec>", entry))
+				return "", false
+			}
+		}
 	}
 	if q.Slot != "" && q.Slot != domain.SlotMain && !slices.Contains(config.Codecs, q.Slot) {
 		writeError(w, http.StatusBadRequest, CodeInvalidScope, "slot must be main or a codec")
@@ -602,7 +642,10 @@ func (s *Server) resetRecord(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	res, err := s.manager.Reset(r.Context(), jobs.ResetRequest{Kind: kind, ID: id, What: what, SongIDs: req.Songs, Slot: req.Slot, Codecs: req.Codecs, States: req.States})
+	res, err := s.manager.Reset(r.Context(), jobs.ResetRequest{
+		Kind: kind, ID: id, What: what, SongIDs: req.Songs, Slot: req.Slot, Codecs: req.Codecs, States: req.States,
+		ReplaceSlots: req.ReplaceSlots.keys,
+	})
 	if err != nil {
 		writeRecordError(w, kind, id, err)
 		return
@@ -638,6 +681,10 @@ func (s *Server) resetLibrary(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Songs != nil {
 		writeError(w, http.StatusBadRequest, CodeInvalidScope, "songs name tracks of one record: use POST /library/{kind}/{id}/reset")
+		return
+	}
+	if req.ReplaceSlots.keys != nil {
+		writeError(w, http.StatusBadRequest, CodeInvalidScope, "replace_slots names slots of one record: use POST /library/{kind}/{id}/reset")
 		return
 	}
 	q := url.Values{}

@@ -36,8 +36,8 @@ func TestLogoutDialogKeepsInputWhileTyping(t *testing.T) {
 	if _, ok := tt.Find("Apple ID"); !ok {
 		t.Fatalf("Apple ID input disappeared while typing: %q", tt.Texts())
 	}
-	if a.set.login.logout != "someone@icloud.com" {
-		t.Fatalf("logout draft = %q, want someone@icloud.com", a.set.login.logout)
+	if a.set.Login.Logout != "someone@icloud.com" {
+		t.Fatalf("logout draft = %q, want someone@icloud.com", a.set.Login.Logout)
 	}
 	if tt.HasText("Log out s?") {
 		t.Fatalf("dialog title mutated to single typed char: %q", tt.Texts())
@@ -64,15 +64,15 @@ func TestGoSettingsStatusScrollsBackToTop(t *testing.T) {
 	for range 6 {
 		tt.Frame()
 	}
-	if st.Y() != 0 || a.set.page != "" {
-		t.Fatalf("GoSettings(\"\") left scroll at Y=%v page=%q, want Y=0 page=\"\"", st.Y(), a.set.page)
+	if st.Y() != 0 || a.set.Page != "" {
+		t.Fatalf("GoSettings(\"\") left scroll at Y=%v page=%q, want Y=0 page=\"\"", st.Y(), a.set.Page)
 	}
 	// Legacy "status" alias and clicking the sidebar server card must also
 	// normalize to "" so the Status nav item highlights properly.
 	a.GoSettings("status")
 	tt.Frame()
-	if a.set.page != "" || a.set.pin != "" {
-		t.Fatalf("GoSettings(\"status\") left page=%q pin=%q, want \"\"", a.set.page, a.set.pin)
+	if a.set.Page != "" || a.set.Pin != "" {
+		t.Fatalf("GoSettings(\"status\") left page=%q pin=%q, want \"\"", a.set.Page, a.set.Pin)
 	}
 }
 
@@ -109,13 +109,13 @@ func TestAppleSongsShowDownloadedStateAndEmptyLinkNote(t *testing.T) {
 	}
 	tt := ui.NewTester(a.View, 1280, 800)
 	tt.Frame()
-	for _, want := range []string{"In Library", "In the queue", "No catalog link", "Add Fresh Song"} {
+	for _, want := range []string{"In Library", "In the queue", "No catalog link", "Download Fresh Song"} {
 		if !tt.HasText(want) {
 			t.Errorf("missing %q in %q", want, tt.Texts())
 		}
 	}
-	if _, ok := tt.Find("Add Saved Song"); ok {
-		t.Errorf("already-downloaded song still offered Add")
+	if _, ok := tt.Find("Download Saved Song"); ok {
+		t.Errorf("already-downloaded song still offered Download")
 	}
 }
 
@@ -179,7 +179,7 @@ func TestFollowUpRunUsesFullAlbumTrackCount(t *testing.T) {
 	if !hasTextSequence(tt, "TRACKS", "4") {
 		t.Errorf("expected full album track count 4 on completed follow-up detail page: %q", tt.Texts())
 	}
-	if _, ok := tt.Find("Remove from amdl"); !ok {
+	if _, ok := tt.Find("Remove from AMDL"); !ok {
 		t.Errorf("expected Remove button on completed album record page: %q", tt.Texts())
 	}
 }
