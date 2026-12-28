@@ -1,3 +1,4 @@
+import { DYNAMIC_BADGE_NAMES } from "./badges.mjs";
 import { renderStaticPage, serializeBuilds } from "./page.mjs";
 import { locales } from "./public/strings.js";
 import { classifyBuildFileKind, recordHttpTelemetry } from "./telemetry.mjs";
@@ -11,8 +12,14 @@ const types = {
 };
 
 const UPSTREAM_INDEX_TTL = 60;
+const DESKTOP_MANIFEST_CACHE_TTL = 60;
 const BUILD_ID_RE = /^[a-f0-9]{16,64}$/;
 const VALID_CHANNELS = new Set(["stable", "rc", "main"]);
+const DESKTOP_MANIFEST_RE = /^\/updates\/desktop\/main\/update-(darwin-arm64|linux-amd64)\.json$/;
+const DESKTOP_ARCHIVE_RE = /^\/updates\/desktop\/builds\/([a-f0-9]{40})\/(amdl-desktop-(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-(?:rc\.(?:0|[1-9]\d*)\.)?main\.(?:0|[1-9]\d*)\.g([a-f0-9]{8})-(darwin-arm64|linux-amd64)\.tar\.gz)$/;
+const DESKTOP_INDEX_KEY = "desktop/main/index.json";
+const BADGE_CACHE_TTL = 300;
+const VALID_BADGES = new Set(DYNAMIC_BADGE_NAMES);
 
 function pickLocaleTag(raw) {
   if (!raw || typeof raw !== "string") return "en";
@@ -158,10 +165,91 @@ async function readLiveIndex(bucket, { upstreamOrigin = "", fetchFn = fetch, cac
   return { live, rawEtag: `up-${fnv1aHex(cachedText)}` };
 }
 
+async function putEdgeCache(cache, ctx, key, response) {
+  if (!cache) return;
+  const op = cache.put(key, response);
+  if (ctx?.waitUntil) ctx.waitUntil(op);
+  else await op;
+}
+
+async function serveDesktopUpdate(request, url, bucket, cache, ctx, { desktopManifestCacheTTL, telemetryEnv, startedAt }) {
+  if (request.method !== "GET" && request.method !== "HEAD") return unavailable(405);
+  const head = request.method === "HEAD";
+  const manifest = DESKTOP_MANIFEST_RE.exec(url.pathname);
+  const archive = DESKTOP_ARCHIVE_RE.exec(url.pathname);
+  if (!manifest && (!archive || archive[3] !== archive[1].slice(0, 8))) return unavailable();
+
+  const target = manifest ? manifest[1] : archive[4];
+  const key = url.pathname.slice("/updates/".length);
+  const cacheKey = `${url.origin}/_${key}`;
+  let response = await cache?.match(cacheKey);
+  const cacheStatus = response ? "HIT" : "MISS";
+  function record(status, bytes = 0) {
+    recordHttpTelemetry(telemetryEnv, request, {
+      eventType: manifest ? "desktop_manifest" : "desktop_archive",
+      detail: target, cacheStatus, buildId: archive?.[1],
+      status, durationMs: Date.now() - startedAt, bytes: head ? 0 : bytes,
+    });
+  }
+  function fail(status) {
+    record(status);
+    return unavailable(status);
+  }
+
+  if (!response) {
+    if (!bucket) return fail(503);
+    const headers = new Headers({ "X-Content-Type-Options": "nosniff" });
+    let body;
+    if (manifest) {
+      // Both targets live in a single object, so clients never observe a half-uploaded pair.
+      const obj = await bucket.get(DESKTOP_INDEX_KEY);
+      if (!obj) return fail(404);
+      let index;
+      try {
+        index = obj.json ? await obj.json() : await new Response(obj.body).json();
+      } catch {
+        return fail(502);
+      }
+      const entry = index?.schema === 1 && index.current?.manifests?.[target];
+      if (typeof entry?.version !== "string" || typeof entry?.url !== "string") return fail(404);
+      body = JSON.stringify(entry);
+      const etag = obj.httpEtag?.replace(/^W\//, "").replace(/^"|"$/g, "") || fnv1aHex(body);
+      headers.set("ETag", `"${etag}-${target}"`);
+      headers.set("Content-Type", "application/json; charset=utf-8");
+      headers.set("Content-Length", String(new TextEncoder().encode(body).byteLength));
+      headers.set("Cache-Control", `public, max-age=${desktopManifestCacheTTL}`);
+    } else {
+      const asset = head && bucket.head ? await bucket.head(key) : await bucket.get(key);
+      if (!asset) return fail(404);
+      if (head) await asset.body?.cancel?.();
+      body = head ? null : asset.body;
+      if (asset.httpEtag) headers.set("ETag", asset.httpEtag);
+      if (Number.isSafeInteger(asset.size) && asset.size >= 0) headers.set("Content-Length", String(asset.size));
+      headers.set("Content-Type", "application/gzip");
+      headers.set("Cache-Control", "public, max-age=31536000, immutable, no-transform");
+    }
+    // Edge caches can drop Content-Length. Keep the original length for HEAD.
+    if (headers.has("Content-Length")) headers.set("X-Demo-Bytes", headers.get("Content-Length"));
+    response = new Response(body, { headers });
+    if (cache && (manifest || !head)) await putEdgeCache(cache, ctx, cacheKey, response.clone());
+  }
+
+  const headers = new Headers(response.headers);
+  if (headers.has("X-Demo-Bytes")) headers.set("Content-Length", headers.get("X-Demo-Bytes"));
+  headers.delete("X-Demo-Bytes");
+  headers.set("X-Demo-Cache", cacheStatus);
+  if (manifest) headers.set("Cache-Control", "public, max-age=0, must-revalidate");
+  record(200, Number(headers.get("Content-Length")) || 0);
+  return new Response(head ? null : response.body, { headers });
+}
+
 export async function serveBuild(request, bucket, cache, ctx, options = {}) {
   const pageCacheTTL = Number.isInteger(options.pageCacheTTL) && options.pageCacheTTL > 0
     ? options.pageCacheTTL
     : 60;
+  const desktopManifestCacheTTL = Number.isInteger(options.desktopManifestCacheTTL) && options.desktopManifestCacheTTL > 0
+    ? options.desktopManifestCacheTTL
+    : DESKTOP_MANIFEST_CACHE_TTL;
   const instance = options.instance;
   const templateRev = typeof options.templateRev === "string" ? options.templateRev.trim() : "";
   const upstreamOrigin = typeof options.upstreamOrigin === "string"
@@ -175,6 +263,73 @@ export async function serveBuild(request, bucket, cache, ctx, options = {}) {
   if (url.pathname.startsWith("/dl/")) {
     if (url.origin !== "https://amdl.dev" || instance?.mode !== "demo") return unavailable();
     return desktopDownload(url.pathname.slice(4), fetchFn);
+  }
+
+  if (url.pathname.startsWith("/updates/desktop/")) {
+    if (url.origin !== "https://amdl.dev" || instance?.mode !== "demo") return unavailable();
+    return serveDesktopUpdate(request, url, bucket, cache, ctx, { desktopManifestCacheTTL, telemetryEnv, startedAt });
+  }
+
+  if (url.pathname.startsWith("/badge/")) {
+    if (url.origin !== "https://amdl.dev" || instance?.mode !== "demo") return unavailable();
+    const match = /^\/badge\/([a-z0-9-]+)\.svg$/.exec(url.pathname);
+    if (!match || !VALID_BADGES.has(match[1])) return unavailable();
+    const name = match[1];
+    const key = `${url.origin}/_badges/${name}.svg`;
+    let cached = cache ? await cache.match(key) : null;
+    const cacheStatus = cached ? "HIT" : "MISS";
+    let byteLen = 0;
+    if (!cached) {
+      if (!bucket) {
+        recordHttpTelemetry(telemetryEnv, request, {
+          eventType: "badge",
+          detail: name,
+          cacheStatus,
+          status: 503,
+          durationMs: Date.now() - startedAt,
+        });
+        return unavailable(503);
+      }
+      const asset = await bucket.get(`v1/badges/${name}.svg`);
+      if (!asset) {
+        recordHttpTelemetry(telemetryEnv, request, {
+          eventType: "badge",
+          detail: name,
+          cacheStatus,
+          status: 404,
+          durationMs: Date.now() - startedAt,
+        });
+        return unavailable();
+      }
+      byteLen = Number(asset.size) || 0;
+      const storeHeaders = new Headers({
+        "Content-Type": "image/svg+xml; charset=utf-8",
+        "Cache-Control": `public, max-age=${BADGE_CACHE_TTL}, s-maxage=${BADGE_CACHE_TTL}`,
+        "X-Content-Type-Options": "nosniff",
+      });
+      if (asset.httpEtag) storeHeaders.set("ETag", asset.httpEtag);
+      if (byteLen > 0) storeHeaders.set("X-Demo-Bytes", String(byteLen));
+      cached = new Response(asset.body, { headers: storeHeaders });
+      if (cache) {
+        if (ctx?.waitUntil) ctx.waitUntil(cache.put(key, cached.clone()));
+        else await cache.put(key, cached.clone());
+      }
+    } else {
+      byteLen = Number(cached.headers.get("X-Demo-Bytes") || cached.headers.get("Content-Length") || 0) || 0;
+    }
+    const headers = new Headers(cached.headers);
+    headers.delete("X-Demo-Bytes");
+    headers.set("Content-Type", "image/svg+xml; charset=utf-8");
+    headers.set("X-Demo-Cache", cacheStatus);
+    recordHttpTelemetry(telemetryEnv, request, {
+      eventType: "badge",
+      detail: name,
+      cacheStatus,
+      status: 200,
+      durationMs: Date.now() - startedAt,
+      bytes: request.method === "HEAD" ? 0 : byteLen,
+    });
+    return new Response(request.method === "HEAD" ? null : cached.body, { headers });
   }
 
   if (url.pathname === "/" || url.pathname === "/index.html") {

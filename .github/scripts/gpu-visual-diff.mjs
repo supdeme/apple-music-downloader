@@ -32,6 +32,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deflateSync, inflateSync } from 'node:zlib';
 
+import { withWindowsGpuPreference } from './win-gpu-pref.mjs';
+
 const PROBE_UI_REL_DIR = 'apps/desktop/internal/ui';
 const PROBE_ENTRY_REL_PATH = `${PROBE_UI_REL_DIR}/gpu_visual_diff_test.go`;
 const PROBE_FILE_RE = /^gpu_visual_diff.*_test\.go$/;
@@ -931,11 +933,12 @@ function canonicalPath(p) {
   }
 }
 
-function listProbeFiles(rootDir) {
+function listProbeFiles(rootDir, { includeAudit = false } = {}) {
   const uiDir = path.join(rootDir, PROBE_UI_REL_DIR);
   if (!existsSync(uiDir)) return [];
   return readdirSync(uiDir, { withFileTypes: true })
-    .filter((e) => (e.isFile() || e.isSymbolicLink()) && PROBE_FILE_RE.test(e.name))
+    .filter((e) => e.isFile() || e.isSymbolicLink())
+    .filter((e) => PROBE_FILE_RE.test(e.name) || (includeAudit && /^geometry_audit(?:_.+)?_test\.go$/.test(e.name)))
     .map((e) => `${PROBE_UI_REL_DIR}/${e.name}`)
     .sort();
 }
@@ -986,7 +989,9 @@ function buildProbeOverlay(dir, probeSourceRoot, rawFlags, overlayPath) {
     const dst = path.join(realDir, rel), src = path.join(realSrc, rel);
     if (!Object.hasOwn(replace, dst)) replace[dst] = Object.hasOwn(replace, src) ? replace[src] : src;
   }
-  for (const rel of listProbeFiles(realDir)) {
+  // Audit tests depend on their own revision's probe internals and app
+  // fixtures. Omit them only from the temporary cross-revision GPU build.
+  for (const rel of listProbeFiles(realDir, { includeAudit: true })) {
     const dst = path.join(realDir, rel);
     if (!desired.has(rel) && !Object.hasOwn(replace, dst)) replace[dst] = '';
   }
@@ -1116,7 +1121,12 @@ export async function executeProbeBinary(binPath, cwd, outDir, { scenes, theme, 
     }
 
     const args = ['-test.v', '-test.count=1', `-test.run=${PROBE_TEST_REGEX}`, ...(stageCover ? [`-test.coverprofile=${stageCover}`] : [])];
-    const res = await runCommandAsync(path.resolve(binPath), args, { cwd: path.join(cwd, PROBE_UI_REL_DIR), env });
+    const resolvedBin = path.resolve(binPath);
+    const res = await withWindowsGpuPreference(
+      resolvedBin,
+      () => runCommandAsync(resolvedBin, args, { cwd: path.join(cwd, PROBE_UI_REL_DIR), env }),
+      { env: process.env },
+    );
     const fail = (msg) => { throw new Error(`${msg} in ${cwd}:\n${res.output.trim()}`); };
     if (res.spawnError || res.signal || res.code !== 0) fail(`GPU probe execution failed (${cmdStatus(res)}, ${(res.ms / 1000).toFixed(2)}s)`);
     if (/^testing:\s+warning:\s+no tests to run\b/m.test(res.output)) fail('GPU probe matched no tests');

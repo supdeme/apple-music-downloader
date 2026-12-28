@@ -594,12 +594,12 @@ func (a View) mobileSettingsUtilityCard() {
 				available := u.State == updater.PhaseAvailable && u.Available != nil
 				if u.State == updater.PhaseReadyToRestart {
 					title = locales.SidebarUpdateReady()
-					sub = locales.SidebarRestartForVersion(u.Installed)
+					sub = locales.SidebarRestartForVersion(updater.DisplayLabel(u.Installed))
 				} else if u.Available != nil {
 					if breaking {
 						title = locales.SidebarBreakingUpdate()
 					}
-					sub = "v" + u.Available.Version
+					sub = updater.DisplayLabel(u.Available.Version)
 				}
 				return utilUpdateKey{show: true, title: title, sub: sub, breaking: breaking, available: available}
 			}
@@ -990,7 +990,7 @@ func (a View) settingsNavigation(available func() bool) {
 					})
 				})
 			})
-			a.ScrollGlassEdgeFade(nav, navSt, navPadTop, navPadBottom)
+			a.ScrollGlassEdgeFade(nav, navPadTop, navPadBottom)
 		})
 	})
 	a.WatchScroll("settings-nav", navSt)

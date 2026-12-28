@@ -384,6 +384,7 @@ func (p *Playback) videoAspect() float32 {
 }
 
 func (p *Playback) FloatingVideo() {
+	bar := ui.Current().TitleBar()
 	ui.Shortcut(0, ui.KeySpace, p.space)
 	ui.Shortcut(0, ui.KeyEscape, p.ToggleVideoWindow)
 	root := ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center)).Group()
@@ -405,7 +406,7 @@ func (p *Playback) FloatingVideo() {
 				s.Align(s.Center), s.Justify(s.Center), ui.Animate(DeckTouch))
 		}
 		closeBtn := control(ui.ButtonBase().Key("player-floating-close").Label(locales.ActionClose()).OnClick(p.ToggleVideoWindow)).Group()
-		closeBtn.Style(s.Position(s.Absolute), s.Top(6), s.Left(6), s.Width(36), s.Height(36), s.Radius(18)).
+		closeBtn.Style(s.Position(s.Absolute), s.Top(6), s.Left(func() s.Length { return s.Px(uikit.TitleBarInset(bar.Get().Left, 6)) }), s.Width(36), s.Height(36), s.Radius(18)).
 			Children(func() {
 				ui.Icon(uitheme.IcCross).Style(s.FontSize(18), s.TextColor(DeckWhite), playerToolHover(uitheme.IcCross))
 			})
@@ -1410,7 +1411,7 @@ func (a View) videoStreamMoreMenu(open *ui.Signal[bool], goBack func()) {
 		).Children(func() {
 			a.deckStreamMoreHeader("player-video-more-back", goBack)
 			ui.Box().Style(s.Height(1), s.Margin(2, 6), s.Background(DeckWhite.Alpha(.10)))
-			ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(300)).Children(func() {
+			uikit.FadeScroll(ui.ScrollView()).Style(s.Width(s.Fill), s.MaxHeight(300)).Children(func() {
 				ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
 					for _, opt := range streams {
 						item := opt

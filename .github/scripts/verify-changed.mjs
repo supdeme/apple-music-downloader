@@ -14,7 +14,7 @@
 //   node .github/scripts/verify-changed.mjs --files a.go,b.md --dry-run
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, globSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, globSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -51,10 +51,12 @@ import {
   parseGpuBandingResult,
   readVerifiedGpuCacheEntry,
   resolveDefaultBaseRef,
+  resolveExecutableInPath,
   resolveVerifyGpuCacheDir,
   VERIFY_GPU_CACHE_SCHEMA,
   writeVerifiedGpuCacheEntry,
 } from './verify-gpu-cache.mjs';
+import { resolveWindowsGpuPrefValue } from './win-gpu-pref.mjs';
 
 export {
   computeCommitUiGpuFingerprint,
@@ -94,9 +96,11 @@ const FULL_VERIFY_PATTERNS = [
   /^\.github\/scripts\/cover-ui\.sh$/,
   /^\.github\/scripts\/gpu-visual-diff\.mjs$/,
   /^\.github\/scripts\/gpu-visual-gate\.mjs$/,
+  /^\.github\/scripts\/select-z16-runner\.mjs$/,
   /^\.github\/scripts\/test-ui-split\.sh$/,
   /^\.github\/scripts\/verify-changed\.mjs$/,
   /^\.github\/scripts\/verify-gpu-cache\.mjs$/,
+  /^\.github\/scripts\/win-gpu-pref\.mjs$/,
   /^scripts\/ui-preview\.sh$/,
 ];
 
@@ -204,7 +208,8 @@ const NODE_TEST_SUITES = [
       /^\.github\/scripts\/issue-intake\//,
       /^\.github\/workflows\/issue-intake\.yml$/,
       /^\.github\/workflows\/upstream-watch\.yml$/,
-      /^\.github\/workflows\/do-not-merge.*\.yml$/,
+      /^\.github\/workflows\/pr-policy\.yml$/,
+      /^\.github\/workflows\/do-not-merge-review-sync\.yml$/,
       /^\.github\/ISSUE_TEMPLATE\//,
     ],
     glob: '.github/scripts/issue-intake/*.test.mjs',
@@ -1164,9 +1169,25 @@ export async function runVerifyGpu(required, opts = {}) {
     if (coverageDegraded && cacheDir) invalidateVerifiedGpuCacheByUiFingerprint(cacheDir, preUiFp);
   }
 
-  const motion = await runCmd('gpu-motion', goBin, [
-    'test', ...goBuildFlags, '-count=1', '-json', '-run', '^TestGPUMotion$', './apps/desktop/internal/app',
-  ], { capture: true });
+  let motionExecArgs = [];
+  let motionExecTmpDir = null;
+  if (process.platform === 'win32' && resolveWindowsGpuPrefValue(stepEnv)) {
+    const helperScript = fileURLToPath(new URL('./win-gpu-pref.mjs', import.meta.url));
+    if (existsSync(helperScript)) {
+      motionExecTmpDir = mkdtempSync(path.join(os.tmpdir(), 'amdl-gpu-exec-'));
+      const wrapperCmd = path.join(motionExecTmpDir, 'exec-gpu.cmd');
+      writeFileSync(wrapperCmd, `@echo off\r\n"${process.execPath}" "${helperScript}" %*\r\n`, 'utf8');
+      motionExecArgs = [`-exec=${wrapperCmd}`];
+    }
+  }
+  let motion;
+  try {
+    motion = await runCmd('gpu-motion', goBin, [
+      'test', ...goBuildFlags, ...motionExecArgs, '-count=1', '-json', '-run', '^TestGPUMotion$', './apps/desktop/internal/app',
+    ], { capture: true });
+  } finally {
+    if (motionExecTmpDir) rmSync(motionExecTmpDir, { recursive: true, force: true });
+  }
   let passed = false;
   let motionSkipped = false;
   let motionFailed = false;
@@ -1197,7 +1218,10 @@ export async function runVerifyGpu(required, opts = {}) {
   log(`  ok gpu-motion (8 transitions on ${gpuRenderer}, ${(motion.ms / 1000).toFixed(2)}s)`);
 
   const outDir = mkdtempSync(path.join(os.tmpdir(), 'amdl-gpu-banding-'));
-  const r = await runCmd('gpu-banding', 'bash', [
+  const bashCmd = process.platform === 'win32'
+    ? (resolveExecutableInPath('bash', stepEnv, cwd)?.resolvedPath || 'bash')
+    : 'bash';
+  const r = await runCmd('gpu-banding', bashCmd, [
     'scripts/ui-preview.sh', '--demo', '--data', path.join(outDir, 'data'),
     '--scenes', 'banding', '--frames', '1', '--trigger', '0', '--scale', '2',
     '--renderer', 'auto', '--no-player', '--lint', '--out', outDir,
@@ -1395,9 +1419,7 @@ function hasLocalGPUEnv(cwd = process.cwd(), env = process.env) {
   if (!existsSync(path.join(cwd, 'scripts/ui-preview.sh'))) {
     return { ok: false, reason: 'scripts/ui-preview.sh missing' };
   }
-  try {
-    execFileSync('which', ['motion-lint'], { cwd, env, stdio: 'ignore' });
-  } catch {
+  if (!resolveExecutableInPath('motion-lint', env, cwd)) {
     return { ok: false, reason: 'motion-lint not in PATH' };
   }
   if (process.platform === 'linux' && globSync('/dev/dri/renderD*').length === 0) {

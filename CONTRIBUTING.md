@@ -74,8 +74,9 @@ The [CI workflow](.github/workflows/ci.yml) (run directly on PRs and called by t
 unified [Main workflow](.github/workflows/main.yml) on every `main` push) also checks release files, Docker and
 upgrades on full runs. It selects Windows and browser tests by changed path
 on PRs. Every `main` push runs browser tests; every full push also tests Windows,
-and then automatically publishes the `main` Web Demo, deploys Pages when site files
-changed, or runs `release.yml` on `release: v...` commits.
+then Main publishes the Web Demo and deploys Pages when site files changed.
+Desktop inputs (including embedded Console files) trigger the full gate and
+two signed Main updates. Public release commits reuse the versioned assets.
 Unknown or capped file lists run everything.
 Register Windows-only tests in [the native test plan](.github/scripts/windows-tests.mjs);
 the same plan selects shared Go code for native testing.
@@ -204,6 +205,9 @@ that the test builds and fails on the intended behavior. Keep the fault out of C
 | A backend update after an optimistic UI change | [TestTheKeyboardAndMenuMoveAQueuedJob](apps/desktop/internal/ui/queueorder_test.go) | Wait for persisted order, then lay out the next frame. |
 | A canceled drag | [TestAQueueDragGivenUpMovesNothing](apps/desktop/internal/ui/queueorder_test.go) | Prove the preview reordered first. After Escape, check both the visible order and the backend. |
 | A drag animation | [TestQueuedJobDragPreservesGrabAndLandsWithoutDoubleOffset](apps/desktop/internal/ui/queueorder_test.go) | `ui.NewTester` + `tt.Advance` + geometry at release. |
+| A toolbar beside native controls | [TestAlbumTitleBarClearance and TestPlayerTitleBarClearance](apps/desktop/internal/ui/titlebar_geometry_test.go) | Change reservations on a mounted view. Check visible bounds, gaps, drag regions and the effect of an actual click. |
+| A centered control with asymmetric safe areas | [TestGTKTitleBarNarrowNowPlayingArtworkHandleCentered](apps/desktop/internal/ui/gtk_titlebar_regression_test.go) | Compare the painted handle and cover with the usable center, then swipe from the handle. |
+| Nested capsules | [TestHomeShortcutConcentricWithField](apps/desktop/internal/ui/home_test.go) | Check both painted radii and the clear insets, including the border. |
 | A transition that could jump straight to its destination | [TestQueueParallelCompletionSlidesMonotonicallyWithoutCrossing](apps/desktop/internal/ui/queue_motion_test.go) | Check distinct intermediate positions, ordering and the final destination. |
 | An interaction with a visual effect | [TestTabLeavesOneFocusRing](apps/desktop/internal/ui/search_keys_test.go) | Use `captureForPixelCheck` to keep focus checks running without a GPU. Call `skipHeadlessPixelProbe` inside the pixel subtest before reading the capture. |
 | A one-frame flash | [TestCustomWallpaperPreservedAcrossAlbumGrowHeroFlightAndAlbumGlass](apps/desktop/internal/ui/custom_theme_test.go) | `testPixel` / `testRegion` in device pixels; compare against the full frame with `AMDL_VERIFY_UI_REGIONS=1`. |
@@ -213,8 +217,73 @@ that the test builds and fails on the intended behavior. Keep the fault out of C
 
 ```sh
 go test -race -shuffle=on -count=20 -run '^TestSingleSongRunsFillDownloadWindow$' ./internal/jobs
+go test -trimpath -count=1 -run '^Test((Album|Player)TitleBarClearance|GTKTitleBarNarrowNowPlayingArtworkHandleCentered|HomeShortcutConcentricWithField|PlaybackPaneToggleCentersCoverAndTransport)$' ./apps/desktop/internal/ui
 AMDL_VERIFY_UI_REGIONS=1 go test -count=1 ./apps/desktop/internal/ui
 ```
+
+### Desktop layout checks
+
+Before rebuilding a standard button with `ButtonBase` or repeating a window
+inset calculation, check [uikit](apps/desktop/internal/ui/uikit) and sibling
+screens for a shared implementation. Custom gestures and hit areas can need a
+different primitive. Test the behavior that makes the control distinct.
+
+Choose the controls and states that share an axis, gap or fixed hit box.
+Use the [layout helpers](apps/desktop/internal/ui/layout_guard_test.go) on
+those targets. Allow deliberate overlays, optical offsets and scrolling clips.
+When a control sits inside a larger painted capsule, check the outer border
+for clearance and the hit target for input.
+MyGo access bounds and pointer positions use window DIPs, including zoom.
+Convert scene pixels using the device scale. Check both sides of a changed
+breakpoint and add locales, zoom or intermediate frames where they affect the
+behavior. Keep the [four-locale copy check](apps/desktop/internal/ui/explanatory_single_line_test.go).
+
+`SetTitleBar` supplies synthetic reservations in DIPs. Native button placement,
+hover and input interception still need the target OS. On a GPU workstation,
+set `AMDL_VISUAL_PROOF_DIR` for the focused command above to save a strip for
+each failing title-bar case. Red marks reserved edges and cyan marks the
+expected toolbar axis. Headless CI still runs the geometry and input checks.
+Use `make gpu-diff` to compare whole scenes against the base.
+
+### Desktop geometry audit
+
+Pull requests that trigger desktop GPU checks also run a headless
+[geometry audit](apps/desktop/internal/ui/geometry_audit_test.go) in the
+**Tests** job. The Actions summary lists up to eight groups of hints.
+Download the `desktop-geometry` artifact and open `index.html` for diagrams
+or `report.json` for the measurements and scene IDs. The artifact lasts
+seven days. Hints never fail a check. A broken capture fails the test.
+
+After CI, `lyjw131[bot]` keeps one advisory comment on open PRs to main
+when a sampled scene has a new hint or a deviation grows by more than
+0.5 DIP (one physical pixel at 2×) compared with the PR base. The bot
+updates the same comment when the hints clear. Simulated title-bar axis
+hints stay in the report. Matching uses the rule, scene and quoted control
+names, so renaming a control or adding a scene can surface an old issue.
+If a required baseline is missing, the publisher leaves any comment alone.
+
+To inspect a checkout with GPU crops, run one of these commands.
+
+```sh
+make ui-geometry-audit
+make ui-geometry-audit SCENES=home-links-1280,home-links-hover-1280 LOCALE=ja THEME=both
+AMDL_SKIP_GPU_TESTS=1 make ui-geometry-audit SCENES=caption OUT=build/geometry-audit/caption
+```
+
+Open `build/geometry-audit/index.html` unless you set `OUT`. The default run
+uses settled desktop scenes in English at 2× in dark mode, plus simulated
+title bars on setup and two player widths. Use `SCENES` for scene IDs, tags
+or `caption` alone. `SCALE` sets the device scale. The headless option
+`AMDL_SKIP_GPU_TESTS=1` draws the same bounds without the screenshots.
+
+Review cyan reference and orange subject bounds in window DIPs. The audit
+infers relationships from access targets, line boxes and rounded paint
+operations. It skips clipped targets and motion samples. For painted edges
+it tolerates at least half a DIP and one physical pixel. A hint can reflect
+intentional spacing or an existing issue. Check the base in the same state
+before attributing a regression. Simulated band centers are especially
+uncertain and listed separately. Use a focused test for confirmed design
+intent, glyph placement or motion.
 
 ## Pull requests
 
@@ -227,7 +296,14 @@ follow [REVIEW.md](REVIEW.md); resolve every review thread before merging.
 Before a major upgrade, run the [media compatibility checklist](docs/media-compatibility.md)
 and record the tool versions, results and any untested cases.
 
-Maintainers cut releases from `main` by default via the unified **Main** pipeline (`.github/workflows/main.yml` -> `ci.yml` + `release.yml`), or manually via `workflow_dispatch` on `release.yml` as a fallback:
+Both automatic releases and manual [Release](.github/workflows/release.yml)
+dispatches use [Main](.github/workflows/main.yml). On a normal release CI
+tests the actual CLI and Web distribution once, then
+[publish-release.yml](.github/workflows/publish-release.yml) verifies the
+staged files and publishes them. Manual dispatch waits up to 15 minutes
+for pending push CI on the same SHA before deciding whether to reuse it.
+The [delivery guide](.github/release-notes/README.md#continuous-desktop-updates)
+covers the desktop feed and its rollout.
 
 - **Default trigger**: push a maintainer commit to `main` whose first line is `release: vX.Y.Z` (or `release: vX.Y.Z-rc.N`), or merge a Release PR with that exact title (Squash or Merge commit). Optional trailers (`Release-Draft`, `Release-Base`, `Release-Docker`, `Release-Full-Matrix`, `Release-Gates`) are accepted in the commit body or PR description. Stable auto-releases require a non-empty `.github/release-notes/<version>.md`; RC auto-releases forbid one. Keep prep-only commits prefixed with `docs(release): ...`.
 - **Stable releases (`vX.Y.Z`)**: reuse a completed full `main` push CI run

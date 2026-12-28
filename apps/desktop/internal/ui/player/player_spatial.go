@@ -826,15 +826,18 @@ func (a View) spatialStage(header func() float32, bar ui.Reader[ui.TitleBar], bo
 			s.Dynamic(func() s.Attr {
 				if narrowStage() {
 					sa := a.EffectiveSafeArea()
+					tb := bar.Get()
+					padLeft := uikit.TitleBarInset(tb.Left, 12+sa.Left)
+					padRight := uikit.TitleBarInset(tb.Right, 12+sa.Right)
 					return s.Of(
-						s.Height(sa.Top+60),
-						s.Padding(sa.Top+8, 12+sa.Right, 8, 12+sa.Left+deckCapsule+8),
+						s.Height(max(sa.Top+60, tb.Height)),
+						s.Padding(sa.Top+8, padRight, 8, padLeft+deckCapsule+8),
 					)
 				}
 				return s.Of(
 					s.Height(header()),
-					s.PaddingStart(max(20, bar.Get().Left+uikit.CaptionGap)+deckCapsule+12),
-					s.PaddingEnd(max(20, bar.Get().Right+uikit.CaptionGap)+174+10),
+					s.PaddingStart(uikit.TitleBarInset(bar.Get().Left, 20)+deckCapsule+12),
+					s.PaddingEnd(uikit.TitleBarInset(bar.Get().Right, 20)+174+10),
 				)
 			}),
 			s.Align(s.Center), s.Gap(8),
@@ -1361,7 +1364,7 @@ func (a View) spatialHeadModelPicker(headSig *ui.Signal[string], open *ui.Signal
 				s.Shadow(s.BoxShadow{Y: 8, Blur: 22, Color: s.RGBA(0, 0, 0, 0.34)}),
 			)
 			a.deckPopoverSurface(panel)
-			ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(328)).Children(func() {
+			uikit.FadeScroll(ui.ScrollView()).Style(s.Width(s.Fill), s.MaxHeight(328)).Children(func() {
 				ui.Column().Style(s.Width(s.Fill), s.Gap(1)).Children(func() {
 					for _, m := range models {
 						model := m

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"amdl/apps/desktop/internal/store"
+	"amdl/apps/desktop/locales"
 	"amdl/internal/client"
 	"amdl/internal/domain"
 )
@@ -40,14 +42,71 @@ func TestHomeShortcutConcentricWithField(t *testing.T) {
 		}
 		if r.H == fieldHeight*scene.Scale {
 			field = ui.Rect(r)
+			assertCapsuleCorners(t, "search field", field, op.Radii)
 		} else if r.H < fieldHeight*scene.Scale {
 			hint = ui.Rect(r)
-			if op.Radii[1] < r.H/2 || op.Radii[2] < r.H/2 {
-				t.Errorf("shortcut is not a capsule: height=%g radii=%v", r.H, op.Radii)
-			}
+			assertCapsuleCorners(t, "search shortcut", hint, op.Radii)
 		}
 	}
-	assertConcentricTrailingInset(t, "search shortcut", field, hint)
+	assertConcentricTrailingInset(t, "search shortcut (device px)", field, hint)
+}
+
+func TestHomeSearchFieldAlignment(t *testing.T) {
+	t.Parallel()
+	ui.TakeTurn(t)
+	a, _ := newTestApp(remoteSettings())
+	a.Screen = ScreenHome
+	tt := stillTester(a.View, 1280, 800)
+	t.Cleanup(tt.Close)
+	tt.SetScale(2)
+	tt.Frame()
+
+	setText := func(text string) (ui.Rect, ui.Rect) {
+		t.Helper()
+		a.Store.SetOmniText(text)
+		a.Sync()
+		tt.Advance(time.Second)
+		tt.Frame()
+		return visibleTarget(t, tt, ui.RoleTextField, locales.HomePlaceholder()),
+			visibleTarget(t, tt, ui.RoleButton, locales.HomeClearField())
+	}
+	for _, text := range []string{"meisekiha", "周杰伦"} {
+		input, clear := setText(text)
+		assertCenterY(t, "single-line search "+text, input, clear.Center().Y)
+		outer := enclosingGlassBorder(t, tt, 1280, "search field", clear)
+		assertConcentricTrailingInset(t, "clear button for "+text, outer, clear)
+	}
+
+	// Wrapping without a newline must keep the controls at the top, just
+	// like pasting two separate lines.
+	lines, top := setText("Tycho\nSimulcast")
+	wrapped, clear := setText(strings.Repeat("Simulcast ", 12))
+	if lines.H <= top.H || wrapped.H <= clear.H {
+		t.Fatalf("expected multiline inputs, got %v and %v", lines, wrapped)
+	}
+	assertStableBounds(t, "clear on wrapped search", top, clear)
+}
+
+func TestHomeDownloadDockConcentric(t *testing.T) {
+	t.Parallel()
+	ui.TakeTurn(t)
+	a, _ := newTestApp(remoteSettings())
+	a.Screen = ScreenHome
+	a.Store.SetOmniText("https://music.apple.com/jp/album/simulcast/1494184995")
+	link := a.Store.Omni.Links[0]
+	link.State = store.LinkReady
+	link.Lookup = client.Lookup{Type: "album", ID: "1494184995", Title: "Simulcast", ArtistName: "Tycho", Storefront: "jp", TrackCount: 8}
+	tt := stillTester(a.View, 1280, 800)
+	t.Cleanup(tt.Close)
+	tt.SetScale(2)
+	for _, width := range []float32{1280, 390, 1048} {
+		tt.Resize(width, 800)
+		tt.Frame()
+		button := visibleTarget(t, tt, ui.RoleButton, locales.LinkDownloadWithNoun(locales.CountByType("album", 1)))
+		name := fmt.Sprintf("download dock at %g DIP", width)
+		dock := enclosingGlassBorder(t, tt, width, name, button)
+		assertConcentricTrailingInset(t, name, dock, button)
+	}
 }
 
 func TestFieldShortcutCommandHeight(t *testing.T) {

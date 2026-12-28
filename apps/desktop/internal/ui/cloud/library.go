@@ -1083,7 +1083,7 @@ func (a View) cloudTransferDialog(d *cloudTransferDraft, open *ui.Signal[bool]) 
 		if d.source.ArtworkURL != "" {
 			widgets.ShowCover(func() widgets.Cover {
 				return widgets.Cover{
-					ArtTemplate: d.source.ArtworkURL, ArtPx: 80, HoldArt: a.HoldArt, ArtKey: a.ArtKey,
+					Image: a.PreviewArt(d.source.ArtworkURL), ArtTemplate: d.source.ArtworkURL, ArtPx: 80, HoldArt: a.HoldArt, ArtKey: a.ArtKey,
 					Placeholder: uitheme.AdaptiveInk.Track, Size: 40, Radius: uitheme.RadiusInner, Color: 1,
 				}
 			})
@@ -2282,6 +2282,7 @@ func (a View) cloudTracksDialog(d *cloudTracksDraft, open *ui.Signal[bool]) {
 				style.Shrink(1),
 				style.MinHeight(0),
 			)
+			uikit.FadeScroll(list.Element)
 			d.ListEl = list
 			ui.OnCleanup(func() {
 				if d.ListEl == list {
@@ -2494,8 +2495,9 @@ func (a View) CloudNowSlot() {
 			card.Children(func() {
 				if k.hasArt {
 					widgets.ShowCover(func() widgets.Cover {
+						art := reading.Get().art
 						return widgets.Cover{
-							ArtTemplate: reading.Get().art, ArtPx: 80, HoldArt: a.HoldArt, ArtKey: a.ArtKey,
+							Image: a.PreviewArt(art), ArtTemplate: art, ArtPx: 80, HoldArt: a.HoldArt, ArtKey: a.ArtKey,
 							Placeholder: uitheme.AdaptiveInk.Track, Size: 40, Radius: uitheme.RadiusInner, Color: 1,
 						}
 					})

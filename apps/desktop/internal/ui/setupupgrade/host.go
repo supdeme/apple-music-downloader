@@ -32,10 +32,8 @@ type Host interface {
 	Dirs() mode.Dirs
 	EnsureSettingsSignals()
 	EnsureSignals()
-	FadeEdges(sc ui.Element, st *ui.ScrollState)
 	FlatBackdrop() bool
 	FolderPickSeq() *uint64
-	GoSettings(page string)
 	GoSettingsAllowed(page string)
 	Guide() *GuideFields
 	HasWrapperURL() bool

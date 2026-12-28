@@ -1195,7 +1195,7 @@ test('common: summarizeProviderError unwraps nested Vertex JSON and redacts URLs
   );
 });
 
-test('workflows: issue-intake and do-not-merge guard upstream job results and buffer control-plane timeouts', () => {
+test('workflows: issue-intake and pr-policy guard upstream job results and buffer control-plane timeouts', () => {
   const intakeYml = fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'issue-intake.yml'), 'utf8');
   const publishBlock = intakeYml.slice(intakeYml.indexOf('\n  publish:\n'), intakeYml.indexOf('\n  pr_merged:\n'));
   assert.match(publishBlock, /needs\.triage\.result == 'success'/);
@@ -1210,8 +1210,10 @@ test('workflows: issue-intake and do-not-merge guard upstream job results and bu
   const triageBlock = intakeYml.slice(intakeYml.indexOf('\n  triage:\n'), intakeYml.indexOf('\n  analyze:\n'));
   assert.match(triageBlock, /timeout-minutes:\s*15/);
 
-  const dnmYml = fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'do-not-merge.yml'), 'utf8');
-  assert.match(dnmYml, /timeout-minutes:\s*10/);
+  const prPolicyYml = fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'pr-policy.yml'), 'utf8');
+  assert.match(prPolicyYml, /timeout-minutes:\s*10/);
+  assert.match(prPolicyYml, /review-gate\.mjs check/);
+  assert.match(prPolicyYml, /pr-ui-evidence\.mjs/);
 
   const dnmSyncYml = fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'do-not-merge-review-sync.yml'), 'utf8');
   assert.match(dnmSyncYml, /timeout-minutes:\s*10/);
@@ -1229,21 +1231,21 @@ test('workflows: issue-intake and do-not-merge guard upstream job results and bu
   assert.match(releaseCbBlock, /permission-pull-requests:\s*read/);
   assert.match(releaseCbBlock, /--dry-run/);
 
-  // release.yml invokes release callbacks directly after publishing a stable release
-  const releaseYml = fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'release.yml'), 'utf8');
+  // publish-release.yml invokes release callbacks directly after publishing a stable release
+  const releaseYml = fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'publish-release.yml'), 'utf8');
   const relCbIdx = releaseYml.indexOf('\n  issue_release_callback:\n');
-  assert.ok(relCbIdx > 0, 'release.yml must define issue_release_callback job');
+  assert.ok(relCbIdx > 0, 'publish-release.yml must define issue_release_callback job');
   const relCbBlock = releaseYml.slice(relCbIdx);
-  assert.match(relCbBlock, /needs:\s*\[prepare,\s*publish\]/);
+  assert.match(relCbBlock, /needs:\s*publish/);
   assert.match(relCbBlock, /needs\.publish\.result == 'success'/);
-  assert.match(relCbBlock, /needs\.prepare\.outputs\.prerelease != 'true'/);
+  assert.match(relCbBlock, /inputs\.prerelease != 'true'/);
   assert.match(relCbBlock, /permission-issues:\s*write/);
   assert.match(relCbBlock, /permission-pull-requests:\s*read/);
   assert.match(relCbBlock, /publish\.mjs/);
   assert.match(relCbBlock, /--mode release/);
   assert.match(relCbBlock, /--tag "\$VERSION"/);
 
-  // release.yml publishes GitHub Releases and packaging commits as lyjw131[bot],
+  // publish-release.yml publishes GitHub Releases and packaging commits as lyjw131[bot],
   // and on:release listeners skip lyjw131[bot] events to prevent duplicate runs
   const relPublishIdx = releaseYml.indexOf('\n  publish:\n');
   const relPackagingIdx = releaseYml.indexOf('\n  packaging:\n');

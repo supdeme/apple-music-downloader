@@ -8,37 +8,40 @@
 //   go test -list '^Test' amdl/internal/api | grep '^Test' | node .github/scripts/race-packages.mjs --tests 1/2
 import { fileURLToPath } from 'node:url';
 
-// Rounded ubuntu-latest `-race` package medians from CI #766/#767.
+// Rounded ubuntu-latest `-race` package medians after virtual-clock tests
+// (#816/#817), !race CPU-render isolation, and LPT heaviest-first ordering.
 // Unlisted packages weigh 1.
 export const PACKAGE_WEIGHTS = {
-  'amdl/apps/desktop/internal/app': 150,
-  'amdl/internal/db': 130,
-  'amdl/internal/api': 120,
-  'amdl/internal/jobs': 84,
-  'amdl/internal/server': 71,
-  'amdl/apps/desktop/internal/store': 60,
-  'amdl/internal/cloudupload': 40,
-  'amdl/internal/media': 38,
-  'amdl/apps/amdl': 34,
-  'amdl/internal/media/integration': 27,
-  'amdl/internal/local': 27,
-  'amdl/internal/upgrade': 21,
-  'amdl/tools/upgradecheck': 15,
-  'amdl/internal/ext4': 14,
-  'amdl/apps/desktop': 12,
-  'amdl/internal/applelibrary': 8,
-  'amdl/apps/desktop/web/build': 8,
+  'amdl/internal/db': 115,
+  'amdl/internal/jobs': 105,
+  'amdl/internal/api': 68,
+  'amdl/internal/server': 68,
+  'amdl/apps/desktop/internal/store': 55,
+  'amdl/internal/cloudupload': 45,
+  'amdl/internal/media': 35,
+  'amdl/internal/media/integration': 32,
+  'amdl/apps/desktop/internal/artwork': 30,
+  'amdl/apps/amdl': 30,
+  'amdl/internal/local': 29,
+  'amdl/apps/desktop': 16,
+  'amdl/tools/upgradecheck': 16,
+  'amdl/internal/upgrade': 13,
+  'amdl/internal/ext4': 10,
+  'amdl/internal/applelibrary': 9,
+  'amdl/apps/desktop/internal/listening': 8,
   'amdl/internal/capability': 7,
-  'amdl/internal/demo': 5,
+  'amdl/apps/desktop/web/build': 7,
+  'amdl/apps/desktop/internal/app': 6,
+  'amdl/internal/drm': 6,
   'amdl/apps/console': 5,
-  'amdl/internal/accounts': 4,
   'amdl/internal/config': 4,
   'amdl/internal/outputrule': 4,
-  'amdl/internal/drm': 4,
-  'amdl/internal/wrapper': 4,
+  'amdl/apps/amdl/internal/cli': 4,
+  'amdl/internal/accounts': 3,
+  'amdl/internal/demo': 3,
   'amdl/apps/amdl/internal/mcpserver': 3,
-  'amdl/apps/desktop/internal/listening': 3,
-  'amdl/apps/amdl/internal/cli': 3,
+  'amdl/internal/wrapper': 3,
+  'amdl/internal/hooks': 2,
 };
 
 // Relative race-detector weights for the slowest top-level tests in
@@ -96,12 +99,15 @@ function lptPartition(items, total, weights, defaultWeight) {
     shards[best].load += entry.weight;
   }
 
-  return shards.map((s) => s.items.sort());
+  // Preserve deterministic heaviest-first (LPT) order within each shard so
+  // `go test -race` launches slow packages (db, jobs, api) immediately at t=0
+  // instead of waiting until alphabetically earlier `apps/*` packages finish.
+  return shards.map((s) => s.items);
 }
 
 // partition returns `total` deterministic, disjoint arrays whose union is the
-// deduplicated sorted set of input packages, balanced by longest-processing-
-// time-first (LPT) scheduling.
+// deduplicated set of input packages, balanced by longest-processing-time-first
+// (LPT) scheduling with heaviest items emitted first in each shard.
 export function partition(packages, total) {
   return lptPartition(packages, total, PACKAGE_WEIGHTS, DEFAULT_WEIGHT);
 }

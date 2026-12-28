@@ -203,7 +203,7 @@ func TestOfflineBannerCollapsesSmoothly(t *testing.T) {
 	}
 }
 
-func TestUpdatesProgressAndSkippedBannerCollapseSmoothly(t *testing.T) {
+func TestUpdatesProgressCollapsesAndSkipKeepsCardHeight(t *testing.T) {
 	t.Parallel()
 	ui.TakeTurn(t)
 
@@ -255,21 +255,19 @@ func TestUpdatesProgressAndSkippedBannerCollapseSmoothly(t *testing.T) {
 	tt.Frame()
 	assertSmoothGlideFn(t, tt, gapBelowCard, dlGap, restGap, "update progress collapse")
 
-	// 2. Skipped version banner expands and collapses smoothly when toggled.
-	a.Settings.SkippedVersion = "2.2.0"
-	a.Sync()
-	tt.Frame()
-	tt.Advance(300 * time.Millisecond)
-	tt.Frame()
-	skippedGap := gapBelowCard()
-	if skippedGap <= restGap+20 {
-		t.Fatalf("skipped banner did not shift toggles down: rest=%.1f skipped=%.1f", restGap, skippedGap)
+	// Cancelling and clearing the skip use one action slot in the card.
+	u.State = updater.PhaseAvailable
+	for _, v := range []string{"2.2.0", ""} {
+		a.Settings.SkippedVersion = v
+		a.Sync()
+		for range 20 {
+			tt.Advance(16 * time.Millisecond)
+			tt.Frame()
+			if gap := gapBelowCard(); gap != restGap {
+				t.Fatalf("skip %q shifted the controls: rest=%.1f gap=%.1f", v, restGap, gap)
+			}
+		}
 	}
-
-	a.Settings.SkippedVersion = ""
-	a.Sync()
-	tt.Frame()
-	assertSmoothGlideFn(t, tt, gapBelowCard, skippedGap, restGap, "skipped version banner collapse")
 }
 
 func TestSidebarUpdateSlotCollapsesSmoothly(t *testing.T) {
@@ -509,7 +507,8 @@ func TestDrawerRevealEndpointsInterruptsAndReduceMotion(t *testing.T) {
 				}
 				prevY = curY
 			}
-			if openY := siblingY(); openY-baseY < tc.minShift || mid < 3 {
+			openY := siblingY()
+			if openY-baseY < tc.minShift || mid < 3 {
 				t.Fatalf("open did not glide: base=%.2f open=%.2f mid=%d", baseY, openY, mid)
 			}
 
@@ -558,6 +557,17 @@ func TestDrawerRevealEndpointsInterruptsAndReduceMotion(t *testing.T) {
 			tt.Frame()
 			if got := siblingY(); abs32(got-baseY) > 0.5 {
 				t.Fatalf("ReduceMotion mid-close did not snap: got %.2f want %.2f", got, baseY)
+			}
+
+			// When motion is already reduced, the next open must reserve the
+			// full drawer height immediately, even on the first visible frame.
+			trigger(true)
+			if got := siblingY(); abs32(got-openY) > 0.5 {
+				t.Fatalf("ReduceMotion opened at %.2f, want settled position %.2f on the first frame", got, openY)
+			}
+			trigger(false)
+			if got := siblingY(); abs32(got-baseY) > 0.5 {
+				t.Fatalf("ReduceMotion closed at %.2f, want %.2f on the first frame", got, baseY)
 			}
 			tt.SetReduceMotion(false)
 			tt.Frame()

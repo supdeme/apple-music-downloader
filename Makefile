@@ -28,7 +28,7 @@ DEV_DIR := data/dev
 DEV_LISTEN := 127.0.0.1:18080
 DOCKER_IMAGE ?= amdl-backend:dev
 
-.PHONY: help build build-amdl run dev fmt fmt-check vet vet-native vet-cross ci-checks i18n-check tui-web wasm-console desktop-web-app test test-short cover race lint lint-workflows lint-shell lint-release-notes release-notes-draft vuln node-test verify verify-gpu verify-gpu-publish verify-changed check console-e2e upgradecheck docker dist dist-check desktop desktop-web site
+.PHONY: help build build-amdl run dev fmt fmt-check vet vet-native vet-cross ci-checks i18n-check tui-web wasm-console desktop-web-app test test-ci test-short cover race lint lint-workflows lint-shell lint-release-notes release-notes-draft vuln node-test verify verify-gpu verify-gpu-publish verify-changed check console-e2e upgradecheck docker dist dist-check desktop desktop-web site
 
 help: ## List the targets
 	@grep -E '^[a-z0-9-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{ printf "  %-13s %s\n", $$1, $$2 }'
@@ -93,8 +93,15 @@ tui-web: ## Build the terminal interface's browser demo into apps/amdl/build/web
 # real amdl binary through testscript and run with the rest.
 # Set TEST_UI_SPLIT=0 for the single-process UI baseline.
 TEST_UI_SPLIT ?= 1
+GO_TEST_FLAGS ?=
 test: ## Run every Go test: unit, integration and the amdl end-to-end scripts
-	@GO="$(GO)" GO_BUILD_FLAGS="$(GO_BUILD_FLAGS)" TEST_UI_SPLIT="$(TEST_UI_SPLIT)" sh .github/scripts/test-ui-split.sh
+	@GO="$(GO)" GO_BUILD_FLAGS="$(GO_BUILD_FLAGS)" GO_TEST_FLAGS="$(GO_TEST_FLAGS)" TEST_UI_SPLIT="$(TEST_UI_SPLIT)" sh .github/scripts/test-ui-split.sh
+
+# CI pull requests run with -count=1 (never using Go's test result cache), so
+# compiling apps/desktop/internal/ui once and fanning out the single binary via
+# cover-ui.sh avoids 4x parallel UI test-binary compilation and linking.
+test-ci: ## Run every Go test once with single-compile 4-way UI sharding (for CI pull requests)
+	$(GO_TEST) $(GO_BUILD_FLAGS) $(COVER_EXEC) -count=1 ./...
 
 .PHONY: media-interop
 media-interop: ## Exercise real M4A/FLAC editors and decoders (see docs/media-compatibility.md)
@@ -128,11 +135,12 @@ cover: ## Run the Go tests with coverage across packages and print a summary
 # wrapper shards the root binary and runs each feature package exactly once.
 # Set RACE_SHARD=ui:1/2 (root shards 1+3) or ui:2/2 (root shards 2+4 plus all
 # UI feature subpackages) to split across two CI runners without overlap.
+UI_RACE_SHARDS ?= 4
 .PHONY: race-ui
 race-ui: ## Run the desktop UI and its feature packages under the race detector
 	@case "$(RACE_SHARD)" in \
 		""|ui) \
-			$(GO_TEST) $(COVER_EXEC) -race -timeout=20m ./apps/desktop/internal/ui/... ;; \
+			UI_DYNAMIC_SHARDS="$(UI_RACE_SHARDS)" $(GO_TEST) $(COVER_EXEC) -race -timeout=20m ./apps/desktop/internal/ui/... ;; \
 		ui:1/2) \
 			UI_SHARD_GROUP=1/2 $(GO_TEST) $(COVER_EXEC) -race -timeout=20m ./apps/desktop/internal/ui ;; \
 		ui:2/2) \
@@ -209,7 +217,7 @@ COMMON_CHECKS = vet i18n-check lint
 verify: fmt-check $(COMMON_CHECKS) test node-test lint-workflows lint-shell lint-release-notes ## Run local checks, including GPU tests when available
 	@GO="$(GO)" GO_BUILD_FLAGS="$(GO_BUILD_FLAGS)" node .github/scripts/verify-changed.mjs --gpu-auto $(if $(VERIFY_BASE),--base "$(VERIFY_BASE)",)
 
-.PHONY: verify-gpu verify-gpu-publish gpu-diff
+.PHONY: verify-gpu verify-gpu-publish gpu-diff ui-geometry-audit
 verify-gpu: ## Require hardware GPU motion tests, spatial banding checks, and strict desktop GPU visual diff parity (scoped opt-out: AMDL_GPU_DIFF_ALLOW=<scene-or-tag>)
 	@GO="$(GO)" GO_BUILD_FLAGS="$(GO_BUILD_FLAGS)" node .github/scripts/verify-changed.mjs --gpu $(if $(VERIFY_BASE),--base "$(VERIFY_BASE)",)
 
@@ -217,9 +225,9 @@ verify-gpu: ## Require hardware GPU motion tests, spatial banding checks, and st
 # against BASE (default: origin/main) without checked-in golden PNG maintenance.
 # Set STRICT=1 or STRICT_DESKTOP=1 to fail on any diff; SELF_ONLY=1 skips base.
 BASE ?= origin/main
-SCENES ?= all
+gpu-diff: SCENES ?= all
 THEME ?= dark
-SCALE ?= 1
+gpu-diff: SCALE ?= 1
 LOCALE ?= en
 IGNORE ?=
 MIN_DIFF_COV ?=
@@ -234,6 +242,14 @@ gpu-diff: ## Run hardware-GPU visual, layout, accessibility, and coverage diff a
 		$(if $(OUT),--out "$(OUT)",) \
 		$(if $(STRICT),--strict,) \
 		$(if $(STRICT_DESKTOP),--strict-desktop,)
+
+ui-geometry-audit: SCENES ?= desktop
+ui-geometry-audit: SCALE ?= 2
+ui-geometry-audit: OUT ?= build/geometry-audit
+ui-geometry-audit: ## Inspect settled desktop layouts for review hints (SCENES, LOCALE, SCALE, THEME, OUT)
+	AMDL_GEOMETRY_AUDIT_OUT="$(if $(filter /%,$(OUT)),$(OUT),$(CURDIR)/$(OUT))" AMDL_GPU_DIFF_SCENES="$(SCENES)" \
+		AMDL_GPU_DIFF_LOCALE="$(LOCALE)" AMDL_GPU_DIFF_SCALE="$(SCALE)" AMDL_GPU_DIFF_THEME="$(THEME)" \
+		$(GO) test $(GO_BUILD_FLAGS) -count=1 -v -run '^TestGeometryAudit$$' ./apps/desktop/internal/ui
 
 verify-gpu-publish: ## Verify hardware GPU checks (if needed) and publish "GPU Visual Gate" commit status
 	@GO="$(GO)" GO_BUILD_FLAGS="$(GO_BUILD_FLAGS)" STATICCHECK_VERSION="$(STATICCHECK_VERSION)" \
@@ -296,9 +312,25 @@ upgradecheck: build-amdl ## Start this build on the previous release's files (ne
 		fi; \
 	fi; \
 	rc=0; \
+	tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	pids=""; logs=""; idx=0; \
 	for tag in $$tags; do \
-		echo "=== upgradecheck: $$tag ==="; \
-		tools/upgradecheck/run.sh "$$tag" bin/amdl || rc=1; \
+		idx=$$((idx + 1)); \
+		port=$$((22000 + idx * 500 + ($$$$ % 300))); \
+		legacy_port=$$((port + 100)); \
+		log="$$tmp/$$idx.log"; \
+		( \
+			echo "=== upgradecheck: $$tag ==="; \
+			UPGRADECHECK_PORT="$$port" LEGACY_PORT="$$legacy_port" tools/upgradecheck/run.sh "$$tag" bin/amdl \
+		) >"$$log" 2>&1 & \
+		pids="$$pids $$!"; \
+		logs="$$logs $$log"; \
+	done; \
+	set -- $$logs; \
+	for pid in $$pids; do \
+		wait "$$pid" || rc=1; \
+		cat "$$1"; \
+		shift; \
 	done; \
 	exit $$rc
 
@@ -311,14 +343,14 @@ DIST_TARGETS = linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 w
 
 dist: ## Cross-compile amdl for every release platform into dist/, one archive each plus SHA256SUMS
 	@rm -rf dist && mkdir -p dist
-	@for t in $(DIST_TARGETS); do \
+	@set -e; for t in $(DIST_TARGETS); do \
 		os=$${t%/*}; arch=$${t#*/}; name=amdl_$(VERSION)_$${os}_$${arch}; ext=; \
 		if [ "$$os" = windows ]; then ext=.exe; fi; \
 		echo "dist: $$name"; \
-		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -ldflags "-s -w $(LDFLAGS)" -o dist/$$name/amdl$$ext ./apps/amdl || exit 1; \
-		cp LICENSE README.md dist/$$name/ || exit 1; \
-		if [ "$$os" = windows ]; then (cd dist && zip -qr $$name.zip $$name) || exit 1; \
-		else tar -C dist -czf dist/$$name.tar.gz $$name || exit 1; fi; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -ldflags "-s -w $(LDFLAGS)" -o dist/$$name/amdl$$ext ./apps/amdl; \
+		cp LICENSE README.md dist/$$name/; \
+		if [ "$$os" = windows ]; then (cd dist && zip -qr $$name.zip $$name); \
+		else tar -C dist -czf dist/$$name.tar.gz $$name; fi; \
 		rm -rf dist/$$name; \
 	done
 	@echo "dist: amdl-wasm_$(VERSION)"

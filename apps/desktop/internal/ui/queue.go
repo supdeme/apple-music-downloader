@@ -1791,9 +1791,7 @@ func (a *App) queueList(stageGen int, mountTab store.Tab, compact func() bool) {
 			}
 		}
 
-		glass := toolbarGlass{inset: queueListTopInset}
 		list := ui.List(items, func(it queueListItem) string { return it.key }, func(it queueListItem, lr ui.ListRow) {
-			glass.track(lr)
 			rowEl := lr.Element()
 			localRows[it.key] = rowEl
 			ui.OnCleanup(func() {
@@ -1954,7 +1952,7 @@ func (a *App) queueList(stageGen int, mountTab store.Tab, compact func() bool) {
 		listEl := list.Style(style.Position(style.Absolute), style.Top(0), style.Left(0), style.Right(0), style.Bottom(0)).Key(key).TrackScroll(st)
 		a.bindScrollbar(listEl)
 		a.watchScroll(key, st)
-		a.toolbarListEdges(listEl, st, uitheme.ScrollFadeRow, &glass)
+		a.toolbarListEdges(listEl, uitheme.ScrollFadeRow, queueListTopInset)
 		a.bindQueueDrop(listEl)
 		// The next page is read as the end of the list comes near.
 		ui.Effect(func() {
@@ -2100,7 +2098,7 @@ func (a *App) jobRow(jobID string, initial *store.Job, compact func() bool, plac
 			return rowCoverState{url: j.ArtworkURL, pal: jobPalette(j, false), color: 1, dim: 0}
 		})
 		a.inScreen(ScreenQueue, func() {
-			a.flySourceCover(cover, "row:"+jobID, radiusInner, 1, 0, 0, style.Color{})
+			a.flySourceCover(cover, "row:"+jobID, radiusInner, 1, 0, 0, style.Color{}, func() string { return curJob().ArtworkURL })
 		})
 		ui.DynamicOn(a.isPhone, func(phone bool) {
 			if phone {

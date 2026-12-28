@@ -172,22 +172,80 @@ node publish.mjs --config ./my-instance.json cleanup [--apply]
 - **`profiles/self-hosted.json`** (default): personal production web app (`AMDL`, zero demo branding), single-step launch, tracks `stable` releases via `upstreamOrigin`, zero R2 required, `album-glass` default theme, built-in same-origin `/wisp/` relay.
 - **`profiles/demo.json`**: official `demo.amdl.dev` configuration backed by `amdl-demo-builds` R2 bucket with 4-step privacy & relay walkthrough, `main` (default) / `stable` / `rc` channels, pre-filled demo wrapper URL, and `seedConfig`.
 
-### Desktop download links on amdl.dev
+### Desktop download links and README badges on amdl.dev
 
 The official `amdl-demo` deployment also handles `amdl.dev/dl/*` for the
-[desktop download table](../../README.md#quick-start). The rest of the site
-stays on GitHub Pages. Personal deployments do not register this route.
+[desktop download table](../../README.md#quick-start) and `amdl.dev/badge/*`
+for the dynamic README status badges (`release.svg`, `downloads.svg`, `go.svg`,
+and `ci.svg`). The rest of the site stays on GitHub Pages. Personal deployments
+do not register these routes.
 
 The Worker uses a HEAD request to read GitHub's latest stable tag, then
 redirects to the versioned release asset. GitHub serves the file. If the
 lookup fails or returns an unexpected tag, the browser opens the latest
 release page. Unknown package names return 404.
 
+Dynamic README badges are rendered in GitHub Actions via
+`node workers/web/publish.mjs --profile demo publish-badges` and stored in R2
+under `v1/badges/<name>.svg`. The Worker serves them from edge cache and R2
+(`Cache-Control: public, max-age=300, s-maxage=300`) without calling the GitHub
+API at request time, while `publish-badges` purges the Cloudflare edge cache
+immediately after uploading. Static badges (`UI` and `License`) live directly
+in `docs/assets/`.
+
 When changing the package names or adding shortcuts, update both READMEs
 and the router together. Check the route with
 `AMDL_WEB_PROFILE=demo npm run dry-run` from this directory. After deploying
 the Worker, verify that `curl -fsSIL https://amdl.dev/dl/win-x64` ends at the
 expected GitHub attachment before publishing the new links.
+
+### Desktop `main` update channel on amdl.dev
+
+The official `amdl-demo` deployment also owns `amdl.dev/updates/desktop/*` to
+serve the desktop `main` update feed from the shared `amdl-demo-builds` R2
+bucket under an isolated `desktop/` prefix (separate from Web Demo's `v1/`
+objects and never registered on self-hosted instances):
+
+- **Manifests (`GET`/`HEAD`):** `https://amdl.dev/updates/desktop/main/update-<target>.json`
+  for `darwin-arm64` and `linux-amd64`, rendered from `desktop/main/index.json`
+  with 60 s edge caching (`caches.default`), active Zone Purge on publish, and
+  `Cache-Control: public, max-age=0, must-revalidate` to clients.
+- **Archives (`GET`/`HEAD`):** `https://amdl.dev/updates/desktop/builds/<full-sha>/amdl-desktop-<version>-<target>.tar.gz`
+  served directly from R2 with `Cache-Control: public, max-age=31536000, immutable, no-transform`.
+
+Publish from the repository root using `cf` credentials already in the
+environment (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `GH_TOKEN`):
+
+```bash
+# Normal main build (reads staged/main-desktop-macOS-arm64 and staged/main-desktop-Linux-amd64)
+VERSION="v2.8.2-main.763.g4da745a4" \
+GITHUB_SHA="<40-char-sha>" \
+GITHUB_REPOSITORY="AMDL-Web/apple-music-downloader" \
+  node workers/web/publish-desktop.mjs
+
+# Promote a published GitHub Release (vX.Y.Z or vX.Y.Z-rc.N) without uploading archives
+RELEASE=true \
+VERSION="v2.8.2-rc.1" \
+GITHUB_SHA="<40-char-sha>" \
+GITHUB_REPOSITORY="AMDL-Web/apple-music-downloader" \
+  node workers/web/publish-desktop.mjs
+
+# Preview expired archives. Only the serialized publisher performs cleanup.
+node workers/web/publish-desktop.mjs cleanup
+```
+
+`publish-desktop.mjs` validates both archives and MyGo signature fields before
+uploading, adds concise git commit notes since the previous `main` build,
+uploads archives before atomically switching `desktop/main/index.json` in a
+single R2 PUT, rejects stale out-of-order rollbacks, stays idempotent on
+retries, and retains superseded `main` archives for 7 days without ever
+deleting the currently active build. Only run writes inside the
+`amdl-desktop-main-r2` concurrency group. Retrying an already published build
+repeats cache invalidation and expiry cleanup without rewriting its packages.
+If a release overtakes an in-flight descendant, Main rebuilds that commit once
+with a fresh version and signatures. A second collision fails visibly.
+Snapshots include the same bounded release history as RCs so upgrades across
+breaking releases require manual confirmation.
 
 ## Tests
 

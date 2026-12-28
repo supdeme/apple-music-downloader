@@ -44,11 +44,15 @@ func mygoUserAgent() string {
 
 var errGitHubRateLimit = errors.New("GitHub API rate limit exceeded")
 
-// ReleaseURL returns the GitHub release page for version, or the repository's
-// releases index when version is empty.
+// ReleaseURL returns the GitHub release page for version, the commit page for
+// Main builds (never fabricating a fake /releases/tag/ link), or the
+// repository's releases index when version is empty.
 func ReleaseURL(repo, version string) string {
 	if repo == "" {
 		repo = DefaultRepo
+	}
+	if commit, ok := ParseMainVersion(version); ok {
+		return CommitURL(repo, commit)
 	}
 	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
 	if v == "" {
@@ -181,6 +185,15 @@ type githubAsset struct {
 	BrowserDownloadURL string `json:"browser_download_url"`
 }
 
+// RC builds can be published out of SemVer order. A publication timestamp
+// selects a candidate, while commit ancestry determines eligibility.
+func newerRelease(date time.Time, tag string, other time.Time, otherTag string) bool {
+	if !date.Equal(other) {
+		return date.After(other)
+	}
+	return CompareVersions(tag, otherTag) > 0
+}
+
 type githubRelease struct {
 	TagName     string        `json:"tag_name"`
 	HTMLURL     string        `json:"html_url"`
@@ -189,6 +202,33 @@ type githubRelease struct {
 	Prerelease  bool          `json:"prerelease"`
 	PublishedAt time.Time     `json:"published_at"`
 	Assets      []githubAsset `json:"assets"`
+}
+
+// A hundred releases with all desktop assets exceed the response limit.
+// Keep the same search depth, but stop at the first compatible page.
+func latestCompatibleRelease(ctx context.Context, hc *http.Client, api, repo string, compatible func(*githubRelease) bool) (*githubRelease, error) {
+	const pageSize = 20
+	for page := 1; page <= 100/pageSize; page++ {
+		u := fmt.Sprintf("%s/repos/%s/releases?per_page=%d&page=%d", api, repo, pageSize, page)
+		var list []githubRelease
+		if err := getGitHubJSON(ctx, hc, u, &list); err != nil {
+			return nil, err
+		}
+		var best *githubRelease
+		for i := range list {
+			r := &list[i]
+			if r.Draft || r.TagName == "" || IsDevVersion(r.TagName) || !compatible(r) {
+				continue
+			}
+			if best == nil || newerRelease(r.PublishedAt, r.TagName, best.PublishedAt, best.TagName) {
+				best = r
+			}
+		}
+		if best != nil || len(list) < pageSize {
+			return best, nil
+		}
+	}
+	return nil, nil
 }
 
 func manifestAssetName(goos, goarch string) string {
@@ -233,6 +273,46 @@ func hasDesktopAssetForTarget(assets []githubAsset, goos, goarch string) bool {
 	return false
 }
 
+// selectDownloadAssetURL picks the best direct package download URL for
+// goos/goarch from a GitHub Release's assets (preferring .deb on Linux, .dmg
+// on macOS, and installer .exe on Windows, falling back to portable archives).
+func selectDownloadAssetURL(assets []githubAsset, goos, goarch string) string {
+	var primary, fallback string
+	for _, a := range assets {
+		raw := strings.TrimSpace(a.BrowserDownloadURL)
+		if raw == "" {
+			continue
+		}
+		u, err := url.Parse(raw)
+		if err != nil || requireHTTPSOrLoopback(u) != nil {
+			continue
+		}
+		name := a.Name
+		switch goos {
+		case "linux":
+			if strings.HasPrefix(name, "amdl-desktop_") && strings.HasSuffix(name, "_"+goarch+".deb") {
+				primary = raw
+			} else if strings.HasPrefix(name, "amdl-desktop-") && strings.HasSuffix(name, "-linux-"+goarch+".tar.gz") && fallback == "" {
+				fallback = raw
+			}
+		case "darwin":
+			if strings.HasPrefix(name, "amdl-desktop-") && strings.HasSuffix(name, "-"+goarch+".dmg") {
+				primary = raw
+			}
+		case "windows":
+			if strings.HasPrefix(name, "amdl-desktop-setup-") && strings.HasSuffix(name, "-"+goarch+".exe") {
+				primary = raw
+			} else if strings.HasPrefix(name, "amdl-desktop-") && strings.HasSuffix(name, "-windows-"+goarch+".tar.gz") && fallback == "" {
+				fallback = raw
+			}
+		}
+	}
+	if primary != "" {
+		return primary
+	}
+	return fallback
+}
+
 // FetchGitHubReleaseNotes fetches the markdown body and HTML URL for a tagged
 // GitHub release (e.g. "2.7.0" -> tag "v2.7.0"). Used as a best-effort fallback
 // when a signed update manifest has no embedded release notes.
@@ -269,7 +349,7 @@ func FetchGitHubReleaseNotes(ctx context.Context, hc *http.Client, apiBase, repo
 // CheckGitHubRelease checks GitHub Releases for a version newer than current
 // that ships desktop assets for the running OS/architecture, without requiring
 // an installed signing key or writable install directory. The returned Release
-// has a nil Install function, so the UI offers opening the release page instead
+// has a nil Prepare function, so the UI offers opening the release page instead
 // of installing in place.
 func CheckGitHubRelease(ctx context.Context, hc *http.Client, apiBase, repo, current string, prereleases bool) (*Release, error) {
 	return CheckGitHubReleaseForTarget(ctx, hc, apiBase, repo, current, prereleases, runtime.GOOS, runtime.GOARCH)
@@ -285,10 +365,18 @@ func CheckGitHubReleaseForTarget(ctx context.Context, hc *http.Client, apiBase, 
 	if apiBase == "" || strings.TrimSuffix(apiBase, "/") == DefaultGitHubAPI {
 		downloadBase = DefaultGitHubBase
 	}
-	return checkGitHubReleaseForTarget(ctx, hc, apiBase, downloadBase, repo, current, prereleases, goos, goarch)
+	return checkGitHubReleaseForTarget(ctx, hc, apiBase, downloadBase, repo, current, releaseSelection{includeRC: prereleases}, goos, goarch)
 }
 
-func checkGitHubReleaseForTarget(ctx context.Context, hc *http.Client, apiBase, downloadBase, repo, current string, prereleases bool, goos, goarch string) (*Release, error) {
+// Existing RC subscriptions also receive stable releases. When choosing
+// RC explicitly, probe its own latest build first, so a newer stable
+// release cannot hide a downgrade. Keep the platform fallback to stable.
+type releaseSelection struct {
+	includeRC bool
+	preferRC  bool
+}
+
+func checkGitHubReleaseForTarget(ctx context.Context, hc *http.Client, apiBase, downloadBase, repo, current string, selection releaseSelection, goos, goarch string) (*Release, error) {
 	if hc == nil {
 		hc = &http.Client{Timeout: checkTimeout}
 	}
@@ -315,12 +403,12 @@ func checkGitHubReleaseForTarget(ctx context.Context, hc *http.Client, apiBase, 
 	}
 
 	var best *githubRelease
-	if !prereleases {
+	if !selection.includeRC {
 		u := fmt.Sprintf("%s/repos/%s/releases/latest", apiBase, repo)
 		var r githubRelease
 		if err := getGitHubJSON(ctx, hc, u, &r); err != nil {
 			if errors.Is(err, errGitHubRateLimit) && downloadBase != "" {
-				return checkGitHubReleaseFromWeb(ctx, hc, downloadBase, repo, current, false, goos, goarch)
+				return checkGitHubReleaseFromWeb(ctx, hc, downloadBase, repo, current, releaseSelection{}, goos, goarch)
 			}
 			return nil, err
 		}
@@ -328,29 +416,22 @@ func checkGitHubReleaseForTarget(ctx context.Context, hc *http.Client, apiBase, 
 			best = &r
 		}
 	} else {
-		u := fmt.Sprintf("%s/repos/%s/releases?per_page=100", apiBase, repo)
-		var list []githubRelease
-		if err := getGitHubJSON(ctx, hc, u, &list); err != nil {
+		var err error
+		best, err = latestCompatibleRelease(ctx, hc, apiBase, repo, func(r *githubRelease) bool {
+			return (!selection.preferRC || isPrerelease(r.TagName)) && compatible(r)
+		})
+		if err != nil {
 			if errors.Is(err, errGitHubRateLimit) && downloadBase != "" {
-				return checkGitHubReleaseFromWeb(ctx, hc, downloadBase, repo, current, true, goos, goarch)
+				return checkGitHubReleaseFromWeb(ctx, hc, downloadBase, repo, current, selection, goos, goarch)
 			}
 			return nil, err
-		}
-		for i := range list {
-			r := &list[i]
-			if r.Draft || r.TagName == "" || IsDevVersion(r.TagName) || !compatible(r) {
-				continue
-			}
-			if best == nil || CompareVersions(r.TagName, best.TagName) > 0 {
-				best = r
-			}
 		}
 		if best == nil {
 			latestURL := fmt.Sprintf("%s/repos/%s/releases/latest", apiBase, repo)
 			var r githubRelease
 			if err := getGitHubJSON(ctx, hc, latestURL, &r); err != nil {
 				if errors.Is(err, errGitHubRateLimit) && downloadBase != "" {
-					return checkGitHubReleaseFromWeb(ctx, hc, downloadBase, repo, current, false, goos, goarch)
+					return checkGitHubReleaseFromWeb(ctx, hc, downloadBase, repo, current, releaseSelection{}, goos, goarch)
 				}
 				return nil, err
 			}
@@ -363,6 +444,7 @@ func checkGitHubReleaseForTarget(ctx context.Context, hc *http.Client, apiBase, 
 		return nil, nil
 	}
 	ver := strings.TrimPrefix(strings.TrimSpace(best.TagName), "v")
+	recordFeedVersion(ctx, ver)
 	if !IsDevVersion(current) && CompareVersions(ver, current) <= 0 {
 		return nil, nil
 	}
@@ -371,17 +453,18 @@ func checkGitHubReleaseForTarget(ctx context.Context, hc *http.Client, apiBase, 
 		relURL = ReleaseURL(repo, ver)
 	}
 	return &Release{
-		Version:    ver,
-		Notes:      best.Body,
-		Date:       best.PublishedAt,
-		ReleaseURL: relURL,
+		Version:     ver,
+		Notes:       best.Body,
+		Date:        best.PublishedAt,
+		ReleaseURL:  relURL,
+		DownloadURL: selectDownloadAssetURL(best.Assets, goos, goarch),
 	}, nil
 }
 
 // checkGitHubReleaseFromWeb resolves releases through github.com web endpoints
 // (releases.atom and /releases/latest redirects), which are not subject to the
 // 60 req/hr unauthenticated api.github.com IP quota.
-func checkGitHubReleaseFromWeb(ctx context.Context, hc *http.Client, downloadBase, repo, current string, prereleases bool, goos, goarch string) (*Release, error) {
+func checkGitHubReleaseFromWeb(ctx context.Context, hc *http.Client, downloadBase, repo, current string, selection releaseSelection, goos, goarch string) (*Release, error) {
 	manifestName := manifestAssetName(goos, goarch)
 	webClient := *hc
 	webClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
@@ -395,17 +478,17 @@ func checkGitHubReleaseFromWeb(ctx context.Context, hc *http.Client, downloadBas
 		return http.ErrUseLastResponse
 	}
 
-	if prereleases {
+	if selection.includeRC {
 		atomURL := fmt.Sprintf("%s/%s/releases.atom", downloadBase, repo)
 		entries, err := fetchReleasesAtom(ctx, &webClient, atomURL)
 		if err != nil {
 			return nil, err
 		}
 		for _, entry := range entries {
-			ver := strings.TrimPrefix(strings.TrimSpace(entry.Tag), "v")
-			if !IsDevVersion(current) && CompareVersions(ver, current) <= 0 {
-				break
+			if selection.preferRC && !isPrerelease(entry.Tag) {
+				continue
 			}
+			ver := strings.TrimPrefix(strings.TrimSpace(entry.Tag), "v")
 			manifestURL := tagAssetURL(downloadBase, repo, entry.Tag, manifestName)
 			exists, err := assetExists(ctx, &noRedirectClient, manifestURL)
 			if err != nil {
@@ -413,6 +496,10 @@ func checkGitHubReleaseFromWeb(ctx context.Context, hc *http.Client, downloadBas
 			}
 			if !exists {
 				continue
+			}
+			recordFeedVersion(ctx, ver)
+			if !IsDevVersion(current) && CompareVersions(ver, current) <= 0 {
+				return nil, nil
 			}
 			relURL := entry.Link
 			if relURL == "" {
@@ -431,6 +518,7 @@ func checkGitHubReleaseFromWeb(ctx context.Context, hc *http.Client, downloadBas
 		return nil, err
 	}
 	ver := strings.TrimPrefix(strings.TrimSpace(latestTag), "v")
+	recordFeedVersion(ctx, ver)
 	if !IsDevVersion(current) && CompareVersions(ver, current) <= 0 {
 		return nil, nil
 	}
@@ -445,13 +533,14 @@ func checkGitHubReleaseFromWeb(ctx context.Context, hc *http.Client, downloadBas
 }
 
 // githubUpdateSource implements mygo.UpdateSource so signed prerelease checks
-// select the highest-version GitHub Release that actually ships
+// select the latest published GitHub Release that actually ships
 // update-<goos>-<goarch>.json instead of failing with HTTP 404 when a newer RC
 // omits the running architecture. Prerelease checks read github.com's public
 // releases.atom feed first to avoid unauthenticated api.github.com IP rate
 // limits (60 req/hr), falling back to the REST API only if the Atom feed is
 // unavailable.
 type githubUpdateSource struct {
+	preferRC     bool
 	client       *http.Client
 	apiClient    *http.Client
 	apiBase      string
@@ -508,6 +597,14 @@ func (s *githubUpdateSource) releasesAtomURL() string {
 }
 
 func (s *githubUpdateSource) Manifest(ctx context.Context, prereleases bool) (io.ReadCloser, error) {
+	rc, err := s.manifest(ctx, prereleases)
+	if err != nil {
+		return nil, err
+	}
+	return peekManifestVersion(ctx, rc)
+}
+
+func (s *githubUpdateSource) manifest(ctx context.Context, prereleases bool) (io.ReadCloser, error) {
 	manifestName := manifestAssetName(s.goos, s.goarch)
 	if !prereleases {
 		return s.Open(ctx, s.latestManifestURL(manifestName))
@@ -516,6 +613,9 @@ func (s *githubUpdateSource) Manifest(ctx context.Context, prereleases bool) (io
 	entries, err := fetchReleasesAtom(ctx, s.apiClient, s.releasesAtomURL())
 	if err == nil && len(entries) > 0 {
 		for _, entry := range entries {
+			if s.preferRC && !isPrerelease(entry.Tag) {
+				continue
+			}
 			manifestURL := tagAssetURL(s.downloadBase, s.repo, entry.Tag, manifestName)
 			rc, ok, openErr := s.open(ctx, manifestURL, true)
 			if openErr != nil {
@@ -535,36 +635,19 @@ func (s *githubUpdateSource) Manifest(ctx context.Context, prereleases bool) (io
 }
 
 func (s *githubUpdateSource) manifestFromAPI(ctx context.Context, manifestName string) (io.ReadCloser, error) {
-	u := fmt.Sprintf("%s/repos/%s/releases?per_page=100", s.apiBase, s.repo)
-	var list []githubRelease
-	if err := getGitHubJSON(ctx, s.apiClient, u, &list); err != nil {
+	best, err := latestCompatibleRelease(ctx, s.apiClient, s.apiBase, s.repo, func(r *githubRelease) bool {
+		_, ok := findAssetURL(r.Assets, manifestName)
+		return ok && (!s.preferRC || isPrerelease(r.TagName))
+	})
+	if err != nil {
 		return nil, err
-	}
-
-	var (
-		best    *githubRelease
-		bestURL string
-	)
-	for i := range list {
-		r := &list[i]
-		if r.Draft || r.TagName == "" || IsDevVersion(r.TagName) {
-			continue
-		}
-		assetURL, ok := findAssetURL(r.Assets, manifestName)
-		if !ok {
-			continue
-		}
-		if best == nil || CompareVersions(r.TagName, best.TagName) > 0 {
-			best = r
-			if assetURL != "" {
-				bestURL = assetURL
-			} else {
-				bestURL = tagAssetURL(s.downloadBase, s.repo, r.TagName, manifestName)
-			}
-		}
 	}
 	if best == nil {
 		return s.Open(ctx, s.latestManifestURL(manifestName))
+	}
+	bestURL, _ := findAssetURL(best.Assets, manifestName)
+	if bestURL == "" {
+		bestURL = tagAssetURL(s.downloadBase, s.repo, best.TagName, manifestName)
 	}
 	return s.Open(ctx, bestURL)
 }
@@ -720,7 +803,7 @@ func parseReleasesAtom(r io.Reader) ([]atomRelease, error) {
 		})
 	}
 	sort.SliceStable(out, func(i, j int) bool {
-		return CompareVersions(out[i].Tag, out[j].Tag) > 0
+		return newerRelease(out[i].Updated, out[i].Tag, out[j].Updated, out[j].Tag)
 	})
 	return out, nil
 }

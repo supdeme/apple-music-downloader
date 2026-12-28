@@ -385,31 +385,29 @@ func (a *App) serverState() serverStatus {
 
 // updateSlot shows a compact card above the connection card when an
 // unskipped desktop update is available or installed and waiting for a
-// restart. Clicking opens Settings → Updates.
+// restart. Desktop release notes open over the current screen.
 func (a *App) updateSlot() {
 	type updateKey struct {
-		title     string
-		sub       string
-		breaking  bool
-		available bool
-		demo      bool
+		title    string
+		sub      string
+		breaking bool
+		demo     bool
 	}
 	readKey := func() (updateKey, bool) {
 		_ = a.sig.revUpdater.Get()
 		if u := a.Updater; u != nil && u.HasPrompt() {
 			title, sub := locales.SidebarUpdateAvailable(), ""
 			breaking := u.IsBreakingUpdate()
-			available := u.State == updater.PhaseAvailable && u.Available != nil
 			if u.State == updater.PhaseReadyToRestart {
 				title = locales.SidebarUpdateReady()
-				sub = locales.SidebarRestartForVersion(u.Installed)
+				sub = locales.SidebarRestartForVersion(updater.DisplayLabel(u.Installed))
 			} else if u.Available != nil {
 				if breaking {
 					title = locales.SidebarBreakingUpdate()
 				}
-				sub = "v" + u.Available.Version
+				sub = updater.DisplayLabel(u.Available.Version)
 			}
-			return updateKey{title: title, sub: sub, breaking: breaking, available: available}, true
+			return updateKey{title: title, sub: sub, breaking: breaking}, true
 		}
 		if d := a.BrowserDemo; d != nil && d.AvailableUpdate != nil {
 			if upd := d.AvailableUpdate(); upd != nil && upd.Version != "" {
@@ -454,17 +452,16 @@ func (a *App) updateSlot() {
 					if uk.demo {
 						a.GoSettings("connection")
 					} else {
-						a.GoSettings("updates")
-						if uk.available {
-							a.OpenUpdateNotes()
+						a.OpenUpdateNotes()
+					}
+				})
+				if uk.demo {
+					card.OnHover(func(in bool) {
+						if in {
+							a.warmSettings()
 						}
-					}
-				})
-				card.OnHover(func(in bool) {
-					if in {
-						a.warmSettings()
-					}
-				})
+					})
+				}
 				card.Children(func() {
 					ui.Box().Style(style.Width(30), style.Height(30), style.Radius(radiusInner), style.Background(badgeBg), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
 						ui.Icon(ic).Style(style.FontSize(15), style.TextColor(iconFg))
@@ -717,6 +714,7 @@ func (a *App) nowCard(j *store.Job) {
 			}
 			p := jobPalette(cur, false)
 			return widgets.Cover{
+				Image:           a.Art.Preview(cur.ArtworkURL),
 				ArtTemplate:     cur.ArtworkURL,
 				ArtPx:           80,
 				HoldArt:         a.holdArt,
@@ -729,7 +727,12 @@ func (a *App) nowCard(j *store.Job) {
 				Color:           1,
 			}
 		})
-		a.flySourceCoverShown(cover, "now:"+j.ID, radiusInner)
+		a.flySourceCoverShown(cover, "now:"+j.ID, radiusInner, func() string {
+			if cur := a.Store.Job(j.ID); cur != nil {
+				return cur.ArtworkURL
+			}
+			return j.ArtworkURL
+		})
 		ui.Column().Style(style.Grow(1), style.Shrink(1), style.MinWidth(0), style.Gap(2)).Children(func() {
 			ui.Text(func() string {
 				_ = a.sig.revJobStatus.Get()

@@ -1,9 +1,9 @@
-//go:build !js
+//go:build !js && !race
 
 package ui
 
 import (
-	"context"
+	"reflect"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -83,9 +83,9 @@ AMDL 3.0.0 升级了配置结构并引入桌面端内置结构化发版日志。
 - 修复混合 DPI 显示器下托盘图标偶发缩放异常（#704）。
 `,
 			ReleaseURL: "https://github.com/AMDL-Web/apple-music-downloader/releases/tag/v3.0.0",
-			Install:    func(context.Context, func(int64, int64)) error { return nil },
 		}
 		u.AutoInstallBlocked = true
+		gpuUpdateInstaller(u.Available)
 		a.Updater = u
 		a.GoSettings("updates")
 		a.OpenUpdateNotes()
@@ -104,5 +104,61 @@ AMDL 3.0.0 升级了配置结构并引入桌面端内置结构化发版日志。
 			Theme:       theme,
 		})
 		tt.Close()
+	}
+
+	if sess.wantSuite("desktop", []string{"core", "settings", "updates"}, "settings-updates-channels-1280") {
+		a, _ := newTestApp(remoteSettings())
+		a.Theme = theme
+		// The same probe runs against the pre-channel revision. Only that
+		// revision lacks these fields and renders the old prerelease switch.
+		setChannel := func(dst any, field string) {
+			if v := reflect.ValueOf(dst).Elem().FieldByName(field); v.IsValid() {
+				v.SetString("main")
+			}
+		}
+		setChannel(&a.Settings, "UpdateChannel")
+		a.Store.Conn.Phase = client.Live
+		a.Store.Server.Read = gpuDiffFixedNow
+		u := updater.New(func(fn func()) { fn() }, updater.Deps{
+			Enabled:        func() bool { return true },
+			CurrentVersion: func() string { return "2.8.2-main.763.g4da745a4" },
+		})
+		sess.t.Cleanup(u.Close)
+		prefs := updater.Preferences{AutoCheck: true}
+		setChannel(&prefs, "Channel")
+		u.ApplyPreferences(prefs)
+		u.State = updater.PhaseAvailable
+		u.Available = &updater.Release{
+			Version: "2.8.2-rc.1.main.766.g560fe9bf",
+			Date:    time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC),
+		}
+		gpuUpdateInstaller(u.Available)
+		a.Updater = u
+		a.GoSettings("updates")
+
+		tt := ui.NewTester(a.View, 1280, 800)
+		gpuDiffConfigureTester(tt, theme, scale, true)
+		gpuDiffSettle(tt, 6)
+		sess.capture(tt, gpuDiffCaptureOpts{
+			ID:          "settings-updates-channels-1280",
+			Group:       "desktop",
+			Kind:        "screen",
+			Tags:        []string{"core", "settings", "updates"},
+			Description: "Desktop 1280x800 Settings -> Updates with Stable/RC/Main channel selector and Main build status",
+			Width:       1280,
+			Height:      800,
+			Theme:       theme,
+		})
+		tt.Close()
+	}
+}
+
+// The same probe runs against the older, immediate-install API.
+func gpuUpdateInstaller(r *updater.Release) {
+	for _, name := range []string{"Prepare", "Install"} {
+		if f := reflect.ValueOf(r).Elem().FieldByName(name); f.IsValid() {
+			f.Set(reflect.MakeFunc(f.Type(), func([]reflect.Value) []reflect.Value { panic("visual probe cannot install") }))
+			return
+		}
 	}
 }
