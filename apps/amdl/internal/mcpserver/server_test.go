@@ -735,6 +735,58 @@ func TestLibraryRecordToolsReachTheirRoutes(t *testing.T) {
 	}
 }
 
+func TestLibraryCheckToolKeepsTheRequestedID(t *testing.T) {
+	t.Parallel()
+	s := connect(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("check_id") == "7" {
+			fmt.Fprint(w, `{"check":{"id":7,"checked":12}}`)
+			return
+		}
+		// Legacy servers return the latest check even for an unknown ID.
+		fmt.Fprint(w, `{"check":{"id":8,"checked":37}}`)
+	}))
+	for _, tc := range []struct {
+		args map[string]any
+		want float64
+	}{{map[string]any{}, 8}, {map[string]any{"check_id": 7}, 7}} {
+		out, isErr := s.call(t, "get_library_check", tc.args)
+		check, _ := out["check"].(map[string]any)
+		if isErr || check["id"] != tc.want {
+			t.Errorf("get_library_check(%v) = %v", tc.args, out)
+		}
+	}
+	out, isErr := s.call(t, "get_library_check", map[string]any{"check_id": 9})
+	apiErr, _ := out["error"].(map[string]any)
+	if !isErr || apiErr["code"] != "resource_not_found" || out["check"] != nil {
+		t.Errorf("wrong check returned for missing ID: %v", out)
+	}
+}
+
+func TestResetResourcePreservesOverwriteConfirmation(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	s := connect(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var body map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		if string(body["replace_slots"]) != "[]" {
+			t.Errorf("expected an explicit empty selection, got %s", body["replace_slots"])
+		}
+		w.WriteHeader(http.StatusConflict)
+		fmt.Fprint(w, `{"error":{"code":"overwrite_changed","message":"review again"}}`)
+	}))
+	args := map[string]any{"kind": "albums", "id": "7", "what": "audio", "replace_slots": nil}
+	if out, bad := s.call(t, "reset_resource", args); !bad || errorOf(t, out)["code"] != "invalid_request" || calls.Load() != 0 {
+		t.Errorf("null selection = %v, calls = %d, want rejection before sending", out, calls.Load())
+	}
+	args["replace_slots"] = []string{}
+	if out, bad := s.call(t, "reset_resource", args); !bad || errorOf(t, out)["code"] != "overwrite_changed" || calls.Load() != 1 {
+		t.Errorf("empty selection = %v, calls = %d, want conflict without retry", out, calls.Load())
+	}
+}
+
 func TestAccountToolsTakeARegionAndReachTheirRoutes(t *testing.T) {
 	t.Parallel()
 	var mu sync.Mutex

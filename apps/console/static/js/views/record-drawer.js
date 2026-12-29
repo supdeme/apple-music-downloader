@@ -15,8 +15,9 @@ import { useCloudAccounts, useStatus } from '../ui/system-status.js';
 import { html, useState, useEffect, useRef } from '../ui/preact.js';
 import { getRecord, pauseRecord, resumeRecord, resetRecord, repairRecordALAC, deleteRecord, downloadRecord, listDownloads } from '../api.js';
 import { alacRepairRemoteActive } from '../lib/settings.js';
+import { isCheckFinished } from '../lib/library-actions.js';
 import { artPalette, paletteStyle, artWidths, trackLength, count } from '../lib/format.js';
-import { recordTitle, recordSub, recordArt, recordPalette, recordView, trackState, slotQuality, audioView, slotStates, hasExtraSlots, extraCodecs, runSlot, recordHasWork, trackCountText, kindWord, commonQuality, resetNote, retryScope } from '../lib/records.js';
+import { recordTitle, recordSub, recordArt, recordPalette, recordView, trackState, slotQuality, audioView, slotStates, hasExtraSlots, extraCodecs, runSlot, recordHasWork, trackCountText, kindWord, commonQuality, resetNote, retryScope, replacementSlots, replacementNote } from '../lib/records.js';
 import { slotChoices, CHOICE_LABEL } from '../lib/download-ask.js';
 import { alacDamageView, codecFallbackView, fallbackSummary } from '../lib/status.js';
 import { buildHash } from '../lib/route.js';
@@ -75,7 +76,7 @@ function useRecord(app, kind, id) {
       const mine = batch.some(
         (m) =>
           ((m.type === 'resource_updated' || m.type === 'resource_deleted') && m.resource_kind === res && m.resource_id === id) ||
-          (m.type === 'check_updated' && m.check && m.check.finished_at) ||
+          (m.type === 'check_updated' && isCheckFinished(m.check)) ||
           (m.type === 'download_upserted' && m.job && m.job.resource && m.job.resource.id === id),
       );
       if (!mine) return;
@@ -138,7 +139,7 @@ export function RecordDrawer({ record: ref, onClose }) {
             ? html`<${ErrorNote} title="Couldn't load this record" error=${error} onRetry=${reload} />`
             : !record
               ? html`<h2 id="drawer-title" class="sr-only">Loading</h2><${SkeletonRows} n=${8} kind="track" />`
-              : html`<${RecordBody} upload=${canUpload ? () => setCloud({ kind, id, name: recordTitle(record) }) : null} kind=${kind} record=${record} runs=${runs} reload=${reload} onClose=${onClose} />`}
+              : html`<${RecordBody} key=${`${kind}/${id}`} upload=${canUpload ? () => setCloud({ kind, id, name: recordTitle(record) }) : null} kind=${kind} record=${record} runs=${runs} reload=${reload} onClose=${onClose} />`}
       </div>
     </aside>
     ${cloud && cloud.kind === kind && cloud.id === id && html`<${CloudUploadDialog} accounts=${accounts} record=${cloud} onClose=${() => setCloud(null)} />`}
@@ -195,8 +196,14 @@ function RecordBody({ kind, record, runs, reload, onClose, upload }) {
     }
   };
   const reset = (scope) => act(`reset-${scope.what}`, () => resetRecord(kind, record.id, scope), (out) => resetNote(out, record, `Downloading “${name}” again`, scope.what));
-  const resetWhat = (what, songs) => reset(songs ? { what, songs } : { what });
-  const onReset = (what) => (what === 'audio' || what === 'all' ? setAsk({ what }) : resetWhat(what));
+  const resetWhat = (what, songs) => {
+    const scope = songs ? { what, songs } : { what };
+    if (what === 'audio' || what === 'all') {
+      scope.replace_slots = replacementSlots(record, scope);
+      if (!songs) return setAsk(scope);
+    }
+    return reset(scope);
+  };
   const addQuality = (codec) => act(`add-${codec}`, () => downloadRecord(kind, record.id, { codec }), `Adding ${CHOICE_LABEL[codec] || codec} to “${name}”`);
   const repairALAC = () =>
     act(
@@ -295,7 +302,7 @@ function RecordBody({ kind, record, runs, reload, onClose, upload }) {
           ${!active && !doneTracks && recordFailed(record)
             ? html`<${Button} variant="primary" icon="rotate" disabled=${Boolean(busy)} onClick=${() => reset(retryScope(kind, record))}>Retry</${Button}>`
             : !active && doneTracks
-              ? html`<${Button} icon="rotate" disabled=${Boolean(busy)} onClick=${() => onReset('audio')}>Download again</${Button}>`
+              ? html`<${Button} icon="rotate" disabled=${Boolean(busy)} onClick=${() => resetWhat('audio')}>Download again</${Button}>`
               : toggle}
           ${removeButton}
         </div>
@@ -306,7 +313,7 @@ function RecordBody({ kind, record, runs, reload, onClose, upload }) {
       </div>
     </${VideoRecord}>` : html`<div class="drawer-actions">
       <div class="drawer-actions-row">
-        <${MenuButton} className="record-reset" text="Reset" icon="rotate" label="Reset" title=${active ? 'Pause it first' : undefined} heading=${name} disabled=${Boolean(busy) || active} items=${RESET_ITEMS} onChoose=${onReset} />
+        <${MenuButton} className="record-reset" text="Reset" icon="rotate" label="Reset" title=${active ? 'Pause it first' : undefined} heading=${name} disabled=${Boolean(busy) || active} items=${RESET_ITEMS} onChoose=${resetWhat} />
         <${MenuButton}
               className="record-add"
               text="Add quality"
@@ -371,9 +378,9 @@ function RecordBody({ kind, record, runs, reload, onClose, upload }) {
           confirmLabel="Download again"
           busyLabel="Queueing…"
           busy=${busy.startsWith('reset')}
-          onConfirm=${() => resetWhat(ask.what).then(() => setAsk(null))}
+          onConfirm=${() => reset(ask).then(() => setAsk(null))}
           onCancel=${() => setAsk(null)}
-        >${isMV ? 'Replaces the downloaded file.' : doneTracks ? `Replaces the ${count(doneTracks)} downloaded ${doneTracks === 1 ? 'file' : 'files'} once each new copy is complete.` : 'Downloads every track again.'}</${ConfirmDialog}>`
+        >${isMV ? 'Replaces the downloaded file.' : replacementNote(ask.replace_slots.length)}</${ConfirmDialog}>`
       : null}
   </div>`;
 }

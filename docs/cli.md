@@ -51,10 +51,10 @@ by meaning.
 | `library get <id>`, `library playlist <id>`, `library summary` | `GET /library/albums/{id}`, `GET /library/playlists/{id}`, `GET /library/summary` | read |
 | `library add --urls [--codecs] [--now] [--include all\|albums\|singles\|live\|compilations\|appears_on\|raw]` | `POST /library/add` | write |
 | `library download <kind> <id> [--codec] [--songs] [--now]`, `library pause <kind> <id>`, `library resume <kind> <id>` | `POST /library/{kind}/{id}/download`, `…/pause`, `…/resume` | write |
-| `library reset <kind> <id> --what [--slot] [--songs] [--codecs] [--states]`, `library reset-all --what --filter <json> [--kind]` | `POST /library/{kind}/{id}/reset`, `POST /library/reset` | destructive |
+| `library reset <kind> <id> --what [--slot] [--songs] [--codecs] [--states] [--replace-slots]`, `library reset-all --what --filter <json> [--kind]` | `POST /library/{kind}/{id}/reset`, `POST /library/reset` | destructive |
 | `library repair-alac <kind> <id>` | `POST /library/{kind}/{id}/repair-alac` | write |
 | `library delete <kind> <id>` | `DELETE /library/{kind}/{id}` | destructive |
-| `library check [--kind --id] [--force] [--wait] [--timeout]`, `library check-status` | `POST`/`GET /library/check` | write, read |
+| `library check [--kind --id] [--force] [--wait] [--timeout]`, `library check-status [--check-id <id>]` | `POST`/`GET /library/check` | write, read |
 | `library pending list [--state]`, `library pending get <pending_id>`, `library pending retry <pending_id>`, `library pending delete <pending_id>` | `/library/pending`, `GET …/{pending_id}`, `…/{pending_id}/retry`, `DELETE …/{pending_id}` | read, read, write, destructive |
 | `library sync get`, `library sync reset [--account]` | `/library-sync`, `…/reset` | read, destructive |
 | `apple-library list <kind> [--account] [--sort] [--order] [--q] [--limit] [--offset]`, `apple-library tracks <playlist_id> [--account]`, `apple-library status` | `GET /apple-library/{kind}`, `…/playlists/{playlist_id}/tracks`, `…/status` | read |
@@ -133,8 +133,21 @@ with every track done answers `already_downloaded` and queues nothing, ignoring 
 carries a `hint` naming `library download <kind> <id> --codec <codec>`, which adds that quality
 as a second file. `library reset`
 downloads it again (`--what audio`), and `library check` then `library reset --what audio
---states missing` brings back files deleted outside amdl. `{kind}` is `albums` or
-`playlists`. `jobs list` is the history: one job per download.
+--states missing` brings back files deleted outside amdl. `{kind}` is `albums`,
+`playlists` or `music-videos`. `jobs list` shows one job per download.
+
+For an `audio` or `all` reset of one record, keep the track and slot filters and
+pass the files approved for replacement with `--replace-slots 101:main,102:aac`.
+Use `--replace-slots=` to allow no replacements. Omitting the flag keeps the
+legacy behavior without this check. If another existing file would be replaced,
+the reset stops with `overwrite_changed` (exit 4) before any changes. Review the
+files again and keep the guard on retries. The MCP tool `reset_resource` takes
+`replace_slots` as a string array, with `[]` for none. It rejects `null`.
+
+`hooks set` and `set_hook` keep omitted settings. For an existing webhook,
+`--job-types=` matches all job types, `--body=` restores the default JSON payload
+and `--secret=` clears the signing secret. In MCP, use `job_types: []` and empty
+strings for `body` and `secret`.
 
 ## Output
 
@@ -190,10 +203,20 @@ downloads it again (`--what audio`), and `library check` then `library reset --w
   catalog does not have the album or playlist in its storefront (with
   `amdl lookup <link>` and `amdl library delete <kind> <id>`), and `amdl jobs retry <job_id>`
   otherwise.
-- `library check` returns at once with the check just started. `--wait` follows it, asking
-  every second, until it is finished and prints `{check}` (`--timeout`, default `10m`; `0`
-  looks once; `wait_timeout` when it runs out). A check that ended `too_many_missing`
-  carries a `hint` with the command that repeats it with `--force`.
+- `library check`, `migrate scan` and `migrate run` return the initial status unless
+  given `--wait`. The CLI then polls once per second. The timeout starts after the
+  initial response and covers both the pauses and the status requests. It defaults
+  to `10m` for checks and `30m` for migrations. A value of `0` uses only the initial
+  response. When time runs out, the CLI prints the last known status and exits
+  with `wait_timeout` (8) without asking the backend to cancel the task.
+- `library check --wait` follows the ID it started and prints `{check}`. An
+  `interrupted` or `failed` check exits 7 even if it has no finish time.
+  A check that ended `too_many_missing` carries a `hint` with the command
+  that repeats it with `--force`.
+- `library check-status --check-id <id>` reads that same check later. Omit
+  `--check-id` for the running or latest check. If the requested check is
+  unavailable or an older server returns a different ID, both an explicit
+  lookup and a wait exit 3 with `resource_not_found`.
 
 ## Errors and exit statuses
 
@@ -210,8 +233,8 @@ to run next.
 | 4 | State conflict | the 409 codes |
 | 5 | Unavailable; retry later | 502, 503 and 504 codes, `server_unreachable`, `server_not_configured` |
 | 6 | Apple Music sign-in or auth failed | `authentication_failed`, `login_unsupported`, `wrapper_unauthorized` |
-| 7 | A waited-for job failed or was cancelled | `job_failed` |
-| 8 | The wait ended before the job did | `wait_timeout` |
+| 7 | The task failed, was cancelled or was interrupted | `job_failed`, `check_failed`, `migration_failed` |
+| 8 | The wait timed out | `wait_timeout` |
 | 10 | Confirmation needed; nothing was changed | `confirmation_required` |
 | 130 | Interrupted | |
 
@@ -225,13 +248,17 @@ and prints the batch, whose results carry `existing_job_id`.
   `accounts devices remove`, `config set`, `hooks delete`, `rules delete`, `migrate run`, and
   `wrapper logout`) ask `[y/N]` when stdin and stderr are a terminal and otherwise
   need `--yes`; without it they exit 10 before changing anything.
-- **`--dry-run`** on every command that changes something, except `mcp`, `tui`, and `serve`, prints
-  `{"method","url","body"}` and sends nothing; it needs no reachable server.
-  `service install` and `service uninstall` take it too and print their plan
-  (`{"dry_run":true,"action","manager","definition",…}`, with the command line, log and
-  config paths for `install`, its console URL with `<port>` for the free port the real
-  install picks and keeps, and a `note` that also says when a backend already runs on
-  the local files), writing and registering nothing.
+- **`--dry-run`** on API commands that change data prints `{"method","url","body"}`
+  without contacting the server. The preview uses the configured or recorded address
+  without checking its health and keeps account references as supplied. For example,
+  `amdl accounts delete jp --dry-run` shows `/api/v1/accounts/jp`. Only a live command
+  checks that the region names one active account and substitutes its ID.
+- **`service install --dry-run` and `service uninstall --dry-run`** print a plan
+  (`{"dry_run":true,"action","manager","definition",…}`) without writing files,
+  registering changes or contacting the backend. The install plan includes the command
+  line, log and config paths, and a console URL with `<port>` for an automatically
+  chosen port. If a local runtime file exists, the plan reports the recorded PID.
+  Use `amdl service status` to check whether that backend still runs.
 
 ## Which server
 
@@ -378,7 +405,7 @@ error. `set_config`, like `config set`, answers with the keys it set, `persisted
   `existing_job_id`. Pending links in a batch share one `resolve_timeout_s` deadline (0–60s, default 15s) polled via
   `GET /library/pending/{pending_id}` so resolved links return `job_id`/`job_ids` directly; pass `resolve_timeout_s: 0`
   (or follow up on a timed-out `pending_id`) with `get_library_pending`. `reset_resource` downloads a record again, `check_library` checks its
-  files on disk (read the result with `get_library_check`), and `list_library`, `get_resource`
+  files on disk (pass its `check.id` as `check_id` to `get_library_check`), and `list_library`, `get_resource`
   (an album), `list_library_playlists`, `get_library_playlist` and `get_library_summary` read the
   records. `download_resource` downloads a record now or adds a second quality with `codec`
   (`{status: queued, job}`, whose `job.id` `wait_for_job` follows), `pause_resource` and

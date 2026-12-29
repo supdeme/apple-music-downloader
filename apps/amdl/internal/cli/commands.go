@@ -206,7 +206,12 @@ func specFlags(fs *flag.FlagSet, op capability.Operation, positional []string) m
 	}
 	for _, f := range op.BodyFields() {
 		typ, _ := f.Schema["type"].(string)
-		if f.Name == "document" {
+		switch f.Name {
+		case "replace_slots":
+			f.Description = "Allow replacement of these <song_id>:<slot> files only (use --replace-slots= to allow none)"
+		case "job_types":
+			f.Description = "Limit the hook to these job types (use --job-types= to match all)"
+		case "document":
 			switch op.ID {
 			case "updateRule":
 				f.Description = ruleDocumentUsage
@@ -260,10 +265,8 @@ func passthrough(c capability.Capability) func(fs *flag.FlagSet) func(e *env, ar
 					values["document"] = doc
 				}
 			}
-			if !op.ExactAccount() {
-				if err := e.c.ResolveAccounts(e.ctx, values); err != nil {
-					return err
-				}
+			if err := e.resolveAccounts(op, values); err != nil {
+				return err
 			}
 			req, err := op.Build(values)
 			if err != nil {
