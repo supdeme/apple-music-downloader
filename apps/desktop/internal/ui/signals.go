@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"reflect"
 
 	"github.com/egoist/mygo/ui"
@@ -8,6 +10,7 @@ import (
 	"amdl/apps/desktop/internal/mode"
 	"amdl/apps/desktop/internal/store"
 	"amdl/apps/desktop/locales"
+	"amdl/internal/client"
 	"amdl/internal/domain"
 )
 
@@ -19,6 +22,7 @@ type appRuntimeSnap struct {
 	StartErr     string
 	Shared       string
 	ChosenLocale string
+	ConnGrace    bool
 }
 
 func configValEqual(a, b any) bool {
@@ -114,6 +118,9 @@ type appSignals struct {
 	revOmni            *ui.Signal[uint64]
 	revLibrary         *ui.Signal[uint64]
 	revServer          *ui.Signal[uint64]
+	revStatus          *ui.Signal[uint64]
+	serverStructHash   [32]byte
+	serverStructReady  bool
 	noLocalAccount     *ui.Signal[bool]
 	librarySyncBusy    *ui.Signal[bool]
 	syncMasterUnloaded *ui.Signal[bool]
@@ -131,6 +138,7 @@ type appSignals struct {
 	revDRM             *ui.Signal[uint64]
 	revCloud           *ui.Signal[uint64]
 	revRecognize       *ui.Signal[uint64]
+	revReplay          *ui.Signal[uint64]
 	cloudOpen          *ui.Signal[bool]
 
 	// Non-store domain revisions: Setup, Updater, and scoped per-feature UI
@@ -146,6 +154,7 @@ type appSignals struct {
 	revTune               *ui.Signal[uint64]
 	revSearchUI           *ui.Signal[uint64]
 	revLibraryUI          *ui.Signal[uint64]
+	revReplayUI           *ui.Signal[uint64]
 	revThemeDraft         *ui.Signal[uint64]
 	revWallpaper          *ui.Signal[uint64]
 	revWallpaperPresented *ui.Signal[uint64]
@@ -233,6 +242,7 @@ type appSignals struct {
 	tuneOpen           *ui.Signal[bool]
 	updateNotesOpen    *ui.Signal[bool]
 	wrapperConnectOpen *ui.Signal[bool]
+	replayShareOpen    *ui.Signal[bool]
 
 	fieldTxt         *ui.Signal[string]
 	fieldComposing   *ui.Signal[string]
@@ -268,6 +278,11 @@ func (a *App) ensureSignals() {
 	a.sig.revOmni = ui.NewSignal(uint64(1))
 	a.sig.revLibrary = ui.NewSignal(uint64(1))
 	a.sig.revServer = ui.NewSignal(uint64(1))
+	a.sig.revStatus = ui.NewSignal(uint64(1))
+	if a.Store != nil {
+		a.sig.serverStructHash = a.serverStructuralDigest()
+		a.sig.serverStructReady = true
+	}
 	a.sig.noLocalAccount = ui.NewSignal(a.computeLocalAccountMissing())
 	a.sig.librarySyncBusy = ui.NewSignal(a.computeLibrarySyncBusy())
 	a.sig.syncMasterUnloaded = ui.NewSignal(a.computeSyncMasterUnloaded())
@@ -285,6 +300,7 @@ func (a *App) ensureSignals() {
 	a.sig.revDRM = ui.NewSignal(uint64(1))
 	a.sig.revCloud = ui.NewSignal(uint64(1))
 	a.sig.revRecognize = ui.NewSignal(uint64(1))
+	a.sig.revReplay = ui.NewSignal(uint64(1))
 	a.sig.cloudOpen = ui.NewSignal(false)
 	a.sig.revSetup = ui.NewSignal(uint64(1))
 	a.sig.revUpdater = ui.NewSignal(uint64(1))
@@ -298,6 +314,7 @@ func (a *App) ensureSignals() {
 	a.sig.revNowHandoff = ui.NewSignal(uint64(1))
 	a.sig.revSearchUI = ui.NewSignal(uint64(1))
 	a.sig.revLibraryUI = ui.NewSignal(uint64(1))
+	a.sig.revReplayUI = ui.NewSignal(uint64(1))
 	a.sig.revThemeDraft = ui.NewSignal(uint64(1))
 	a.sig.revWallpaper = ui.NewSignal(uint64(1))
 	a.sig.revWallpaperPresented = ui.NewSignal(uint64(1))
@@ -356,6 +373,7 @@ func (a *App) ensureSignals() {
 	a.sig.tuneOpen = ui.NewSignal(a.tune.open)
 	a.sig.updateNotesOpen = ui.NewSignal(a.updateNotesOpen)
 	a.sig.wrapperConnectOpen = ui.NewSignal(a.wrapperConnect != nil && a.wrapperConnect.Open)
+	a.sig.replayShareOpen = ui.NewSignal(a.replay.shareOpen)
 
 	txt := a.fieldTxt
 	if a.Store != nil && txt == "" {
@@ -498,7 +516,8 @@ func (a *App) configVal(key string) any {
 
 func (a *App) snapshotAppRuntime() appRuntimeSnap {
 	snap := appRuntimeSnap{
-		Settings: a.Settings,
+		Settings:  a.Settings,
+		ConnGrace: a.inConnGrace(),
 	}
 	if a.Act != nil {
 		snap.Starting = a.Act.Starting()
@@ -514,6 +533,14 @@ func (a *App) syncSettingsConnGen() bool {
 		return false
 	}
 	gen := a.Store.ConnGen()
+	rgen := a.Store.ResetGen()
+	if a.lastResetGen == 0 {
+		a.lastResetGen = rgen
+	} else if a.lastResetGen != rgen {
+		a.lastResetGen = rgen
+		a.savedHomeView = nil
+		a.pendingScrolls = nil
+	}
 	e := &a.set.Edit
 	if e.ConnGen == 0 {
 		e.ConnGen = gen
@@ -522,8 +549,6 @@ func (a *App) syncSettingsConnGen() bool {
 	if e.ConnGen != gen {
 		e.ConnGen = gen
 		e.ResetForConnection()
-		a.savedHomeView = nil
-		a.pendingScrolls = nil
 		return true
 	}
 	return false
@@ -584,6 +609,7 @@ func (a *App) Sync() {
 		bumpSignal(a.sig.revTune)
 		bumpSignal(a.sig.revSearchUI)
 		bumpSignal(a.sig.revLibraryUI)
+		bumpSignal(a.sig.revReplayUI)
 		bumpSignal(a.sig.revWrapperConnect)
 	})
 }
@@ -604,7 +630,7 @@ func (a *App) SyncStore() {
 	if delta.Empty() {
 		return
 	}
-	if delta.Reset {
+	if delta.Reset || delta.Domains&store.DirtyConn != 0 {
 		if a.syncSettingsConnGen() {
 			bumpSignal(a.sig.revSettingsForm)
 		}
@@ -719,6 +745,7 @@ func (a *App) syncAppFields() {
 	}
 	a.sig.updateNotesOpen.Set(a.updateNotesOpen)
 	a.sig.wrapperConnectOpen.Set(a.wrapperConnect != nil && a.wrapperConnect.Open)
+	a.sig.replayShareOpen.Set(a.replay.shareOpen)
 	a.sig.appRuntime.Set(a.snapshotAppRuntime())
 	a.sig.copiedURL.Set(a.copiedURL)
 	a.sig.dropping.Set(a.dropping)
@@ -790,7 +817,10 @@ func (a *App) flushStoreDelta(delta store.DirtyDelta) {
 			bumpSignal(a.sig.revLibrary)
 		}
 		if mask&store.DirtyServer != 0 {
-			bumpSignal(a.sig.revServer)
+			bumpSignal(a.sig.revStatus)
+			if a.serverStructuralChanged() || delta.Reset {
+				bumpSignal(a.sig.revServer)
+			}
 			a.sig.noLocalAccount.Set(a.computeLocalAccountMissing())
 			a.sig.librarySyncBusy.Set(a.computeLibrarySyncBusy())
 			a.sig.syncMasterUnloaded.Set(a.computeSyncMasterUnloaded())
@@ -830,6 +860,9 @@ func (a *App) flushStoreDelta(delta store.DirtyDelta) {
 		}
 		if mask&store.DirtyRecognize != 0 {
 			bumpSignal(a.sig.revRecognize)
+		}
+		if mask&store.DirtyReplay != 0 {
+			bumpSignal(a.sig.revReplay)
 		}
 		if mask&store.DirtyServer != 0 && a.Store != nil && !a.Demo && a.BrowserDemo == nil {
 			a.Store.PrimeCloudActivity()
@@ -900,6 +933,120 @@ func (a *App) flushStoreDelta(delta store.DirtyDelta) {
 	})
 }
 
+// serverStructuralDigest hashes the non-telemetry portion of Store's server
+// state so periodic status-board telemetry ticks (Errors, Active samples,
+// System.Jobs/Pools/UptimeSeconds, Stats) update revStatus without waking the
+// ~30 unrelated RevServer() Show/Text bindings across Settings and Sidebar.
+func (a *App) serverStructuralDigest() [32]byte {
+	if a.Store == nil {
+		return [32]byte{}
+	}
+	s := a.Store
+	sv := &s.Server
+	var sysCopy *client.SystemInfo
+	if sv.System != nil {
+		cp := *sv.System
+		cp.UptimeSeconds = 0
+		cp.Jobs = struct {
+			Workers         int `json:"workers"`
+			Active          int `json:"active"`
+			QueueDepth      int `json:"queue_depth"`
+			QueueCapacity   int `json:"queue_capacity"`
+			RecoveryBacklog int `json:"recovery_backlog"`
+		}{}
+		cp.Pools = struct {
+			Downloads       int `json:"downloads"`
+			Decrypts        int `json:"decrypts"`
+			WrapperRequests int `json:"wrapper_requests"`
+		}{}
+		sysCopy = &cp
+	}
+	snap := struct {
+		ReadReady          bool
+		ServerInvSeq       uint64
+		ServerDirtyDomains store.ServerDomain
+		ServerStale        bool
+		ServerSystemStale  bool
+		AccountsInvSeq     uint64
+		AccountsStale      bool
+		AccountsKnown      bool
+		FailedDomains      store.ServerDomain
+		Health             *client.Health
+		HealthErr          string
+		System             *client.SystemInfo
+		SystemErr          string
+		Wrapper            *client.WrapperStatus
+		WrapperErr         string
+		Accounts           []client.Account
+		Sync               *client.LibrarySync
+		SyncErr            string
+		Hooks              *client.Hooks
+		HooksErr           string
+		HookPresets        []client.HookPreset
+		Rules              *client.Rules
+		RulesErr           string
+		RuleCatalog        []client.RuleProcessor
+		Startup            *store.Startup
+		StorageProbe       store.StorageProbeState
+		Upgrades           store.UpgradesState
+		UpgradesNeedsLoad  bool
+		UpgradesStale      bool
+		UpgradesPolling    bool
+		DeviceSlots        store.DeviceSlotsState
+		AccountSubs        map[string]store.AccountSubState
+		AccountChanging    bool
+	}{
+		ReadReady:          !sv.Read.IsZero(),
+		ServerInvSeq:       sv.InvSeq(),
+		ServerDirtyDomains: sv.DirtyDomains(),
+		ServerStale:        sv.Stale(),
+		ServerSystemStale:  sv.SystemStale(),
+		AccountsInvSeq:     s.AccountsInvSeq(),
+		AccountsStale:      s.AccountsStale(),
+		AccountsKnown:      s.AccountsKnown(),
+		FailedDomains:      sv.FailedDomains,
+		Health:             sv.Health,
+		HealthErr:          sv.HealthErr,
+		System:             sysCopy,
+		SystemErr:          sv.SystemErr,
+		Wrapper:            sv.Wrapper,
+		WrapperErr:         sv.WrapperErr,
+		Accounts:           sv.Accounts,
+		Sync:               sv.Sync,
+		SyncErr:            sv.SyncErr,
+		Hooks:              sv.Hooks,
+		HooksErr:           sv.HooksErr,
+		HookPresets:        sv.HookPresets,
+		Rules:              sv.Rules,
+		RulesErr:           sv.RulesErr,
+		RuleCatalog:        sv.RuleCatalog,
+		Startup:            sv.Startup,
+		StorageProbe:       sv.StorageProbe,
+		Upgrades:           s.Upgrades,
+		UpgradesNeedsLoad:  s.Upgrades.NeedsLoad(),
+		UpgradesStale:      s.Upgrades.Stale(),
+		UpgradesPolling:    s.Upgrades.Polling(),
+		DeviceSlots:        s.DeviceSlots,
+		AccountSubs:        s.AccountSubs,
+		AccountChanging:    s.AccountChanging(),
+	}
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		// Fail open on unexpected marshal error so UI updates are never dropped.
+		a.sig.serverStructReady = false
+		return [32]byte{}
+	}
+	return sha256.Sum256(raw)
+}
+
+func (a *App) serverStructuralChanged() bool {
+	next := a.serverStructuralDigest()
+	changed := !a.sig.serverStructReady || next != a.sig.serverStructHash
+	a.sig.serverStructHash = next
+	a.sig.serverStructReady = a.Store != nil
+	return changed
+}
+
 // syncSearchSel mirrors search selection and artist-layer state into targeted
 // signals + O(1) Selectors without waking unrelated domain subscribers.
 func (a *App) syncSearchSel() {
@@ -933,6 +1080,13 @@ func (a *App) bumpScrolled() {
 func (a *App) bumpETA() {
 	a.ensureSignals()
 	a.sig.etaTick.Set(a.sig.etaTick.Peek() + 1)
+}
+
+// bumpReplayUI wakes Replay view and route readers after local UI state changes.
+func (a *App) bumpReplayUI() {
+	a.ensureSignals()
+	a.sig.replayShareOpen.Set(a.replay.shareOpen)
+	bumpSignal(a.sig.revReplayUI)
 }
 
 // SetOpaque updates a.Opaque and notifies the view.

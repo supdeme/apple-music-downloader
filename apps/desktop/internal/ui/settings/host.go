@@ -129,6 +129,7 @@ type Host interface {
 	Sync()
 	SyncGuideDialog()
 	SyncMasterUnloaded() *ui.Signal[bool]
+	SyncStore()
 	ThemeByID(id string) *themes.Theme
 	ThemeEd() *ThemeEditorState
 	Tokens() *uitheme.Tokens
@@ -142,6 +143,7 @@ type Host interface {
 	WallpaperBackdropPalette(c *ui.Context) wallpaperui.WallpaperBackdropPalette
 	WallpaperCanvasContrast(th *themes.Theme, dark bool, osAccent style.Color) float64
 	WallpaperErrFor(targetURL string) string
+	WallpaperScope() string
 	Wallpapers() *wallpaperui.Cache
 	WatchScroll(key string, st *ui.ScrollState)
 }

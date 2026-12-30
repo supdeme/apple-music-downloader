@@ -39,6 +39,7 @@ BEFORE_LABEL=""
 AFTER_LABEL="After"
 TITLE=""
 RUN_LINT=false
+STRICT_LINT=false
 RUN_PLAYER=true
 SKIP_TRIGGER_CHECK=false
 PLAYER_SPEED="0.25"
@@ -82,6 +83,7 @@ Capture options:
 Output & verification:
   --out <dir>              Output directory (default: /tmp/amdl-preview-<timestamp>)
   --lint                   Run motion-lint on every captured After scene
+  --strict-lint            Fail motion-lint on WARN as well as FAIL (implies --lint)
   --no-player              Skip motion-player HTML generation
   --speed <float>          Default motion-player speed (default: 0.25)
   --max-width <px>         Max motion-player sprite width (default: 1080)
@@ -115,6 +117,7 @@ while [[ $# -gt 0 ]]; do
     --renderer) RENDERER="$2"; shift 2 ;;
     --out) OUT_DIR="$2"; shift 2 ;;
     --lint) RUN_LINT=true; shift ;;
+    --strict-lint) RUN_LINT=true; STRICT_LINT=true; shift ;;
     --no-player) RUN_PLAYER=false; shift ;;
     --speed) PLAYER_SPEED="$2"; shift 2 ;;
     --max-width) PLAYER_MAX_WIDTH="$2"; shift 2 ;;
@@ -186,11 +189,35 @@ BEFORE_BIN="$RUN_TMP_HOST/amdl-desktop-before${BIN_EXT}"
 build_bin() {
   local dir="$1"
   local out="$2"
-  if [[ ${#GO_BUILD_FLAGS_ARR[@]} -gt 0 ]]; then
-    (cd "$dir" && "$GO_BIN" build "${GO_BUILD_FLAGS_ARR[@]}" -o "$out" ./apps/desktop)
-  else
-    (cd "$dir" && "$GO_BIN" build -o "$out" ./apps/desktop)
-  fi
+  local flags=()
+  local tags=""
+  local i=0
+  while [[ $i -lt ${#GO_BUILD_FLAGS_ARR[@]} ]]; do
+    local arg="${GO_BUILD_FLAGS_ARR[$i]}"
+    case "$arg" in
+      -tags=*|--tags=*)
+        local v="${arg#*=}"
+        [[ -n "$v" ]] && tags="${tags:+${tags},}${v}"
+        ;;
+      -tags|--tags)
+        if [[ $((i + 1)) -lt ${#GO_BUILD_FLAGS_ARR[@]} ]]; then
+          i=$((i + 1))
+          local v="${GO_BUILD_FLAGS_ARR[$i]}"
+          [[ -n "$v" ]] && tags="${tags:+${tags},}${v}"
+        fi
+        ;;
+      *)
+        flags+=("$arg")
+        ;;
+    esac
+    i=$((i + 1))
+  done
+  case ",${tags}," in
+    *,mygo_nowebview,*) ;;
+    *) tags="${tags:+${tags},}mygo_nowebview" ;;
+  esac
+  flags+=("-tags=${tags}")
+  (cd "$dir" && "$GO_BIN" build "${flags[@]}" -o "$out" ./apps/desktop)
 }
 
 T_BUILD_START="$(now_ms)"
@@ -337,11 +364,13 @@ if [[ "$RUN_LINT" == "true" ]]; then
     exit 1
   fi
   T_LINT_START="$(now_ms)"
+  LINT_EXTRA_FLAGS=()
+  [[ "$STRICT_LINT" == "true" ]] && LINT_EXTRA_FLAGS+=(--strict)
   for meta in "$AFTER_DIR"/*/meta.json; do
     scene_dir="$(dirname "$meta")"
     lint_out="$scene_dir/lint-artifacts"
     echo "=== motion-lint: $(basename "$scene_dir") ==="
-    if ! motion-lint --meta "$meta" --out-dir "$lint_out" "$scene_dir"; then
+    if ! motion-lint "${LINT_EXTRA_FLAGS[@]}" --meta "$meta" --out-dir "$lint_out" "$scene_dir"; then
       LINT_FAILURES=$((LINT_FAILURES + 1))
     fi
   done

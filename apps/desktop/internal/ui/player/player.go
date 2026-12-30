@@ -74,6 +74,7 @@ type Playback struct {
 	streamsResolved                   *ui.Signal[string]
 	streamsFailed                     *ui.Signal[string]
 	streamsSong                       string
+	streamsGen                        uint64
 	streamsCancel                     context.CancelFunc
 	qualityOrder                      qualityOrderDrag
 	revealedDownloaded                map[string][]string
@@ -300,9 +301,8 @@ func (p *Playback) Restore(snap listening.Snapshot) bool {
 	}
 	p.Order.Set(display)
 	p.Lines.Set(nil)
-	p.ClearSwitchingStream()
+	p.clearSessionResources()
 	p.PlayingSignal.Set(false)
-	p.clearSlowConnection()
 	p.ApplyStatus(st)
 	return true
 }
@@ -365,6 +365,45 @@ func (p *Playback) StreamOverrides() map[int]playerstate.StreamSwitch {
 
 func (p *Playback) PreferredStream() playerstate.StreamSwitch {
 	return p.preferredStream
+}
+
+// DormantOccurrence resolves displayIndex in the current display order to its
+// canonical index and track entry in p.Original.
+func (p *Playback) DormantOccurrence(displayIndex int) (int, listening.Track, bool) {
+	q := p.Original
+	if displayIndex < 0 || displayIndex >= len(q) {
+		return -1, listening.Track{}, false
+	}
+	st := p.State.Peek()
+	occ := displayIndex
+	if st.Shuffle && listening.ValidOrder(p.slots, len(q)) {
+		occ = p.slots[displayIndex]
+	}
+	if occ < 0 || occ >= len(q) {
+		return -1, listening.Track{}, false
+	}
+	return occ, q[occ], true
+}
+
+// DormantDisplayIndex maps a canonical occurrence index in p.Original back to
+// its current display index under the active shuffle order.
+func (p *Playback) DormantDisplayIndex(occ int) (int, bool) {
+	q := p.Original
+	if occ < 0 || occ >= len(q) {
+		return -1, false
+	}
+	st := p.State.Peek()
+	if st.Shuffle && listening.ValidOrder(p.slots, len(q)) {
+		idx := slices.Index(p.slots, occ)
+		if idx < 0 || idx >= len(p.Order.Peek()) {
+			return -1, false
+		}
+		return idx, true
+	}
+	if occ >= len(p.Order.Peek()) {
+		return -1, false
+	}
+	return occ, true
 }
 
 // DormantStart builds the queue and Start parameters needed to materialize a
@@ -589,21 +628,13 @@ func shuffledTracks(original []listening.Track, order []int) []listening.Track {
 	return q
 }
 
-func (p *Playback) Clear() {
-	p.cancelPage()
-	p.Original = nil
-	p.slots = nil
-	p.preferredStream = playerstate.StreamSwitch{}
-	p.Order.Set(nil)
-	p.Expanded.Set(false)
-	p.Pane.Set(LyricsPane)
-	p.paneChosen.Set(false)
-	p.lastDeckPane = LyricsPane
+func (p *Playback) clearSessionResources() {
 	p.ClearSwitchingStream()
 	if p.streamsCancel != nil {
 		p.streamsCancel()
 		p.streamsCancel = nil
 	}
+	p.streamsGen++
 	p.streamsSong = ""
 	clear(p.streamsCache)
 	p.streamsSig.Set(nil)
@@ -626,6 +657,19 @@ func (p *Playback) Clear() {
 	p.VideoSubtitleID.Set("")
 	p.VideoSubtitleCues.Set(nil)
 	p.VideoChoicesLoading.Set(false)
+}
+
+func (p *Playback) Clear() {
+	p.cancelPage()
+	p.Original = nil
+	p.slots = nil
+	p.preferredStream = playerstate.StreamSwitch{}
+	p.Order.Set(nil)
+	p.Expanded.Set(false)
+	p.Pane.Set(LyricsPane)
+	p.paneChosen.Set(false)
+	p.lastDeckPane = LyricsPane
+	p.clearSessionResources()
 	p.ApplyStatus(listening.Status{})
 }
 
@@ -1182,7 +1226,12 @@ func (a View) PlayerSearch(h client.SearchHit, sleeve func() s.Transform) {
 		return
 	}
 	ui.Show(func() bool { return a.CanPlaySong(h) }, func() {
-		a.playerEntry(h.ID, "", sleeve, func() { a.playSong(h, "") })
+		a.playerEntry(h.ID, "", sleeve, func() {
+			if st := a.Store(); st != nil && st.Search.Artist.ID == "" && (st.Search.Stale || st.Search.Status == store.SearchLoading) {
+				return
+			}
+			a.playSong(h, "")
+		})
 	})
 }
 
@@ -1192,6 +1241,76 @@ func AlbumEntry(page string, index int) string {
 
 func (a View) PlayerNumber(number ui.Element, id string, index int, item string, playable func() bool) {
 	a.playerNumberWithKind(number, id, index, item, false, playable)
+}
+
+// PlayerRankSlot mounts a centered rank/track number overlaid with the album
+// track row's play/pause control in the exact same slot. Rows with taller
+// artwork (such as Replay Top Songs) inherit identical hover/focus/playing
+// behavior without hardcoding a vertical offset.
+func (a View) PlayerRankSlot(rankText, id, entry string, playable func() bool, play func()) {
+	p := a.Player()
+	canPlay := func() bool {
+		return p != nil && p.Enabled() && IsPlayableSongID(id) && (playable == nil || playable())
+	}
+	current := func() bool { return p != nil && p.MatchesTrack(id, entry, true) }
+	playing := func() bool { return current() && p.PlayingSignal.Get() }
+	ui.Box().Style(
+		s.Width(uikit.TrackNumber), s.Height(uikit.TrackControl),
+		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+	).Children(func() {
+		if rankText != "" {
+			n := uikit.Mono(rankText, 12).Style(
+				s.TextColor(uitheme.AdaptiveInk.Faint),
+				s.Width(uikit.TrackNumber), s.TextAlign(s.Center),
+			)
+			n.Style(
+				s.When(canPlay, s.GroupHover(s.Opacity(0)), s.GroupFocusWithin(s.Opacity(0))),
+				s.When(func() bool { return canPlay() && a.IsTouch() }, s.Opacity(0)),
+				s.When(func() bool { return canPlay() && current() }, s.Opacity(0)),
+			)
+		}
+		ui.Show(canPlay, func() {
+			hovered := ui.NewSignal(false)
+			b := ui.ButtonBase().Key("play-"+id).Style(
+				s.Position(s.Absolute), s.Top(0), s.Left(0),
+				s.Width(uikit.TrackControl), s.Height(uikit.TrackControl),
+				s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
+				s.Opacity(0), s.GroupHover(s.Opacity(1)), s.GroupFocusWithin(s.Opacity(1)),
+				s.When(a.IsTouch, s.Opacity(.86)), s.When(current, s.Opacity(1)),
+			)
+			b.OnHover(hovered.Set)
+			b.Label(func() string {
+				if playing() {
+					return locales.PlayerPause()
+				}
+				return locales.PlayerPlay()
+			}).OnClick(func() {
+				if current() {
+					p.Toggle()
+				} else if play != nil {
+					play()
+				}
+			})
+			iconColor := func() s.Color {
+				if current() {
+					return uitheme.AdaptiveInk.Accent
+				}
+				if hovered.Get() {
+					return uitheme.AdaptiveInk.Fg
+				}
+				return uitheme.AdaptiveInk.Muted
+			}
+			b.Children(func() {
+				icon := func() *ui.SVG {
+					if playing() {
+						return uitheme.IcPlayerPause
+					}
+					return uitheme.IcPlayerPlay
+				}
+				ui.Icon(icon).Style(s.FontSize(14), s.TextColor(iconColor))
+			})
+		})
+	})
 }
 
 // MatchesTrack reports whether the currently playing track corresponds to

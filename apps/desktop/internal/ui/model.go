@@ -19,6 +19,7 @@ import (
 	"amdl/apps/desktop/internal/setup"
 	"amdl/apps/desktop/internal/shareext"
 	"amdl/apps/desktop/internal/shell"
+	"amdl/apps/desktop/internal/shellcache"
 	"amdl/apps/desktop/internal/store"
 	"amdl/apps/desktop/internal/ui/ruleshooks"
 	"amdl/apps/desktop/internal/ui/uikit"
@@ -166,6 +167,16 @@ type App struct {
 	Setup *setup.Setup
 	// Updater checks for and installs desktop app updates.
 	Updater *updater.Updater
+	// UpdaterHint is an optional read-only startup reminder loaded from
+	// shell_state.json for the running build/channel; it is never injected into
+	// Updater.Available and never restores PhaseReadyToRestart.
+	UpdaterHint *shellcache.UpdaterHint
+	// connGraceUntil delays the transient yellow Starting/Connecting warning on
+	// the sidebar connection card during cold launch or same-target reconnect.
+	connGraceUntil time.Time
+	connGraceDur   time.Duration
+	connGraceSeq   uint64
+	lastResetGen   uint64
 	// Player is shared by desktop and Wasm hosts that provide playback.
 	Player *Playback
 	// AppVersion holds the running desktop build's version string (preferring
@@ -347,6 +358,7 @@ type App struct {
 	activityList    *ui.ScrollState
 	activityListKey string
 	lib             libraryForm
+	replay          replayUIState
 
 	artistConfirmOpen bool
 	artistConfirm     artistDownloadConfirm
@@ -498,6 +510,7 @@ type App struct {
 	panelH float32
 	// wallpapers caches decoded custom background image bitmaps.
 	wallpapers         *wallpaperCache
+	wallpaperScope     string
 	wallpaperPresented presentedWallpaper
 	wallpaperErrURL    string
 	wallpaperErrMsg    string
@@ -706,6 +719,7 @@ func (a *App) dismissScreenDialogs(prev, next Screen) {
 		if a.lib.bulkOpen != nil && a.lib.bulkOpen.Peek() {
 			a.lib.bulkOpen.Set(false)
 		}
+		a.leaveReplayTabState()
 	case ScreenSettings:
 		if a.Store != nil {
 			a.Store.DismissMediaCDNCheck()
@@ -770,6 +784,9 @@ func (a *App) setScreen(next Screen) {
 
 func (a *App) enterScreenNow(s Screen, focusHome bool) {
 	a.cancelPendingRouteJob()
+	if a.artistFly.returningToReplay() {
+		a.artistFly.reset()
+	}
 	a.mobileSettingsPending = ""
 	a.closeSidebarDrawer()
 	leavingHome := a.rootTab() == ScreenHome
@@ -811,6 +828,8 @@ func (a *App) enterScreenNow(s Screen, focusHome bool) {
 	a.setScreen(s)
 	if s != ScreenLibrary {
 		a.Store.CloseLibrary()
+	} else if a.lib.replay {
+		a.ensureReplayLoaded()
 	}
 	if s == ScreenHome && focusHome {
 		a.requestFieldFocus()
@@ -1027,10 +1046,10 @@ func (a *App) backTo() Screen {
 	return ScreenQueue
 }
 
-// navScreen is the sidebar's screen for the one shown: the album screen
-// lights the root tab it was opened from.
+// An artist opened from Library's Replay tab lives on Home's search stage, but
+// its origin stays selected, just like an album opened from the same shelf.
 func (a *App) navScreen() Screen {
-	if a.Screen == ScreenAlbum {
+	if a.Screen == ScreenAlbum || a.Screen == ScreenHome && a.rootTab() == ScreenLibrary {
 		return a.rootTab()
 	}
 	return a.Screen

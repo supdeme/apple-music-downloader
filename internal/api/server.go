@@ -43,6 +43,9 @@ type Deps struct {
 	// in-memory retention), the two log routes answer 503
 	// feature_unavailable.
 	Logging *logging.System
+	// DownloadCapacity is the startup pool size before temporary disk pressure
+	// adjustments. Zero falls back to the configured size for other hosts.
+	DownloadCapacity int
 	// RuntimePressure samples numeric diagnostics on ZIP export only.
 	RuntimePressure func() RuntimePressure
 	Wrapper         WrapperService
@@ -90,6 +93,9 @@ type Deps struct {
 	// DRM manages imported PlayReady (.prd) and Widevine (.wvd) device
 	// credentials (/api/v1/drm/credentials*). Optional: nil answers 503.
 	DRM DRMService
+	// Replay serves Apple Music Replay summaries, views, milestones, and
+	// share assets (/api/v1/replay/*). Optional: nil answers 503.
+	Replay ReplayService
 	// AccountStorefront is the default account's storefront
 	// (internal/media#Downloader.AccountStorefront): POST /lookup reads a
 	// song, album or playlist whose storefront no account serves there, as
@@ -99,14 +105,15 @@ type Deps struct {
 
 // Server holds the HTTP handlers; build it with New and serve Routes.
 type Server struct {
-	cfg             *config.Store
-	store           *db.Store
-	hub             *events.Hub
-	manager         *jobs.Manager
-	logger          *slog.Logger
-	logSystem       *logging.System
-	logStore        *logging.Store
-	runtimePressure func() RuntimePressure
+	cfg              *config.Store
+	store            *db.Store
+	hub              *events.Hub
+	manager          *jobs.Manager
+	logger           *slog.Logger
+	logSystem        *logging.System
+	logStore         *logging.Store
+	downloadCapacity int
+	runtimePressure  func() RuntimePressure
 	// logsOff is set when logging.buffer_size is 0: the log routes answer 503
 	// feature_unavailable with that reason.
 	logsOff      bool
@@ -132,6 +139,7 @@ type Server struct {
 	player            playerrpc.Service
 	themes            ThemesService
 	drm               DRMService
+	replay            ReplayService
 	// now is the clock of GET /system uptime and the GET /stats window and
 	// cache; nil means time.Now.
 	now        func() time.Time
@@ -235,14 +243,16 @@ func New(deps Deps) (*Server, error) {
 		cloud: deps.CloudLibrary,
 		cfg:   deps.Config, store: deps.Store, ruleSampleStore: deps.Store, hub: deps.Hub, manager: deps.Manager,
 		logger: deps.Logger, logSystem: deps.Logging,
-		runtimePressure: deps.RuntimePressure,
-		wrapper:         deps.Wrapper, quality: deps.Quality, librarySync: deps.LibrarySync, accounts: deps.Accounts, appleLibrary: deps.AppleLibrary,
+		downloadCapacity: deps.DownloadCapacity,
+		runtimePressure:  deps.RuntimePressure,
+		wrapper:          deps.Wrapper, quality: deps.Quality, librarySync: deps.LibrarySync, accounts: deps.Accounts, appleLibrary: deps.AppleLibrary,
 		catalog: deps.Catalog, accountStorefront: deps.AccountStorefront, tokens: deps.Tokens, console: deps.Console, wasmConsole: deps.WASMConsole, fontPack: deps.FontPack, hooks: deps.Hooks, rules: deps.Rules,
 		restart:           deps.Restart,
 		upgrades:          deps.Upgrades,
 		player:            deps.Player,
 		themes:            deps.Themes,
 		drm:               deps.DRM,
+		replay:            deps.Replay,
 		storageProbeSem:   make(chan struct{}, 1),
 		mediaCDNOpt:       newMediaCDNOptimizer(),
 		mediaCDNAuto:      newMediaCDNAuto(),
@@ -394,6 +404,13 @@ func (s *Server) routes() []route {
 		{http.MethodGet, "/api/v1/apple-library/{kind}", h(s.appleLibraryList)},
 		{http.MethodGet, "/api/v1/apple-library/albums/{album_id}", h(s.appleLibraryAlbum)},
 		{http.MethodGet, "/api/v1/apple-library/playlists/{playlist_id}/tracks", h(s.appleLibraryPlaylistTracks)},
+		{http.MethodGet, "/api/v1/replay/index", h(s.replayIndex)},
+		{http.MethodGet, "/api/v1/replay/years/{year}/months", h(s.replayMonths)},
+		{http.MethodGet, "/api/v1/replay/years/{year}/abridged", h(s.replayMonthsAbridged)},
+		{http.MethodGet, "/api/v1/replay/years/{year}/milestones", h(s.replayMilestones)},
+		{http.MethodGet, "/api/v1/replay/periods/{period_id}", h(s.replayPeriod)},
+		{http.MethodGet, "/api/v1/replay/periods/{period_id}/views/{view}", h(s.replayViewPage)},
+		{http.MethodGet, "/api/v1/replay/periods/{period_id}/share-asset", h(s.replayShareAsset)},
 		{http.MethodGet, "/api/v1/wrapper/status", h(s.wrapperStatus)},
 		{http.MethodPost, "/api/v1/wrapper/login", h(s.wrapperLogin)},
 		{http.MethodPost, "/api/v1/wrapper/login/{login_id}/2fa", h(s.wrapperTwoStep)},

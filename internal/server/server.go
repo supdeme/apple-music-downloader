@@ -27,6 +27,7 @@ import (
 	"amdl/internal/api"
 	"amdl/internal/applelibrary"
 	"amdl/internal/applemusic"
+	"amdl/internal/appleurl"
 	"amdl/internal/browsernet"
 	"amdl/internal/browserturn"
 	"amdl/internal/buildinfo"
@@ -44,6 +45,7 @@ import (
 	"amdl/internal/logging"
 	"amdl/internal/media"
 	"amdl/internal/outputrule"
+	"amdl/internal/replay"
 	"amdl/internal/sysproc"
 	"amdl/internal/themes"
 	"amdl/internal/upgrade"
@@ -318,7 +320,7 @@ func Run(ctx context.Context, opts Options) (err error) {
 		applemusic.WithPlaybackHints(hints),
 	)
 	maxNative := max(cfg.Catalog.MaxParallelRequests, 16)
-	nativeHTTP := drm.NewGuardedProxyHTTPClient(maxNative, proxyFn, browsernet.ControlTransport(maxNative))
+	nativeHTTP := appleurl.NewGuardedProxyHTTPClient(maxNative, proxyFn, browsernet.ControlTransport(maxNative))
 	sharedAMP := ampapi.NewClient(ampapi.Config{
 		HTTPClient:             nativeHTTP,
 		Logger:                 logSystem.Logger.With("component", "ampapi"),
@@ -605,10 +607,12 @@ func Run(ctx context.Context, opts Options) (err error) {
 	downloader.SetDRM(drmStore, wrapperClient)
 	cloudBridge := cloudHost{wrapper: wrapperClient, tokens: tokens, library: appleLibrary, catalog: catalog, store: store, manager: manager, logger: logger}
 	cloud := cloudupload.New(cloudupload.Deps{Store: store, Hub: hub, Accounts: accountService, CloudClients: cloudBridge, Tokens: cloudBridge, Catalog: catalog, Media: downloader, LocalLibrary: cloudBridge, AppleLibrary: cloudBridge, TempDir: func() string { return cfgStore.Get().Download.TempDir }, Logger: logger})
+	replayService := replay.New(catalog, tokens, store)
 	apiServer, err := api.New(api.Deps{
 		CloudLibrary: cloud,
 		Config:       cfgStore, Store: store, Hub: hub, Manager: manager,
 		Logger: logSystem.Logger, Logging: logSystem,
+		DownloadCapacity: downloader.DownloadWindow(),
 		RuntimePressure: func() api.RuntimePressure {
 			return api.RuntimePressure{Pressure: downloader.PressureSnapshot(), Catalog: catalog.PressureSnapshot()}
 		},
@@ -618,6 +622,7 @@ func Run(ctx context.Context, opts Options) (err error) {
 		Player:            webPlayer,
 		Themes:            themesStore,
 		DRM:               drmStore,
+		Replay:            replayService,
 		AccountStorefront: downloader.AccountStorefront,
 		Restart: func() {
 			select {
@@ -699,6 +704,7 @@ func Run(ctx context.Context, opts Options) (err error) {
 				}
 				if info.ID != "" {
 					tokens.RefreshAccount(info.ID)
+					replayService.PurgeAccount(info.ID)
 				}
 				if err := accountService.Discover(callCtx); err != nil {
 					accountService.Nudge()
@@ -713,6 +719,7 @@ func Run(ctx context.Context, opts Options) (err error) {
 				}
 				if res.Account.ID != "" {
 					tokens.RefreshAccount(res.Account.ID)
+					replayService.PurgeAccount(res.Account.ID)
 				}
 				if err := accountService.Discover(callCtx); err != nil {
 					accountService.Nudge()
