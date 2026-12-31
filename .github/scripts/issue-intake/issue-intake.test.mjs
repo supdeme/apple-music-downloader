@@ -38,11 +38,13 @@ import {
   REPO_FULL_NAME,
   buildDeterministicOpId,
   buildHideSpamTarget,
+  buildPiCustomModelsConfig,
   countBotReplies,
   detectHarm,
   detectMaliciousAttackComment,
   detectSecrets,
   extractIssueImageUrls,
+  extractVideoFramesAtTimestamps,
   fetchTrustedIssueImages,
   hasExistingOpComment,
   hasIntakeOptOutCheckbox,
@@ -94,7 +96,14 @@ import {
   validateReproTestInput,
 } from './sandbox-guard.mjs';
 import { validateCaseSummarySchema } from './session-store.mjs';
-import { evaluateReviewGate, isAutoIntakePr } from './review-gate.mjs';
+import {
+  combinePrPolicyResults,
+  evaluateReviewGate,
+  executePublishFlow,
+  formatStatusDescription,
+  isAutoIntakePr,
+  publishPrPolicyStatus,
+} from './review-gate.mjs';
 import { resolveAnalyzeTarget, runTriage, verifyDeterministicAttackTargets } from './triage.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1080,26 +1089,124 @@ test('review-gate: blocks do-not-merge label and enforces human maintainer appro
     evaluateReviewGate({ pr: humanIntakePr, reviews: validReviews }).reasonCode,
     'AUTO_PR_REVIEW_REQUIRED',
   );
+
+  // External fork PR naming its fork branch `intake/*` is not classified as internal auto-intake PR
+  const forkSpoofPr = {
+    draft: false,
+    user: { login: 'external-contributor', type: 'User' },
+    head: { ref: 'intake/spoof', sha: headSha, repo: { full_name: 'external-contributor/apple-music-downloader' } },
+    base: { ref: 'main', repo: { full_name: 'AMDL-Web/apple-music-downloader' } },
+    labels: [],
+  };
+  assert.equal(isAutoIntakePr(forkSpoofPr), false);
+  assert.equal(evaluateReviewGate({ pr: forkSpoofPr, reviews: [] }).reasonCode, 'STANDARD_PR_PASS');
 });
 
-test('multimodal issue images: extracts trusted GitHub attachments, blocks SSRF/untrusted redirects, and validates PNG magic bytes', async () => {
+test('review-gate publish: posts idempotent pr-policy Commit Status (<=140 chars) and overwrites stale green status with error on downstream API failure', async () => {
+  const headSha = 'abcdef0123456789abcdef0123456789abcdef01';
+  const postedStatuses = [];
+
+  const fetchOk = async (url, init = {}) => {
+    const method = init.method || 'GET';
+    const body = init.body ? JSON.parse(init.body) : null;
+    if (method === 'POST' && String(url).endsWith(`/statuses/${headSha}`)) {
+      postedStatuses.push(body);
+      return new Response(JSON.stringify({ id: 9001, ...body }), { status: 201 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const longBlocked = combinePrPolicyResults(
+    { ok: false, reasonCode: 'AUTO_PR_REVIEW_REQUIRED', message: 'A'.repeat(220) },
+    { ok: true, status: 'not_applicable', message: 'No UI files.' },
+  );
+  assert.equal(longBlocked.ok, false);
+  assert.ok(longBlocked.description.length <= 140);
+  assert.equal(formatStatusDescription('X'.repeat(300)).length <= 140, true);
+
+  const pub1 = await publishPrPolicyStatus({
+    repo: 'AMDL-Web/apple-music-downloader',
+    headSha,
+    token: 'tok',
+    state: 'failure',
+    description: longBlocked.description,
+    targetUrl: 'https://github.com/AMDL-Web/apple-music-downloader/actions/runs/123',
+    fetchImpl: fetchOk,
+  });
+  assert.equal(pub1.state, 'failure');
+  assert.equal(postedStatuses.length, 1);
+  assert.equal(postedStatuses[0].context, 'pr-policy');
+  assert.ok(postedStatuses[0].description.length <= 140);
+
+  // Downstream failure after reading PR headSha (e.g. do-not-merge added, then /files returns 403)
+  // MUST overwrite any previous green status on headSha with `state: 'error'` before failing!
+  const failStatuses = [];
+  const fetchFiles403 = async (url, init = {}) => {
+    const u = String(url);
+    const method = init.method || 'GET';
+    if (method === 'GET' && u.endsWith('/pulls/999')) {
+      return new Response(
+        JSON.stringify({
+          number: 999,
+          state: 'open',
+          draft: false,
+          user: { login: 'LYJW131', type: 'User' },
+          head: { ref: 'fix/demo', sha: headSha },
+          labels: [{ name: 'do-not-merge' }],
+        }),
+        { status: 200 },
+      );
+    }
+    if (method === 'GET' && u.includes('/pulls/999/files')) {
+      return new Response(JSON.stringify({ message: 'Forbidden' }), { status: 403 });
+    }
+    if (method === 'POST' && u.endsWith(`/statuses/${headSha}`)) {
+      const payload = JSON.parse(init.body);
+      failStatuses.push(payload);
+      return new Response(JSON.stringify({ id: 9002, ...payload }), { status: 201 });
+    }
+    return new Response('[]', { status: 200 });
+  };
+
+  await assert.rejects(
+    () =>
+      executePublishFlow({
+        repo: 'AMDL-Web/apple-music-downloader',
+        prNumber: 999,
+        token: 'tok',
+        fetchImpl: fetchFiles403,
+        sleepImpl: async () => {},
+      }),
+    /Failed to fetch PR #999 files \(HTTP 403\)/,
+  );
+  assert.equal(failStatuses.length, 1);
+  assert.equal(failStatuses[0].context, 'pr-policy');
+  assert.equal(failStatuses[0].state, 'error');
+  assert.match(failStatuses[0].description, /PR_POLICY_EVALUATION_ERROR/);
+});
+
+test('multimodal issue images and videos: extracts bare GitHub asset URLs, blocks SSRF, and decodes video contact sheets via ffmpeg', async () => {
   const sampleMd = [
     '<img width="1305" height="823" alt="image" src="https://github.com/user-attachments/assets/f02d4a3c-14e1-43ed-86a9-1d74200e013a" />',
     '![evil](https://evil.example.com/ssrf.png)',
     '![local](http://127.0.0.1:8080/secret.png)',
     '![md](https://user-images.githubusercontent.com/12345/shot.png)',
+    'Please see:\n\nhttps://github.com/user-attachments/assets/a8020e73-037d-45f0-a6ec-f0e2d0cdbfa1',
   ].join('\n');
 
-  const urls = extractIssueImageUrls(sampleMd, 4);
+  const urls = extractIssueImageUrls(sampleMd, 6);
   assert.deepEqual(urls, [
     'https://user-images.githubusercontent.com/12345/shot.png',
     'https://github.com/user-attachments/assets/f02d4a3c-14e1-43ed-86a9-1d74200e013a',
+    'https://github.com/user-attachments/assets/a8020e73-037d-45f0-a6ec-f0e2d0cdbfa1',
   ]);
 
   const tinyPng = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
     'base64',
   );
+  const fakeMp4 = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x02, 0x00]);
+  const tmpVideoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'amdl-intake-vid-test-'));
 
   const fetchImpl = async (url) => {
     const parsed = new URL(String(url));
@@ -1111,8 +1218,19 @@ test('multimodal issue images: extracts trusted GitHub attachments, blocks SSRF/
         },
       });
     }
-    if (parsed.hostname === 'github-production-user-asset-6210df.s3.amazonaws.com') {
+    if (parsed.hostname === 'github.com' && parsed.pathname.startsWith('/user-attachments/assets/a8020e73')) {
+      return new Response('', {
+        status: 302,
+        headers: {
+          location: 'https://github-production-user-asset-6210df.s3.amazonaws.com/300701323/a8020e73.mp4',
+        },
+      });
+    }
+    if (parsed.hostname === 'github-production-user-asset-6210df.s3.amazonaws.com' && parsed.pathname.endsWith('.png')) {
       return new Response(tinyPng, { status: 200, headers: { 'content-type': 'image/png' } });
+    }
+    if (parsed.hostname === 'github-production-user-asset-6210df.s3.amazonaws.com' && parsed.pathname.endsWith('.mp4')) {
+      return new Response(fakeMp4, { status: 200, headers: { 'content-type': 'video/mp4' } });
     }
     if (parsed.hostname === 'user-images.githubusercontent.com' && parsed.pathname === '/12345/evil-redirect.png') {
       return new Response('', {
@@ -1126,27 +1244,71 @@ test('multimodal issue images: extracts trusted GitHub attachments, blocks SSRF/
     return new Response('not found', { status: 404 });
   };
 
-  const fetched = await fetchTrustedIssueImages(
-    [
-      'https://github.com/user-attachments/assets/f02d4a3c-14e1-43ed-86a9-1d74200e013a',
-      'https://user-images.githubusercontent.com/12345/evil-redirect.png',
-      'https://user-images.githubusercontent.com/12345/not-image.png',
-      'https://evil.example.com/blocked.png',
-    ],
-    { fetchImpl },
-  );
+  try {
+    const fetched = await fetchTrustedIssueImages(
+      [
+        'https://github.com/user-attachments/assets/f02d4a3c-14e1-43ed-86a9-1d74200e013a',
+        'https://github.com/user-attachments/assets/a8020e73-037d-45f0-a6ec-f0e2d0cdbfa1',
+        'https://user-images.githubusercontent.com/12345/evil-redirect.png',
+        'https://user-images.githubusercontent.com/12345/not-image.png',
+        'https://evil.example.com/blocked.png',
+      ],
+      {
+        fetchImpl,
+        videoDir: tmpVideoDir,
+        extractVideoImpl: () => ({
+          mode: 'sheet',
+          videoMeta: { durationSec: 12.0, width: 1920, height: 1080, codec: 'h264', fps: 30, bytes: fakeMp4.length },
+          timestamps: [0.96, 3.0, 5.04, 7.08, 9.12, 11.04],
+          images: [{ type: 'image', data: Buffer.from([0xff, 0xd8, 0xff, 0xe0]).toString('base64'), mimeType: 'image/jpeg' }],
+        }),
+      },
+    );
 
-  assert.equal(fetched.images.length, 1);
-  assert.equal(fetched.images[0].type, 'image');
-  assert.equal(fetched.images[0].mimeType, 'image/png');
-  assert.equal(fetched.images[0].data, tinyPng.toString('base64'));
-  assert.deepEqual(fetched.loadedUrls, [
-    'https://github.com/user-attachments/assets/f02d4a3c-14e1-43ed-86a9-1d74200e013a',
-  ]);
-  assert.deepEqual(
-    fetched.skipped.map((s) => s.reason),
-    ['redirect_untrusted_host', 'invalid_image_magic', 'untrusted_source_url'],
-  );
+    assert.equal(fetched.images.length, 2);
+    assert.equal(fetched.images[0].type, 'image');
+    assert.equal(fetched.images[0].mimeType, 'image/png');
+    assert.equal(fetched.images[0].data, tinyPng.toString('base64'));
+    assert.equal(fetched.images[1].mimeType, 'image/jpeg');
+    assert.equal(fetched.videos.length, 1);
+    assert.equal(fetched.videos[0].index, 1);
+    assert.equal(fetched.videos[0].videoMeta.durationSec, 12.0);
+    assert.ok(fs.existsSync(fetched.videos[0].localPath));
+    assert.deepEqual(fetched.loadedUrls, [
+      'https://github.com/user-attachments/assets/f02d4a3c-14e1-43ed-86a9-1d74200e013a',
+      'https://github.com/user-attachments/assets/a8020e73-037d-45f0-a6ec-f0e2d0cdbfa1',
+    ]);
+    assert.deepEqual(
+      fetched.skipped.map((s) => s.reason),
+      ['redirect_untrusted_host', 'invalid_image_magic', 'untrusted_source_url'],
+    );
+
+    // Real ffmpeg smoke check on a synthetic 2-second clip (when ffmpeg is installed)
+    let hasFfmpeg = false;
+    try {
+      execFileSync('ffmpeg', ['-version'], { stdio: 'ignore', timeout: 5_000 });
+      hasFfmpeg = true;
+    } catch {
+      hasFfmpeg = false;
+    }
+    if (hasFfmpeg) {
+      const realClip = path.join(tmpVideoDir, 'synth.mp4');
+      execFileSync(
+        'ffmpeg',
+        ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=320x180:d=2:r=10', '-pix_fmt', 'yuv420p', '-y', realClip],
+        { timeout: 15_000 },
+      );
+      const sheetRes = extractVideoFramesAtTimestamps(realClip, { mode: 'sheet', count: 4, maxWidth: 320 });
+      assert.equal(sheetRes.mode, 'sheet');
+      assert.equal(sheetRes.images.length, 1);
+      assert.equal(sheetRes.images[0].mimeType, 'image/jpeg');
+      const framesRes = extractVideoFramesAtTimestamps(realClip, { timestamps: [0.2, 1.1], maxWidth: 480 });
+      assert.equal(framesRes.mode, 'frames');
+      assert.equal(framesRes.images.length, 2);
+    }
+  } finally {
+    fs.rmSync(tmpVideoDir, { recursive: true, force: true });
+  }
 });
 
 test('pr-merged visual evidence: allows only path-scoped AMDL R2 preview URLs', () => {
@@ -1211,15 +1373,22 @@ test('workflows: issue-intake and pr-policy guard upstream job results and buffe
   assert.match(triageBlock, /timeout-minutes:\s*15/);
 
   const prPolicyYml = fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'pr-policy.yml'), 'utf8');
+  assert.match(prPolicyYml, /pull_request_target:/);
+  assert.match(prPolicyYml, /pull_request_review:/);
+  assert.match(prPolicyYml, /workflow_dispatch:/);
+  assert.match(prPolicyYml, /cancel-in-progress:\s*false/);
+  assert.match(prPolicyYml, /evaluate-pr-policy:/);
+  assert.match(prPolicyYml, /statuses:\s*write/);
+  assert.doesNotMatch(prPolicyYml, /checks:\s*write/);
   assert.match(prPolicyYml, /timeout-minutes:\s*10/);
-  assert.match(prPolicyYml, /review-gate\.mjs check/);
-  assert.match(prPolicyYml, /pr-ui-evidence\.mjs/);
-
-  const dnmSyncYml = fs.readFileSync(path.join(repoRoot, '.github', 'workflows', 'do-not-merge-review-sync.yml'), 'utf8');
-  assert.match(dnmSyncYml, /timeout-minutes:\s*10/);
-  assert.match(dnmSyncYml, /github\.event\.review\.user\.type == 'User'/);
-  assert.match(dnmSyncYml, /github\.event\.review\.state == 'approved'/);
-  assert.match(dnmSyncYml, /github\.event\.review\.state == 'changes_requested'/);
+  assert.match(prPolicyYml, /review-gate\.mjs publish/);
+  assert.match(prPolicyYml, /github\.event\.review\.user\.type == 'User'/);
+  assert.match(prPolicyYml, /github\.event\.review\.state == 'approved'/);
+  assert.match(prPolicyYml, /github\.event\.review\.state == 'changes_requested'/);
+  assert.equal(
+    fs.existsSync(path.join(repoRoot, '.github', 'workflows', 'do-not-merge-review-sync.yml')),
+    false,
+  );
 
   // Issue intake supports release_tag backfill with dry-run default and isolates triage
   assert.match(intakeYml, /release_tag:/);
@@ -4156,17 +4325,24 @@ test('release baseline: separates formal Latest release from prerelease RCs, sup
   assert.equal(errFallback, null);
 });
 
-test('Vertex REST defaults to gemini-helium without temperature while Pi Layer 1 simple target stays on gemini-4-hydrogen', async () => {
+test('Vertex REST and Pi Layer 1 simple target both use gemini-helium with compat flags', async () => {
   assert.equal(DEFAULT_GEMINI_MODEL, 'gemini-helium');
-  assert.equal(DEFAULT_PI_SIMPLE_MODEL, 'gemini-4-hydrogen');
+  assert.equal(DEFAULT_PI_SIMPLE_MODEL, 'gemini-helium');
   assert.deepEqual(resolveAnalyzeTarget('simple'), {
-    analyzeModel: 'gemini-4-hydrogen',
+    analyzeModel: 'gemini-helium',
     analyzeThinking: 'medium',
   });
   assert.deepEqual(resolveAnalyzeTarget('complex'), {
     analyzeModel: COMPLEX_GEMINI_MODEL,
     analyzeThinking: 'medium',
   });
+
+  const piModels = buildPiCustomModelsConfig();
+  const helium = piModels.providers['google-vertex'].models.find((m) => m.id === 'gemini-helium');
+  assert.ok(helium);
+  assert.equal(helium.compat.thinkingConfig, 'level');
+  assert.equal(helium.compat.requiresToolCallId, true);
+  assert.equal(helium.compat.supportsStrictMode, true);
 
   let capturedUrl = '';
   let capturedBody = null;
