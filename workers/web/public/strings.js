@@ -165,10 +165,10 @@ const strings = {
   ],
   relayTitle3: ["白名单与自建中继", "白名單與自建中繼", "宛先制限と自前リレー", "Allowlist & custom relay"],
   relayBody3: [
-    "仅放行白名单域名（%），可在设置中更换自建 wss://。",
-    "僅放行白名單網域（%），可在設定中更換自建 wss://。",
-    "許可リスト（%）のみ接続。設定で自前 wss:// に切替可能。",
-    "Allowlisted hosts only (%), or switch to your own wss:// relay.",
+    "仅放行 %，设置中可更换自建 wss://。",
+    "僅放行 %，設定中可更換自建 wss://。",
+    "% のみ接続。設定で自前 wss:// に切替可。",
+    "Only %; set a custom wss:// in Settings.",
   ],
 
   // Page 4 · Hosting & launch
@@ -197,8 +197,8 @@ const strings = {
   depBody2Proxy: [
     "默认接入限流后端 %，免登录可听无损、播 MV 与下载，可在设置关闭。",
     "預設接入限流後端 %，免登入可聽無損、播 MV 與下載，可在設定關閉。",
-    "制限付き % に既定接続。ログイン不要で再生・MV・保存が可能（設定で解除可）。",
-    "Uses rate-limited % for sign-in-free playback, MVs & downloads; toggle in Settings.",
+    "制限付き % に接続。ログイン不要で再生・MV・保存可（設定で解除可）。",
+    "Uses rate-limited % for music, MVs & downloads; toggle in Settings.",
   ],
   linkRepo: ["主仓库源码", "主儲存庫原始碼", "リポジトリ", "Repository"],
   linkWisp: ["Wisp 中继源码", "Wisp 中繼原始碼", "Wisp リレー", "Wisp relay"],
@@ -232,6 +232,46 @@ const strings = {
   blocked: ["请先关闭正在运行 AMDL 的其他标签页，再重试。", "請先關閉正在執行 AMDL 的其他分頁，再重試。", "AMDL を実行中の他のタブを閉じてから再試行してください。", "Close the other AMDL tab and try again."],
 };
 
+// A protected wrapper has a separate session from the local Apple account.
+const sessionStrings = {
+  selfHostedLead: [
+    "应用在浏览器中运行，仅使用防滥用会话 Cookie，不跟踪你。",
+    "應用程式在瀏覽器中執行，僅使用防濫用工作階段 Cookie，不追蹤你。",
+    "ブラウザで動作し、追跡せず、不正利用防止のみにセッション Cookie を使用します。",
+    "No tracking cookies. A single session cookie helps prevent abuse.",
+  ],
+  privacyTitle: ["账号与曲库留在本地", "帳號與曲庫留在本機", "アカウントとライブラリは端末内に保存", "Your account and library stay local"],
+  privacyLead: [
+    "应用在浏览器中运行，Cloudflare Turnstile 验证演示访问。",
+    "應用程式在瀏覽器中執行，Cloudflare Turnstile 驗證示範存取。",
+    "ブラウザで動作し、Cloudflare Turnstile がデモへのアクセスを確認します。",
+    "AMDL runs in your browser. Cloudflare Turnstile checks demo access.",
+  ],
+  diagLocalTag: ["本地存储", "本機儲存", "端末内に保存", "Local storage"],
+  diagSiteTag: ["程序分发与访问验证", "程式分發與存取驗證", "配信とアクセス確認", "App delivery and verification"],
+  privTitle1: ["浏览器存储", "瀏覽器儲存", "ブラウザ内の保存領域", "Browser storage"],
+  privBody1: [
+    "设置与队列保存在 IndexedDB，可随时在设置中清除。",
+    "設定與佇列儲存在 IndexedDB，可隨時在設定中清除。",
+    "設定やキューは IndexedDB に保存され、設定からいつでも消去できます。",
+    "Preferences and queues stay in IndexedDB. Clear them anytime in Settings.",
+  ],
+  privTitle3: ["无跟踪 Cookie", "無追蹤 Cookie", "追跡用 Cookie は不使用", "No tracking cookies"],
+  privBody3: [
+    "仅使用一个会话 Cookie 防止演示服务被滥用。",
+    "僅使用一個工作階段 Cookie 防止示範服務遭濫用。",
+    "デモの不正利用を防ぐためにのみセッション Cookie を使用します。",
+    "One session cookie helps prevent abuse of the demo.",
+  ],
+  depBody1: [
+    "分发程序包，通过 Turnstile 验证访问，并提供 /wisp/ 加密中继。",
+    "分發程式包，透過 Turnstile 驗證存取，並提供 /wisp/ 加密中繼。",
+    "アプリ配信、Turnstile による確認、暗号化した /wisp/ 中継を提供します。",
+    "Delivers the app, verifies access with Turnstile and relays encrypted traffic.",
+  ],
+  verifySession: ["请验证以继续使用演示", "請驗證以繼續使用示範", "デモを続けるには認証してください", "Verify to continue using the demo"],
+};
+
 export function pickLocale(raw) {
   if (!raw || typeof raw !== "string") return 3;
   // Parse Accept-Language / navigator.language in preference order.
@@ -245,9 +285,10 @@ export function pickLocale(raw) {
   return 3;
 }
 
-export function translator(index) {
+export function translator(index, demoSession = false) {
   const safe = index >= 0 && index < locales.length ? index : 3;
-  return (key, arg) => strings[key][safe].replace("%", arg ?? "");
+  const copy = demoSession ? { ...strings, ...sessionStrings } : strings;
+  return (key, arg) => copy[key][safe].replace("%", arg ?? "");
 }
 
 const browserIndex = pickLocale(
